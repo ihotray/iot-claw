@@ -6,7 +6,7 @@ LDLIBS ?= -llua -lpthread -lm
 
 BUILD_DIR := build
 
-LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c extension/memory.c
+LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c extension/memory.c extension/skills.c
 APP_SRCS =
 
 LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SRCS))
