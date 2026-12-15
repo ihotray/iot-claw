@@ -4,7 +4,7 @@
   "api_key": "",
   "workspace": "./workspace",
   "session": "tui",
-  "tls_ca_file": "/etc/ssl/certs/ca-certificates.crt",
+  "tls_ca_file": "",
   "max_tool_iterations": 8,
   "max_history_messages": 40,
   "request_timeout_sec": 60,

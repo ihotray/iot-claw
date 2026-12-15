@@ -9,7 +9,7 @@ static void test_defaults_then_overrides(void) {
     TEST_ASSERT(strcmp(cfg.api_base, "https://api.openai.com/v1") == 0);
     TEST_ASSERT(strcmp(cfg.workspace, "./workspace") == 0);
     TEST_ASSERT(strcmp(cfg.session, "tui") == 0);
-    TEST_ASSERT(strcmp(cfg.tls_ca_file, "/etc/ssl/certs/ca-certificates.crt") == 0);
+    TEST_ASSERT(cfg.tls_ca_file[0] == '\0');
     TEST_ASSERT(cfg.api_key[0] == '\0');
     TEST_ASSERT(cfg.max_tool_iterations == 8 && cfg.max_history_messages == 40 &&
                 cfg.request_timeout_sec == 60);

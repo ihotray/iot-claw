@@ -331,6 +331,26 @@ static void test_tls_time_init(void) {
     TEST_ASSERT(diff < 5000);
 }
 
+static void test_default_ca_resolution(void) {
+    char dir[512];
+    test_make_tmpdir(dir, sizeof(dir));
+    char pem[700];
+    snprintf(pem, sizeof(pem), "%s/test_ca.pem", dir);
+    test_write_file(pem, "dummy");
+
+    TEST_ASSERT(strcmp(http_client_resolve_ca_file("/explicit/ca.pem"), "/explicit/ca.pem") == 0);
+
+    TEST_ASSERT(setenv("SSL_CERT_FILE", pem, 1) == 0);
+    TEST_ASSERT(strcmp(http_client_resolve_ca_file(""), pem) == 0);
+    TEST_ASSERT(strcmp(http_client_resolve_ca_file(NULL), pem) == 0);
+    TEST_ASSERT(unsetenv("SSL_CERT_FILE") == 0);
+
+    const char *sys = http_client_resolve_ca_file("");
+    TEST_ASSERT(sys != NULL);
+    TEST_ASSERT(access(sys, R_OK) == 0);
+    test_remove_tree(dir);
+}
+
 static void test_max_recv_cap_and_truncation(void) {
     TEST_ASSERT(MG_MAX_RECV_SIZE > 4UL * 1024UL * 1024UL);
 
@@ -375,6 +395,7 @@ int main(void) {
     test_async_http_roundtrip();
     test_async_http_500_and_timeout();
     test_tls_time_init();
+    test_default_ca_resolution();
     test_max_recv_cap_and_truncation();
     printf("test_openai: OK\n");
     return 0;

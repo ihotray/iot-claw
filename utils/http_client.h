@@ -32,4 +32,7 @@ int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
 /* Seed mongoose built-in TLS time from the host clock so HTTPS does not depend on SNTP. */
 void http_client_init_tls_time(void);
 
+/* Resolve CA file: explicit configured path, else SSL_CERT_FILE, else common system bundle paths. */
+const char *http_client_resolve_ca_file(const char *configured);
+
 #endif

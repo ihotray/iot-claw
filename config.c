@@ -21,7 +21,6 @@ void config_defaults(struct claw_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     snprintf(cfg->model, sizeof(cfg->model), "%s", "gpt-4o-mini");
     snprintf(cfg->api_base, sizeof(cfg->api_base), "%s", "https://api.openai.com/v1");
-    snprintf(cfg->tls_ca_file, sizeof(cfg->tls_ca_file), "%s", "/etc/ssl/certs/ca-certificates.crt");
     snprintf(cfg->workspace, sizeof(cfg->workspace), "%s", "./workspace");
     snprintf(cfg->session, sizeof(cfg->session), "%s", "tui");
     cfg->max_tool_iterations = 8;

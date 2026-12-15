@@ -244,7 +244,7 @@ class ClawSession:
             "model": "mock-model",
             "api_base": api_base,
             "api_key": "",
-            "tls_ca_file": "/nonexistent/ca.pem",
+            "tls_ca_file": "",
             "workspace": workspace,
             "session": session,
             "max_tool_iterations": 8,
@@ -720,6 +720,20 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(https.request_count(), 1)
         cw.send("/exit")
         code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+        # Empty tls_ca_file resolves the system CA via SSL_CERT_FILE.
+        https.script([text_response("sys-ca-ok")])
+        cw_env = self.start_session(
+            env={"SSL_CERT_FILE": cert},
+            session="tlssysca",
+            api_base=https.api_base,
+        )
+        cw_env.send("hi")
+        out = cw_env.read_prompt(timeout=6)
+        self.assertIn("assistant> sys-ca-ok", out)
+        cw_env.send("/exit")
+        code, _ = cw_env.wait_and_read()
         self.assertEqual(code, 0)
 
         # Missing CA: client connects to a plain TCP listener but must fail before TLS handshake.

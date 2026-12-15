@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define HTTP_DEFAULT_TIMEOUT 30
 #define HTTP_DEFAULT_MAX_RESPONSE (4 * 1024 * 1024)
@@ -53,6 +54,25 @@ static void complete_error(struct http_ctx *ctx, const char *msg) {
     resp.error = err;
     deliver(ctx, &resp);
     free(err);
+}
+
+const char *http_client_resolve_ca_file(const char *configured) {
+    if (configured && configured[0] != '\0') return configured;
+    const char *env = getenv("SSL_CERT_FILE");
+    if (env && env[0] != '\0') return env;
+    static const char *candidates[] = {
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        "/usr/local/etc/ssl/cert.pem",
+        NULL
+    };
+    for (size_t i = 0; candidates[i]; i++) {
+        if (access(candidates[i], R_OK) == 0) return candidates[i];
+    }
+    return NULL;
 }
 
 static char *read_ca_file(const char *path) {
@@ -119,10 +139,12 @@ static void http_ev(struct mg_connection *c, int ev, void *ev_data) {
 
     if (ev == MG_EV_CONNECT) {
         if (c->is_tls) {
-            ctx->ca_data = read_ca_file(ctx->ca_file);
+            const char *ca_path = http_client_resolve_ca_file(ctx->ca_file);
+            ctx->ca_data = ca_path ? read_ca_file(ca_path) : NULL;
             if (!ctx->ca_data) {
                 free(ctx->pending_error);
-                ctx->pending_error = strdup("failed to load TLS CA file");
+                ctx->pending_error = strdup(ca_path ? "failed to load TLS CA file"
+                                                    : "no system CA bundle found; set tls_ca_file or SSL_CERT_FILE");
                 c->is_closing = 1;
                 return;
             }

@@ -63,7 +63,7 @@ make test
   "api_key": "",
   "workspace": "./workspace",
   "session": "tui",
-  "tls_ca_file": "/etc/ssl/certs/ca-certificates.crt",
+  "tls_ca_file": "",
   "max_tool_iterations": 8,
   "max_history_messages": 40,
   "request_timeout_sec": 60,
@@ -78,7 +78,7 @@ make test
 
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）。
-- `tls_ca_file` 仅在实际发起 HTTPS 请求时读取；缺失或不可读会在请求时报清晰错误。仅使用 HTTP 配置时不需要该文件存在。HTTPS 使用 mongoose 的 OpenSSL 后端校验证书，可直接加载完整系统 CA bundle（包括 SHA-1/PSS/SHA-3 等根证书），不会出现内置 TLS 解析器对不支持 OID 的刷屏错误。
+- `tls_ca_file` 可留空：留空时按顺序使用 `SSL_CERT_FILE` 环境变量或自动探测系统 CA bundle（`/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt`、`/etc/ssl/ca-bundle.pem`、`/etc/ssl/cert.pem` 等）；显式配置时按指定路径读取，缺失或不可读会在请求时报清晰错误。仅使用 HTTP 配置时不需要该文件存在。HTTPS 使用 mongoose 的 OpenSSL 后端校验证书，可直接加载完整系统 CA bundle（包括 SHA-1/PSS/SHA-3 等根证书），不会出现内置 TLS 解析器对不支持 OID 的刷屏错误。
 - `workspace` 下包含 `skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史）。
 - `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪；磁盘 JSONL 保持追加式，`/clear` 才会清空。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
