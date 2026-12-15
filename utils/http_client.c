@@ -1,0 +1,219 @@
+#include "utils/http_client.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define HTTP_DEFAULT_TIMEOUT 30
+#define HTTP_DEFAULT_MAX_RESPONSE (4 * 1024 * 1024)
+
+struct http_ctx {
+    char *method;
+    char *url;
+    char *headers;
+    char *body;
+    size_t body_len;
+    int timeout_sec;
+    size_t max_response_bytes;
+    char *ca_file;
+    char *ca_data;
+    http_done_fn done;
+    void *userdata;
+    uint64_t deadline;
+    int request_sent;
+    int completed;
+    char *pending_error;
+};
+
+static void ctx_free(struct http_ctx *ctx) {
+    if (!ctx) return;
+    free(ctx->method);
+    free(ctx->url);
+    free(ctx->headers);
+    free(ctx->body);
+    free(ctx->ca_file);
+    free(ctx->ca_data);
+    free(ctx->pending_error);
+    free(ctx);
+}
+
+static void deliver(struct http_ctx *ctx, const struct http_response *resp) {
+    if (ctx->completed) return;
+    ctx->completed = 1;
+    if (ctx->done) ctx->done(ctx->userdata, resp);
+}
+
+static void complete_error(struct http_ctx *ctx, const char *msg) {
+    if (ctx->completed) return;
+    char *err = strdup(msg ? msg : "request failed");
+    if (!err) err = strdup("out of memory");
+    struct http_response resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.error = err;
+    deliver(ctx, &resp);
+    free(err);
+}
+
+static char *read_ca_file(const char *path) {
+    if (!path || !path[0]) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long size = ftell(f);
+    if (size <= 0) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    char *buf = (char *)malloc((size_t)size + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+    if (n != (size_t)size) {
+        free(buf);
+        return NULL;
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
+static void send_request(struct mg_connection *c, struct http_ctx *ctx) {
+    if (ctx->request_sent || ctx->completed) return;
+    struct mg_str host = mg_url_host(ctx->url);
+    const char *uri = mg_url_uri(ctx->url);
+    if (!uri || !uri[0]) uri = "/";
+    unsigned short port = mg_url_port(ctx->url);
+    int default_port = c->is_tls ? 443 : 80;
+
+    char hosthdr[320];
+    if (port != 0 && port != (unsigned short)default_port) {
+        snprintf(hosthdr, sizeof(hosthdr), "%.*s:%u", (int)host.len, host.buf, (unsigned)port);
+    } else {
+        snprintf(hosthdr, sizeof(hosthdr), "%.*s", (int)host.len, host.buf);
+    }
+    const char *method = ctx->method ? ctx->method : "GET";
+    const char *headers = ctx->headers ? ctx->headers : "";
+    mg_printf(c,
+              "%s %s HTTP/1.1\r\n"
+              "Host: %s\r\n"
+              "Connection: close\r\n"
+              "Content-Length: %lu\r\n"
+              "%s\r\n",
+              method, uri, hosthdr, (unsigned long)ctx->body_len, headers);
+    if (ctx->body && ctx->body_len > 0) {
+        mg_send(c, ctx->body, ctx->body_len);
+    }
+    ctx->request_sent = 1;
+}
+
+static void http_ev(struct mg_connection *c, int ev, void *ev_data) {
+    struct http_ctx *ctx = (struct http_ctx *)c->fn_data;
+    if (!ctx) return;
+
+    if (ev == MG_EV_CONNECT) {
+        if (c->is_tls) {
+            ctx->ca_data = read_ca_file(ctx->ca_file);
+            if (!ctx->ca_data) {
+                free(ctx->pending_error);
+                ctx->pending_error = strdup("failed to load TLS CA file");
+                c->is_closing = 1;
+                return;
+            }
+            struct mg_tls_opts opts;
+            memset(&opts, 0, sizeof(opts));
+            opts.ca = mg_str(ctx->ca_data);
+            opts.name = mg_url_host(ctx->url);
+            mg_tls_init(c, &opts);
+        } else {
+            send_request(c, ctx);
+        }
+    } else if (ev == MG_EV_TLS_HS) {
+        send_request(c, ctx);
+    } else if (ev == MG_EV_HTTP_MSG) {
+        if (ctx->completed) return;
+        struct mg_http_message *hm = (struct mg_http_message *)ev_data;
+        int status = mg_http_status(hm);
+        size_t copy_len = hm->body.len;
+        int truncated = 0;
+        if (copy_len > ctx->max_response_bytes) {
+            copy_len = ctx->max_response_bytes;
+            truncated = 1;
+        }
+        char *body = (char *)malloc(copy_len + 1);
+        if (!body) {
+            complete_error(ctx, "out of memory reading response");
+            c->is_closing = 1;
+            return;
+        }
+        if (copy_len > 0) memcpy(body, hm->body.buf, copy_len);
+        body[copy_len] = '\0';
+        struct http_response resp;
+        memset(&resp, 0, sizeof(resp));
+        resp.status = status;
+        resp.body = body;
+        resp.body_len = copy_len;
+        resp.truncated = truncated;
+        deliver(ctx, &resp);
+        free(body);
+        c->is_closing = 1;
+    } else if (ev == MG_EV_ERROR) {
+        if (ctx->completed) return;
+        const char *msg = (const char *)ev_data;
+        free(ctx->pending_error);
+        ctx->pending_error = strdup(msg && msg[0] ? msg : "connection error");
+        c->is_closing = 1;
+    } else if (ev == MG_EV_POLL) {
+        if (!ctx->completed && !c->is_closing && mg_millis() >= ctx->deadline) {
+            complete_error(ctx, "request timed out");
+            c->is_closing = 1;
+        }
+    } else if (ev == MG_EV_CLOSE) {
+        if (!ctx->completed) {
+            complete_error(ctx, ctx->pending_error ? ctx->pending_error : "connection closed before response");
+        }
+        c->fn_data = NULL;
+        ctx_free(ctx);
+    }
+}
+
+static char *copy_str_or_empty(const char *s) {
+    return strdup(s ? s : "");
+}
+
+int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
+                       http_done_fn done, void *userdata) {
+    if (!mgr || !req || !req->method || !req->url || !done) return -1;
+    struct http_ctx *ctx = (struct http_ctx *)calloc(1, sizeof(*ctx));
+    if (!ctx) return -1;
+    ctx->method = strdup(req->method);
+    ctx->url = strdup(req->url);
+    ctx->headers = copy_str_or_empty(req->headers);
+    ctx->ca_file = copy_str_or_empty(req->ca_file);
+    ctx->body_len = req->body_len;
+    if (req->body && req->body_len > 0) {
+        ctx->body = (char *)malloc(req->body_len);
+        if (ctx->body) memcpy(ctx->body, req->body, req->body_len);
+    }
+    ctx->timeout_sec = req->timeout_sec > 0 ? req->timeout_sec : HTTP_DEFAULT_TIMEOUT;
+    ctx->max_response_bytes = req->max_response_bytes > 0 ? req->max_response_bytes : HTTP_DEFAULT_MAX_RESPONSE;
+    ctx->done = done;
+    ctx->userdata = userdata;
+    ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
+    if (!ctx->method || !ctx->url || !ctx->headers || !ctx->ca_file ||
+        (req->body && req->body_len > 0 && !ctx->body)) {
+        ctx_free(ctx);
+        return -1;
+    }
+    struct mg_connection *c = mg_http_connect(mgr, ctx->url, http_ev, ctx);
+    if (!c) {
+        ctx_free(ctx);
+        return -1;
+    }
+    return 0;
+}
