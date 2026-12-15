@@ -1,6 +1,6 @@
 CC ?= cc
 PROG ?= iot-claw
-CPPFLAGS ?= -I. -DMG_TLS=MG_TLS_BUILTIN -D_GNU_SOURCE
+CPPFLAGS ?= -I. -DMG_TLS=MG_TLS_BUILTIN -DMG_MAX_RECV_SIZE=8388608 -D_GNU_SOURCE
 CFLAGS ?= -std=gnu11 -O2 -g -Wall -Wextra -Werror
 LDLIBS ?= -llua -lpthread -lm
 

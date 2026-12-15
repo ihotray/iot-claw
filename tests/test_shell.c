@@ -75,6 +75,29 @@ static void test_timeout_kills_group(void) {
     shell_result_free(&res);
 }
 
+static void test_timeout_kills_descendants(void) {
+    struct shell_options opts = {"/tmp", 1, 65536};
+    struct shell_result res = {0};
+    double start = now_sec();
+    TEST_ASSERT(shell_exec("sleep 30 & echo $!; wait", &opts, &res) == 0);
+    double elapsed = now_sec() - start;
+    TEST_ASSERT(res.timed_out == 1);
+    TEST_ASSERT(elapsed < 3.0);
+    TEST_ASSERT(res.stdout_len > 0);
+    long child_pid = strtol(res.stdout_buf, NULL, 10);
+    TEST_ASSERT(child_pid > 0);
+    int gone = 0;
+    for (int i = 0; i < 150; i++) {
+        if (kill((pid_t)child_pid, 0) == -1 && errno == ESRCH) {
+            gone = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    TEST_ASSERT(gone);
+    shell_result_free(&res);
+}
+
 static void test_truncation(void) {
     struct shell_options opts = {"/tmp", 2, 16};
     struct shell_result res = {0};
@@ -121,6 +144,7 @@ static void test_setup_errors(void) {
 int main(void) {
     test_basic_and_failure();
     test_timeout_kills_group();
+    test_timeout_kills_descendants();
     test_truncation();
     test_env_isolation();
     test_setup_errors();

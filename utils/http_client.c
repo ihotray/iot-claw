@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define HTTP_DEFAULT_TIMEOUT 30
 #define HTTP_DEFAULT_MAX_RESPONSE (4 * 1024 * 1024)
@@ -182,6 +183,15 @@ static void http_ev(struct mg_connection *c, int ev, void *ev_data) {
     }
 }
 
+void http_client_init_tls_time(void) {
+    if (mg_boot_timestamp_ms != 0) return;
+    time_t now = time(NULL);
+    if (now <= 0) return;
+    uint64_t wall_ms = (uint64_t)now * 1000ULL;
+    uint64_t uptime_ms = mg_millis();
+    if (wall_ms > uptime_ms) mg_boot_timestamp_ms = wall_ms - uptime_ms;
+}
+
 static char *copy_str_or_empty(const char *s) {
     return strdup(s ? s : "");
 }
@@ -189,6 +199,7 @@ static char *copy_str_or_empty(const char *s) {
 int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
                        http_done_fn done, void *userdata) {
     if (!mgr || !req || !req->method || !req->url || !done) return -1;
+    http_client_init_tls_time();
     struct http_ctx *ctx = (struct http_ctx *)calloc(1, sizeof(*ctx));
     if (!ctx) return -1;
     ctx->method = strdup(req->method);

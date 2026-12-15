@@ -77,7 +77,7 @@ make test
 
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）。
-- `tls_ca_file` 仅在实际发起 HTTPS 请求时读取；缺失或不可读会在请求时报清晰错误。仅使用 HTTP 配置时不需要该文件存在。
+- `tls_ca_file` 仅在实际发起 HTTPS 请求时读取；缺失或不可读会在请求时报清晰错误。仅使用 HTTP 配置时不需要该文件存在。HTTPS 证书校验使用宿主系统时间初始化，不依赖外部 SNTP/UDP 123 访问。
 - `workspace` 下包含 `skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史）。
 - `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪；磁盘 JSONL 保持追加式，`/clear` 才会清空。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
@@ -142,7 +142,7 @@ return {
 }
 ```
 
-- 每次调用使用独立 `lua_State`，只开放安全标准库（base/table/string/math/utf8/coroutine），不开放 `io`、`os`、`package`、`debug`，并设置指令上限防止死循环。
+- 每次调用使用独立 `lua_State`，只开放安全标准库（base/table/string/math/utf8），不开放 `io`、`os`、`package`、`debug`、`coroutine`，并屏蔽 `pcall`、`xpcall`、`load`、`dofile`、`loadfile`，使指令上限错误无法被 Lua 捕获；同时限制 Lua 内存（8 MiB）、指令数（100000）和结果大小（1 MiB）防止死循环或资源耗尽。
 - 语法错误、缺字段、重名脚本会被跳过并记录警告。
 - 示例文件见 `workspace/tools/text_stats.lua`。
 

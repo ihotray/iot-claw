@@ -1,6 +1,7 @@
 #include "config.h"
 #include "provider/openai.h"
 #include "tests/test_util.h"
+#include "utils/http_client.h"
 #include "utils/mongoose.h"
 
 #include <arpa/inet.h>
@@ -295,11 +296,86 @@ static void test_async_http_500_and_timeout(void) {
     mg_mgr_free(&mgr);
 }
 
+struct raw_http_state {
+    int done;
+    int status;
+    size_t len;
+    int truncated;
+    char *body;
+    char *error;
+};
+
+static void on_raw_http_done(void *ud, const struct http_response *resp) {
+    struct raw_http_state *st = (struct raw_http_state *)ud;
+    st->done = 1;
+    st->status = resp->status;
+    st->len = resp->body_len;
+    st->truncated = resp->truncated;
+    if (resp->body) {
+        st->body = (char *)malloc(resp->body_len + 1);
+        if (st->body) {
+            memcpy(st->body, resp->body, resp->body_len);
+            st->body[resp->body_len] = '\0';
+        }
+    }
+    if (resp->error) st->error = strdup(resp->error);
+}
+
+static void test_tls_time_init(void) {
+    mg_boot_timestamp_ms = 0;
+    http_client_init_tls_time();
+    TEST_ASSERT(mg_boot_timestamp_ms != 0);
+    uint64_t now_ms = mg_now();
+    uint64_t wall_ms = (uint64_t)time(NULL) * 1000ULL;
+    uint64_t diff = now_ms > wall_ms ? now_ms - wall_ms : wall_ms - now_ms;
+    TEST_ASSERT(diff < 5000);
+}
+
+static void test_max_recv_cap_and_truncation(void) {
+    TEST_ASSERT(MG_MAX_RECV_SIZE > 4UL * 1024UL * 1024UL);
+
+    struct mock_server srv;
+    const char *body = "{\"long\":\"abcdefghijklmnopqrstuvwxyz0123456789\"}";
+    mock_start(&srv, 200, "OK", body, 0);
+
+    struct mg_mgr mgr;
+    mg_log_set(MG_LL_ERROR);
+    mg_mgr_init(&mgr);
+    char url[256];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/data", srv.port);
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "GET";
+    req.url = url;
+    req.headers = "";
+    req.timeout_sec = 5;
+    req.max_response_bytes = 16;
+    req.ca_file = "/nonexistent/ca.pem";
+
+    struct raw_http_state st;
+    memset(&st, 0, sizeof(st));
+    TEST_ASSERT(http_request_async(&mgr, &req, on_raw_http_done, &st) == 0);
+    double deadline = now_ms() + 3000;
+    while (!st.done && now_ms() < deadline) mg_mgr_poll(&mgr, 10);
+    TEST_ASSERT(st.done == 1);
+    TEST_ASSERT(st.error == NULL);
+    TEST_ASSERT(st.status == 200);
+    TEST_ASSERT(st.truncated == 1);
+    TEST_ASSERT(st.len == 16);
+    TEST_ASSERT(st.body != NULL && strncmp(st.body, "{\"long\":\"abcdefg", 16) == 0);
+    free(st.body);
+    free(st.error);
+    mock_finish(&srv);
+    mg_mgr_free(&mgr);
+}
+
 int main(void) {
     test_url_and_build_request();
     test_parse_response();
     test_async_http_roundtrip();
     test_async_http_500_and_timeout();
+    test_tls_time_init();
+    test_max_recv_cap_and_truncation();
     printf("test_openai: OK\n");
     return 0;
 }

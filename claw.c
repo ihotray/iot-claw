@@ -15,6 +15,7 @@
 #include "provider/openai.h"
 #include "secret.h"
 #include "utils/fs_util.h"
+#include "utils/http_client.h"
 #include "utils/mongoose.h"
 
 static volatile sig_atomic_t s_signo;
@@ -90,6 +91,7 @@ int claw_main(struct claw_option *opts) {
 
     mg_mgr_init(&mgr);
     mgr_inited = 1;
+    http_client_init_tls_time();
 
     mem = memory_create(cfg.workspace, cfg.session, cfg.max_history_messages);
     if (!mem) {

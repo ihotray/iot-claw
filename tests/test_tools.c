@@ -238,11 +238,66 @@ static void test_shell_blocking(void) {
     test_remove_tree(ws);
 }
 
+static void test_hostile_lua_limits(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    write_tool_file(ws, "pcall_loop.lua",
+        "return { name = \"pcall_loop\", description = \"pcall loop\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) while true do pcall(function() while true do end end) end end }\n");
+    write_tool_file(ws, "coro_loop.lua",
+        "return { name = \"coro_loop\", description = \"coro loop\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) while true do local co = coroutine.create(function() while true do end end); "
+        "coroutine.resume(co) end end }\n");
+    write_tool_file(ws, "big_string.lua",
+        "return { name = \"big_string\", description = \"big string\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) return string.rep(\"x\", 100000000) end }\n");
+    write_tool_file(ws, "big_table.lua",
+        "return { name = \"big_table\", description = \"big table\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) local t = {}; for i = 1, 25 do t = { t, t } end; return t end }\n");
+    write_tool_file(ws, "top_pcall.lua",
+        "while true do pcall(function() while true do end end) end\n"
+        "return { name = \"top_pcall\", description = \"top pcall\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) return \"bad\" end }\n");
+
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    double start = now_sec();
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+    TEST_ASSERT(now_sec() - start < 2.0);
+    TEST_ASSERT(tools_has(reg, "top_pcall") == 0);
+    TEST_ASSERT(tools_has(reg, "pcall_loop") == 1);
+    TEST_ASSERT(tools_has(reg, "coro_loop") == 1);
+    TEST_ASSERT(tools_has(reg, "big_string") == 1);
+    TEST_ASSERT(tools_has(reg, "big_table") == 1);
+
+    const char *names[] = {"pcall_loop", "coro_loop", "big_string", "big_table"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        int is_error = 0;
+        double t0 = now_sec();
+        char *res = tools_execute_blocking(reg, names[i], "{}", &is_error);
+        double elapsed = now_sec() - t0;
+        TEST_ASSERT(res != NULL);
+        TEST_ASSERT(is_error == 1);
+        TEST_ASSERT(strstr(res, "error") != NULL);
+        TEST_ASSERT(elapsed < 2.0);
+        free(res);
+    }
+    tools_registry_destroy(reg);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_registry_and_schema();
     test_invalid_and_duplicate_lua_skipped();
     test_text_stats_and_errors();
     test_shell_blocking();
+    test_hostile_lua_limits();
     printf("test_tools: OK\n");
     return 0;
 }

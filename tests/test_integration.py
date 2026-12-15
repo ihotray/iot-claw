@@ -5,6 +5,7 @@ import json
 import os
 import select
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -18,11 +19,12 @@ PROMPT = b"you> "
 
 
 class MockOpenAIServer:
-    def __init__(self):
+    def __init__(self, tls=False, certfile=None, keyfile=None):
         self.requests = []
         self._script = []
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
+        self.scheme = "https" if tls else "http"
         self.default_spec = {
             "status": 200,
             "body": {"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
@@ -91,11 +93,15 @@ class MockOpenAIServer:
 
         self.httpd = Server(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
+        if tls:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+            self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property
     def api_base(self):
-        return f"http://127.0.0.1:{self.port}/v1"
+        return f"{self.scheme}://127.0.0.1:{self.port}/v1"
 
     def start(self):
         self.thread.start()
@@ -374,8 +380,14 @@ class IntegrationTests(unittest.TestCase):
         self.server.stop()
         shutil.rmtree(self.workspace, ignore_errors=True)
 
-    def start_session(self, overrides=None, env=None, session="test"):
-        cw = ClawSession(self.workspace, self.server.api_base, overrides=overrides, env=env, session=session)
+    def start_session(self, overrides=None, env=None, session="test", api_base=None):
+        cw = ClawSession(
+            self.workspace,
+            api_base or self.server.api_base,
+            overrides=overrides,
+            env=env,
+            session=session,
+        )
         self.addCleanup(cw.close)
         cw.read_prompt()
         return cw
@@ -668,6 +680,59 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.server.request_count() - len(reqs), 2)
         session_file = os.path.join(self.workspace, "sessions", "maxiter.jsonl")
         self.assertEqual(read_jsonl(session_file), [])
+        cw2.send("/exit")
+        code, _ = cw2.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_provider_error_redaction(self):
+        self.server.script([
+            {"status": 500, "body": {"error": "bad key sk-test-key"}},
+            text_response("recovered"),
+        ])
+        cw = self.start_session(session="redact")
+        cw.send("hi")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("error>", out)
+        self.assertIn("HTTP 500", out)
+        self.assertNotIn("sk-test-key", out)
+        cw.send("next")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> recovered", out)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_https_tls_and_missing_ca(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cert = os.path.join(repo_root, "tests", "tls_cert.pem")
+        key = os.path.join(repo_root, "tests", "tls_key.pem")
+        https = MockOpenAIServer(tls=True, certfile=cert, keyfile=key).start()
+        self.addCleanup(https.stop)
+        https.script([text_response("tls-pong")])
+        cw = self.start_session(
+            overrides={"tls_ca_file": cert},
+            session="tlsok",
+            api_base=https.api_base,
+        )
+        cw.send("hi")
+        out = cw.read_prompt(timeout=6)
+        self.assertIn("assistant> tls-pong", out)
+        self.assertEqual(https.request_count(), 1)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+        # Missing CA: client connects to a plain TCP listener but must fail before TLS handshake.
+        cw2 = self.start_session(
+            overrides={"tls_ca_file": "/nonexistent/ca.pem"},
+            session="tlsbad",
+            api_base=f"https://127.0.0.1:{self.server.port}/v1",
+        )
+        cw2.send("hi")
+        out = cw2.read_prompt(timeout=5)
+        self.assertIn("error>", out)
+        self.assertIn("CA", out)
+        self.assertEqual(self.server.request_count(), 0)
         cw2.send("/exit")
         code, _ = cw2.wait_and_read()
         self.assertEqual(code, 0)
