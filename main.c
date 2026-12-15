@@ -7,7 +7,7 @@
 
 static void print_usage(FILE *out, const char *prog, const struct claw_option *defaults) {
     fprintf(out,
-            "iot-claw - lightweight PicoClaw-style IoT assistant\n"
+            "iot-claw - lightweight IoT assistant\n"
             "Usage: %s [OPTIONS]\n"
             "  -c PATH   - config file, default: '%s'\n"
             "  -w DIR    - workspace directory, default: './workspace' or config value\n"
