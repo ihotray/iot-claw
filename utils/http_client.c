@@ -104,20 +104,24 @@ static char *read_ca_file(const char *path) {
     return buf;
 }
 
-static void send_request(struct mg_connection *c, struct http_ctx *ctx) {
-    if (ctx->request_sent || ctx->completed) return;
+static void format_host_header(const struct http_ctx *ctx, struct mg_connection *c,
+                               char *buf, size_t len) {
     struct mg_str host = mg_url_host(ctx->url);
-    const char *uri = mg_url_uri(ctx->url);
-    if (!uri || !uri[0]) uri = "/";
     unsigned short port = mg_url_port(ctx->url);
     int default_port = c->is_tls ? 443 : 80;
-
-    char hosthdr[320];
     if (port != 0 && port != (unsigned short)default_port) {
-        snprintf(hosthdr, sizeof(hosthdr), "%.*s:%u", (int)host.len, host.buf, (unsigned)port);
+        snprintf(buf, len, "%.*s:%u", (int)host.len, host.buf, (unsigned)port);
     } else {
-        snprintf(hosthdr, sizeof(hosthdr), "%.*s", (int)host.len, host.buf);
+        snprintf(buf, len, "%.*s", (int)host.len, host.buf);
     }
+}
+
+static void send_request(struct mg_connection *c, struct http_ctx *ctx) {
+    if (ctx->request_sent || ctx->completed) return;
+    char hosthdr[320];
+    format_host_header(ctx, c, hosthdr, sizeof(hosthdr));
+    const char *uri = mg_url_uri(ctx->url);
+    if (!uri || !uri[0]) uri = "/";
     const char *method = ctx->method ? ctx->method : "GET";
     const char *headers = ctx->headers ? ctx->headers : "";
     mg_printf(c,
@@ -133,75 +137,109 @@ static void send_request(struct mg_connection *c, struct http_ctx *ctx) {
     ctx->request_sent = 1;
 }
 
-static void http_ev(struct mg_connection *c, int ev, void *ev_data) {
+static void set_pending_error(struct mg_connection *c, struct http_ctx *ctx, const char *msg) {
+    free(ctx->pending_error);
+    ctx->pending_error = strdup(msg);
+    c->is_closing = 1;
+}
+
+static void http_ev_connect_cb(struct mg_connection *c, struct http_ctx *ctx) {
+    if (!c->is_tls) {
+        send_request(c, ctx);
+        return;
+    }
+    const char *ca_path = http_client_resolve_ca_file(ctx->ca_file);
+    ctx->ca_data = ca_path ? read_ca_file(ca_path) : NULL;
+    if (!ctx->ca_data) {
+        set_pending_error(c, ctx, ca_path ? "failed to load TLS CA file"
+                                          : "no system CA bundle found; set tls_ca_file or SSL_CERT_FILE");
+        return;
+    }
+    struct mg_tls_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.ca = mg_str(ctx->ca_data);
+    opts.name = mg_url_host(ctx->url);
+    mg_tls_init(c, &opts);
+}
+
+static void http_ev_tls_hs_cb(struct mg_connection *c, struct http_ctx *ctx) {
+    send_request(c, ctx);
+}
+
+static void http_ev_http_msg_cb(struct mg_connection *c, struct http_ctx *ctx, void *ev_data) {
+    if (ctx->completed) return;
+    struct mg_http_message *hm = (struct mg_http_message *)ev_data;
+    size_t copy_len = hm->body.len;
+    int truncated = 0;
+    if (copy_len > ctx->max_response_bytes) {
+        copy_len = ctx->max_response_bytes;
+        truncated = 1;
+    }
+    char *body = (char *)malloc(copy_len + 1);
+    if (!body) {
+        complete_error(ctx, "out of memory reading response");
+        c->is_closing = 1;
+        return;
+    }
+    if (copy_len > 0) memcpy(body, hm->body.buf, copy_len);
+    body[copy_len] = '\0';
+    struct http_response resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.status = mg_http_status(hm);
+    resp.body = body;
+    resp.body_len = copy_len;
+    resp.truncated = truncated;
+    deliver(ctx, &resp);
+    free(body);
+    c->is_closing = 1;
+}
+
+static void http_ev_error_cb(struct mg_connection *c, struct http_ctx *ctx, void *ev_data) {
+    if (ctx->completed) return;
+    const char *msg = (const char *)ev_data;
+    set_pending_error(c, ctx, msg && msg[0] ? msg : "connection error");
+}
+
+static void http_ev_poll_cb(struct mg_connection *c, struct http_ctx *ctx) {
+    if (!ctx->completed && !c->is_closing && mg_millis() >= ctx->deadline) {
+        complete_error(ctx, "request timed out");
+        c->is_closing = 1;
+    }
+}
+
+static void http_ev_close_cb(struct mg_connection *c, struct http_ctx *ctx) {
+    if (!ctx->completed) {
+        complete_error(ctx, ctx->pending_error ? ctx->pending_error : "connection closed before response");
+    }
+    c->fn_data = NULL;
+    ctx_free(ctx);
+}
+
+static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
     struct http_ctx *ctx = (struct http_ctx *)c->fn_data;
     if (!ctx) return;
 
-    if (ev == MG_EV_CONNECT) {
-        if (c->is_tls) {
-            const char *ca_path = http_client_resolve_ca_file(ctx->ca_file);
-            ctx->ca_data = ca_path ? read_ca_file(ca_path) : NULL;
-            if (!ctx->ca_data) {
-                free(ctx->pending_error);
-                ctx->pending_error = strdup(ca_path ? "failed to load TLS CA file"
-                                                    : "no system CA bundle found; set tls_ca_file or SSL_CERT_FILE");
-                c->is_closing = 1;
-                return;
-            }
-            struct mg_tls_opts opts;
-            memset(&opts, 0, sizeof(opts));
-            opts.ca = mg_str(ctx->ca_data);
-            opts.name = mg_url_host(ctx->url);
-            mg_tls_init(c, &opts);
-        } else {
-            send_request(c, ctx);
-        }
-    } else if (ev == MG_EV_TLS_HS) {
-        send_request(c, ctx);
-    } else if (ev == MG_EV_HTTP_MSG) {
-        if (ctx->completed) return;
-        struct mg_http_message *hm = (struct mg_http_message *)ev_data;
-        int status = mg_http_status(hm);
-        size_t copy_len = hm->body.len;
-        int truncated = 0;
-        if (copy_len > ctx->max_response_bytes) {
-            copy_len = ctx->max_response_bytes;
-            truncated = 1;
-        }
-        char *body = (char *)malloc(copy_len + 1);
-        if (!body) {
-            complete_error(ctx, "out of memory reading response");
-            c->is_closing = 1;
-            return;
-        }
-        if (copy_len > 0) memcpy(body, hm->body.buf, copy_len);
-        body[copy_len] = '\0';
-        struct http_response resp;
-        memset(&resp, 0, sizeof(resp));
-        resp.status = status;
-        resp.body = body;
-        resp.body_len = copy_len;
-        resp.truncated = truncated;
-        deliver(ctx, &resp);
-        free(body);
-        c->is_closing = 1;
-    } else if (ev == MG_EV_ERROR) {
-        if (ctx->completed) return;
-        const char *msg = (const char *)ev_data;
-        free(ctx->pending_error);
-        ctx->pending_error = strdup(msg && msg[0] ? msg : "connection error");
-        c->is_closing = 1;
-    } else if (ev == MG_EV_POLL) {
-        if (!ctx->completed && !c->is_closing && mg_millis() >= ctx->deadline) {
-            complete_error(ctx, "request timed out");
-            c->is_closing = 1;
-        }
-    } else if (ev == MG_EV_CLOSE) {
-        if (!ctx->completed) {
-            complete_error(ctx, ctx->pending_error ? ctx->pending_error : "connection closed before response");
-        }
-        c->fn_data = NULL;
-        ctx_free(ctx);
+    switch (ev) {
+        case MG_EV_CONNECT:
+            http_ev_connect_cb(c, ctx);
+            break;
+        case MG_EV_TLS_HS:
+            http_ev_tls_hs_cb(c, ctx);
+            break;
+        case MG_EV_HTTP_MSG:
+            http_ev_http_msg_cb(c, ctx, ev_data);
+            break;
+        case MG_EV_ERROR:
+            http_ev_error_cb(c, ctx, ev_data);
+            break;
+        case MG_EV_POLL:
+            http_ev_poll_cb(c, ctx);
+            break;
+        case MG_EV_CLOSE:
+            http_ev_close_cb(c, ctx);
+            break;
+        default:
+            break;
     }
 }
 
@@ -218,12 +256,10 @@ static char *copy_str_or_empty(const char *s) {
     return strdup(s ? s : "");
 }
 
-int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
-                       http_done_fn done, void *userdata) {
-    if (!mgr || !req || !req->method || !req->url || !done) return -1;
-    http_client_init_tls_time();
+static struct http_ctx *http_ctx_create(const struct http_request *req, http_done_fn done,
+                                        void *userdata) {
     struct http_ctx *ctx = (struct http_ctx *)calloc(1, sizeof(*ctx));
-    if (!ctx) return -1;
+    if (!ctx) return NULL;
     ctx->method = strdup(req->method);
     ctx->url = strdup(req->url);
     ctx->headers = copy_str_or_empty(req->headers);
@@ -241,10 +277,18 @@ int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
     if (!ctx->method || !ctx->url || !ctx->headers || !ctx->ca_file ||
         (req->body && req->body_len > 0 && !ctx->body)) {
         ctx_free(ctx);
-        return -1;
+        return NULL;
     }
-    struct mg_connection *c = mg_http_connect(mgr, ctx->url, http_ev, ctx);
-    if (!c) {
+    return ctx;
+}
+
+int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
+                       http_done_fn done, void *userdata) {
+    if (!mgr || !req || !req->method || !req->url || !done) return -1;
+    http_client_init_tls_time();
+    struct http_ctx *ctx = http_ctx_create(req, done, userdata);
+    if (!ctx) return -1;
+    if (!mg_http_connect(mgr, ctx->url, http_cb, ctx)) {
         ctx_free(ctx);
         return -1;
     }
