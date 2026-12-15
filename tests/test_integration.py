@@ -138,6 +138,88 @@ def text_response(content):
     }
 
 
+def tool_call_response(name, arguments, call_id="call_1"):
+    args = arguments if isinstance(arguments, str) else json.dumps(arguments)
+    return {
+        "status": 200,
+        "body": {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": args},
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+    }
+
+
+def find_tool_function(req_json, name):
+    for tool in req_json.get("tools", []) or []:
+        fn = tool.get("function", {})
+        if fn.get("name") == name:
+            return fn
+    return None
+
+
+def copy_repo_path(relpath, workspace):
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = os.path.join(repo_root, relpath)
+    inside_workspace = relpath[len("workspace/"):] if relpath.startswith("workspace/") else relpath
+    dst = os.path.join(workspace, inside_workspace)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy2(src, dst)
+
+
+class MockWeatherServer:
+    def __init__(self, body="Chengdu: Sunny 20C\n"):
+        self.requests = []
+        self.body = body
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                server.requests.append(self.path)
+                payload = server.body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+                self.close_connection = True
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self.httpd = Server(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+
 def deep_merge(base, extra):
     for key, value in (extra or {}).items():
         if isinstance(value, dict) and isinstance(base.get(key), dict):
@@ -450,6 +532,142 @@ class IntegrationTests(unittest.TestCase):
         cw2.send("next")
         out = cw2.read_prompt(timeout=3)
         self.assertIn("assistant> after-timeout", out)
+        cw2.send("/exit")
+        code, _ = cw2.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_weather_skill_shell_curl(self):
+        copy_repo_path("workspace/skills/weather/SKILL.md", self.workspace)
+        weather = MockWeatherServer().start()
+        self.addCleanup(weather.stop)
+        command = f"curl -s http://127.0.0.1:{weather.port}/weather/Chengdu"
+        self.server.script([
+            tool_call_response("shell", {"command": command}, call_id="call_w1"),
+            text_response("Chengdu is sunny, 20C."),
+        ])
+        cw = self.start_session()
+        cw.send("成都天气怎么样")
+        out = cw.read_prompt(timeout=6)
+        self.assertIn("assistant> Chengdu is sunny, 20C.", out)
+
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), 2)
+        first = reqs[0]["json"]
+        system = first["messages"][0]
+        self.assertEqual(system["role"], "system")
+        self.assertIn("weather", system["content"])
+        self.assertIn("wttr.in", system["content"])
+        self.assertIn("shell", system["content"])
+        shell_fn = find_tool_function(first, "shell")
+        self.assertIsNotNone(shell_fn)
+        cmd_param = shell_fn["parameters"]["properties"]["command"]
+        self.assertEqual(cmd_param["type"], "string")
+
+        second_msgs = reqs[1]["json"]["messages"]
+        tool_msg = second_msgs[-1]
+        self.assertEqual(tool_msg["role"], "tool")
+        self.assertEqual(tool_msg["tool_call_id"], "call_w1")
+        tool_result = json.loads(tool_msg["content"])
+        self.assertEqual(tool_result["exit_code"], 0)
+        self.assertIn("Chengdu: Sunny 20C", tool_result["stdout"])
+        self.assertEqual(weather.requests, ["/weather/Chengdu"])
+
+        session_file = os.path.join(self.workspace, "sessions", "test.jsonl")
+        lines = read_jsonl(session_file)
+        self.assertEqual([m["role"] for m in lines], ["user", "assistant", "tool", "assistant"])
+        self.assertIn("tool_calls", lines[1])
+        self.assertEqual(lines[3]["content"], "Chengdu is sunny, 20C.")
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_lua_tool_text_stats(self):
+        copy_repo_path("workspace/tools/text_stats.lua", self.workspace)
+        self.server.script([
+            tool_call_response("text_stats", {"text": "hello world"}, call_id="call_l1"),
+            text_response("done"),
+        ])
+        cw = self.start_session()
+        cw.send("count text")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> done", out)
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), 2)
+        self.assertIsNotNone(find_tool_function(reqs[0]["json"], "text_stats"))
+        tool_msg = reqs[1]["json"]["messages"][-1]
+        self.assertEqual(tool_msg["role"], "tool")
+        self.assertEqual(tool_msg["tool_call_id"], "call_l1")
+        stats = json.loads(tool_msg["content"])
+        self.assertEqual(stats["words"], 2)
+        self.assertEqual(stats["chars"], 11)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_shell_env_isolation_and_tool_errors(self):
+        self.server.script([
+            tool_call_response("shell", {"command": "env"}, call_id="call_e1"),
+            text_response("env-done"),
+        ])
+        cw = self.start_session(env={"IOT_CLAW_API_KEY": "sk-test-secret-123"}, session="env")
+        cw.send("show env")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> env-done", out)
+        reqs = self.server.get_requests()
+        self.assertEqual(reqs[0]["headers"].get("authorization"), "Bearer sk-test-secret-123")
+        env_result = json.loads(reqs[1]["json"]["messages"][-1]["content"])
+        self.assertEqual(env_result["exit_code"], 0)
+        self.assertNotIn("sk-test-secret-123", env_result["stdout"])
+        self.assertNotIn("IOT_CLAW_API_KEY", env_result["stdout"])
+
+        self.server.script([
+            tool_call_response("shell", {"command": "exit 3"}, call_id="call_f1"),
+            text_response("after-fail"),
+        ])
+        cw2 = self.start_session(session="shfail")
+        cw2.send("fail command")
+        out = cw2.read_prompt(timeout=5)
+        self.assertIn("assistant> after-fail", out)
+        reqs = self.server.get_requests()
+        fail_result = json.loads(reqs[-1]["json"]["messages"][-1]["content"])
+        self.assertEqual(fail_result["exit_code"], 3)
+        cw2.send("/exit")
+        code, _ = cw2.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_busy_while_tool_running_and_max_iterations(self):
+        self.server.script([
+            tool_call_response("shell", {"command": "sleep 1; printf tool-done"}, call_id="call_b1"),
+            text_response("tool-final"),
+        ])
+        cw = self.start_session()
+        cw.send("first")
+        self.server.wait_for_requests(1)
+        cw.send("second")
+        out = cw.read_prompt(timeout=3)
+        self.assertIn("busy: current task is still running", out)
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> tool-final", out)
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), 2)
+        for req in reqs:
+            for m in req["json"]["messages"]:
+                self.assertNotEqual(m.get("content"), "second")
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+        # max_tool_iterations=1: second tool_calls response exceeds limit, staged turn discarded.
+        again = tool_call_response("shell", {"command": "printf again"}, call_id="call_m1")
+        self.server.script([again, again])
+        cw2 = self.start_session(overrides={"max_tool_iterations": 1}, session="maxiter")
+        cw2.send("loop")
+        out = cw2.read_prompt(timeout=5)
+        self.assertIn("error>", out)
+        self.assertIn("tool iterations", out)
+        self.assertEqual(self.server.request_count() - len(reqs), 2)
+        session_file = os.path.join(self.workspace, "sessions", "maxiter.jsonl")
+        self.assertEqual(read_jsonl(session_file), [])
         cw2.send("/exit")
         code, _ = cw2.wait_and_read()
         self.assertEqual(code, 0)
