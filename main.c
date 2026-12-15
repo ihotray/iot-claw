@@ -5,56 +5,59 @@
 #include "claw.h"
 #include "utils/mongoose.h"
 
-static void usage(const char *prog, FILE *out) {
+static void print_usage(FILE *out, const char *prog, const struct claw_option *defaults) {
     fprintf(out,
             "iot-claw - lightweight PicoClaw-style IoT assistant\n"
             "Usage: %s [OPTIONS]\n"
-            "  -c PATH   - config file, default: './config.json'\n"
+            "  -c PATH   - config file, default: '%s'\n"
             "  -w DIR    - workspace directory, default: './workspace' or config value\n"
             "  -s KEY    - session key, default: 'tui' or config value\n"
             "  -v LEVEL  - debug level, 0..4, default: %d\n"
             "  -h        - show this help\n",
-            prog, MG_LL_INFO);
+            prog, defaults->config_path ? defaults->config_path : "./config.json",
+            defaults->debug_level);
+}
+
+static void usage(const char *prog, struct claw_option *default_opts) {
+    print_usage(stderr, prog, default_opts);
+    exit(EXIT_FAILURE);
+}
+
+static void parse_args(int argc, char *argv[], struct claw_option *opts) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0) {
+            print_usage(stdout, argv[0], opts);
+            exit(EXIT_SUCCESS);
+        } else if (strcmp(argv[i], "-c") == 0) {
+            if (++i >= argc) usage(argv[0], opts);
+            opts->config_path = argv[i];
+        } else if (strcmp(argv[i], "-w") == 0) {
+            if (++i >= argc) usage(argv[0], opts);
+            opts->workspace = argv[i];
+        } else if (strcmp(argv[i], "-s") == 0) {
+            if (++i >= argc) usage(argv[0], opts);
+            opts->session = argv[i];
+        } else if (strcmp(argv[i], "-v") == 0) {
+            if (++i >= argc) usage(argv[0], opts);
+            opts->debug_level = atoi(argv[i]);
+        } else {
+            usage(argv[0], opts);
+        }
+    }
 }
 
 int main(int argc, char *argv[]) {
-    struct claw_option opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.config_path = "./config.json";
-    opts.debug_level = MG_LL_INFO;
+    struct claw_option opts = {
+        .config_path = "./config.json",
+        .workspace = NULL,
+        .session = NULL,
+        .debug_level = MG_LL_INFO,
+    };
 
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-h") == 0) {
-            usage(argv[0], stdout);
-            return 0;
-        } else if (strcmp(argv[i], "-c") == 0) {
-            if (++i >= argc) {
-                usage(argv[0], stderr);
-                return 1;
-            }
-            opts.config_path = argv[i];
-        } else if (strcmp(argv[i], "-w") == 0) {
-            if (++i >= argc) {
-                usage(argv[0], stderr);
-                return 1;
-            }
-            opts.workspace = argv[i];
-        } else if (strcmp(argv[i], "-s") == 0) {
-            if (++i >= argc) {
-                usage(argv[0], stderr);
-                return 1;
-            }
-            opts.session = argv[i];
-        } else if (strcmp(argv[i], "-v") == 0) {
-            if (++i >= argc) {
-                usage(argv[0], stderr);
-                return 1;
-            }
-            opts.debug_level = atoi(argv[i]);
-        } else {
-            usage(argv[0], stderr);
-            return 1;
-        }
-    }
-    return claw_main(&opts);
+    parse_args(argc, argv, &opts);
+
+    MG_INFO(("iot-claw version : v%s", MG_VERSION));
+    claw_main(&opts);
+
+    return 0;
 }
