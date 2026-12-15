@@ -1,0 +1,284 @@
+#include "extension/shell.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static void set_error(struct shell_result *res, const char *msg) {
+    res->error = strdup(msg);
+}
+
+static double now_sec(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static char **build_env(void) {
+    static const char *allowed[] = {
+        "PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER",
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+        "no_proxy", "NO_PROXY", NULL
+    };
+    size_t count = 0;
+    while (allowed[count]) count++;
+    char **envp = (char **)calloc(count + 1, sizeof(char *));
+    if (!envp) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *val = getenv(allowed[i]);
+        if (!val) continue;
+        size_t nlen = strlen(allowed[i]);
+        size_t vlen = strlen(val);
+        char *entry = (char *)malloc(nlen + vlen + 2);
+        if (!entry) continue;
+        memcpy(entry, allowed[i], nlen);
+        entry[nlen] = '=';
+        memcpy(entry + nlen + 1, val, vlen + 1);
+        envp[out++] = entry;
+    }
+    envp[out] = NULL;
+    return envp;
+}
+
+static void free_env(char **envp) {
+    if (!envp) return;
+    for (char **p = envp; *p; p++) free(*p);
+    free(envp);
+}
+
+static int append_output(char **buf, size_t *len, const char *data, size_t n) {
+    char *grown = (char *)realloc(*buf, *len + n + 1);
+    if (!grown) return -1;
+    *buf = grown;
+    memcpy(grown + *len, data, n);
+    *len += n;
+    grown[*len] = '\0';
+    return 0;
+}
+
+void shell_result_free(struct shell_result *res) {
+    if (!res) return;
+    free(res->stdout_buf);
+    free(res->stderr_buf);
+    free(res->error);
+    memset(res, 0, sizeof(*res));
+}
+
+int shell_exec(const char *command, const struct shell_options *opts, struct shell_result *res) {
+    if (!res) return -1;
+    memset(res, 0, sizeof(*res));
+    if (!command || command[0] == '\0') {
+        set_error(res, "empty command");
+        return -1;
+    }
+
+    const char *cwd = (opts && opts->cwd && opts->cwd[0]) ? opts->cwd : ".";
+    int timeout_sec = (opts && opts->timeout_sec > 0) ? opts->timeout_sec : 15;
+    size_t max_output = (opts && opts->max_output_bytes > 0) ? opts->max_output_bytes : 65536;
+
+    struct stat st;
+    if (stat(cwd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        set_error(res, "invalid working directory");
+        return -1;
+    }
+
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+        set_error(res, "pipe failed");
+        return -1;
+    }
+    if (pipe(err_pipe) != 0) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        set_error(res, "pipe failed");
+        return -1;
+    }
+
+    char **envp = build_env();
+    if (!envp) {
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        set_error(res, "out of memory");
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        free_env(envp);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        set_error(res, "fork failed");
+        return -1;
+    }
+    if (pid == 0) {
+        (void)setsid();
+        if (chdir(cwd) != 0) _exit(127);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull < 0) _exit(127);
+        if (dup2(devnull, STDIN_FILENO) < 0 ||
+            dup2(out_pipe[1], STDOUT_FILENO) < 0 ||
+            dup2(err_pipe[1], STDERR_FILENO) < 0) {
+            _exit(127);
+        }
+        close(devnull);
+        close(out_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
+        for (int fd = 3; fd < maxfd; fd++) close(fd);
+        char *argv[] = {"/bin/sh", "-c", (char *)command, NULL};
+        execve("/bin/sh", argv, envp);
+        _exit(127);
+    }
+
+    free_env(envp);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    fcntl(out_pipe[0], F_SETFL, fcntl(out_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(err_pipe[0], F_SETFL, fcntl(err_pipe[0], F_GETFL, 0) | O_NONBLOCK);
+
+    double deadline = now_sec() + (double)timeout_sec;
+    int status = 0;
+    int child_done = 0;
+    int out_open = 1;
+    int err_open = 1;
+    size_t total = 0;
+    char chunk[4096];
+
+    while (!child_done || out_open || err_open) {
+        if (!child_done) {
+            pid_t wr = waitpid(pid, &status, WNOHANG);
+            if (wr == pid) {
+                child_done = 1;
+            } else if (wr < 0 && errno == ECHILD) {
+                child_done = 1;
+            }
+        }
+        if (child_done && !out_open && !err_open) break;
+
+        double now = now_sec();
+        if (now >= deadline) {
+            res->timed_out = 1;
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            break;
+        }
+
+        struct pollfd pfds[2];
+        int nfds = 0;
+        if (out_open) {
+            pfds[nfds].fd = out_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (err_open) {
+            pfds[nfds].fd = err_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int wait_ms = (int)((deadline - now) * 1000.0);
+        if (wait_ms > 200) wait_ms = 200;
+        if (wait_ms < 0) wait_ms = 0;
+        if (nfds == 0) {
+            struct timespec ts = {0, 10 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        int pr = poll(pfds, (nfds_t)nfds, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            res->timed_out = 0;
+            break;
+        }
+        if (pr == 0) continue;
+
+        for (int i = 0; i < nfds; i++) {
+            if (pfds[i].revents == 0) continue;
+            int is_out = (out_open && pfds[i].fd == out_pipe[0]);
+            int *is_open = is_out ? &out_open : &err_open;
+            char **buf = is_out ? &res->stdout_buf : &res->stderr_buf;
+            size_t *blen = is_out ? &res->stdout_len : &res->stderr_len;
+            for (;;) {
+                ssize_t n = read(pfds[i].fd, chunk, sizeof(chunk));
+                if (n > 0) {
+                    size_t remaining = max_output > total ? max_output - total : 0;
+                    size_t take = (size_t)n;
+                    if (take > remaining) {
+                        take = remaining;
+                        res->truncated = 1;
+                    }
+                    if (take > 0) {
+                        if (append_output(buf, blen, chunk, take) != 0) {
+                            /* Best effort: stop storing on OOM, keep draining. */
+                            res->truncated = 1;
+                        } else {
+                            total += take;
+                        }
+                    }
+                    continue;
+                }
+                if (n == 0) {
+                    close(pfds[i].fd);
+                    *is_open = 0;
+                    break;
+                }
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                close(pfds[i].fd);
+                *is_open = 0;
+                break;
+            }
+        }
+    }
+
+    if (res->timed_out) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        if (out_open) close(out_pipe[0]);
+        if (err_open) close(err_pipe[0]);
+        res->exit_code = -1;
+    } else {
+        if (!child_done) {
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+        }
+        if (out_open) close(out_pipe[0]);
+        if (err_open) close(err_pipe[0]);
+        if (WIFEXITED(status)) {
+            res->exit_code = WEXITSTATUS(status);
+        } else {
+            res->exit_code = -1;
+        }
+    }
+
+    if (!res->stdout_buf) res->stdout_buf = strdup("");
+    if (!res->stderr_buf) res->stderr_buf = strdup("");
+    if (!res->stdout_buf || !res->stderr_buf) {
+        if (!res->error) set_error(res, "out of memory");
+        return -1;
+    }
+    return 0;
+}

@@ -1,0 +1,129 @@
+#include "extension/shell.h"
+#include "tests/test_util.h"
+
+#include <errno.h>
+#include <signal.h>
+#include <time.h>
+
+static double now_sec(void) {
+    struct timespec ts;
+    TEST_ASSERT(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static int contains_len(const char *buf, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return 1;
+    if (len < nlen) return 0;
+    for (size_t i = 0; i + nlen <= len; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
+static void test_basic_and_failure(void) {
+    struct shell_result res = {0};
+    struct shell_options opts = {"/tmp", 5, 65536};
+    TEST_ASSERT(shell_exec("printf hello", &opts, &res) == 0);
+    TEST_ASSERT(res.exit_code == 0);
+    TEST_ASSERT(res.stdout_len == 5);
+    TEST_ASSERT(strcmp(res.stdout_buf, "hello") == 0);
+    TEST_ASSERT(res.stderr_len == 0);
+    TEST_ASSERT(!res.timed_out && !res.truncated);
+    TEST_ASSERT(res.error == NULL);
+    shell_result_free(&res);
+
+    char dir[512];
+    test_make_tmpdir(dir, sizeof(dir));
+    char *cwd_res = NULL;
+    (void)cwd_res;
+    opts.cwd = dir;
+    TEST_ASSERT(shell_exec("pwd", &opts, &res) == 0);
+    TEST_ASSERT(res.exit_code == 0);
+    TEST_ASSERT(strstr(res.stdout_buf, dir) != NULL);
+    shell_result_free(&res);
+
+    opts.cwd = "/tmp";
+    TEST_ASSERT(shell_exec("echo oops >&2; exit 7", &opts, &res) == 0);
+    TEST_ASSERT(res.exit_code == 7);
+    TEST_ASSERT(strstr(res.stderr_buf, "oops") != NULL);
+    TEST_ASSERT(!res.timed_out);
+    shell_result_free(&res);
+    test_remove_tree(dir);
+}
+
+static void test_timeout_kills_group(void) {
+    struct shell_options opts = {"/tmp", 1, 65536};
+    struct shell_result res = {0};
+    double start = now_sec();
+    TEST_ASSERT(shell_exec("echo $$; sleep 5", &opts, &res) == 0);
+    double elapsed = now_sec() - start;
+    TEST_ASSERT(res.timed_out == 1);
+    TEST_ASSERT(elapsed < 3.0);
+    TEST_ASSERT(res.stdout_len > 0);
+    long pid = strtol(res.stdout_buf, NULL, 10);
+    TEST_ASSERT(pid > 0);
+    int gone = 0;
+    for (int i = 0; i < 100; i++) {
+        if (kill((pid_t)pid, 0) == -1 && errno == ESRCH) {
+            gone = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    TEST_ASSERT(gone);
+    shell_result_free(&res);
+}
+
+static void test_truncation(void) {
+    struct shell_options opts = {"/tmp", 2, 16};
+    struct shell_result res = {0};
+    TEST_ASSERT(shell_exec("printf 'abcdefghijklmnopqrstuvwxyz'", &opts, &res) == 0);
+    TEST_ASSERT(res.exit_code == 0);
+    TEST_ASSERT(res.truncated == 1);
+    TEST_ASSERT(res.stdout_len + res.stderr_len <= 16);
+    TEST_ASSERT(res.stdout_len > 0);
+    shell_result_free(&res);
+}
+
+static void test_env_isolation(void) {
+    TEST_ASSERT(setenv("IOT_CLAW_API_KEY", "sk-secret-value", 1) == 0);
+    TEST_ASSERT(setenv("MY_TOKEN", "tok", 1) == 0);
+    TEST_ASSERT(setenv("SOME_SECRET", "hidden", 1) == 0);
+    struct shell_options opts = {"/tmp", 5, 65536};
+    struct shell_result res = {0};
+    TEST_ASSERT(shell_exec("env", &opts, &res) == 0);
+    TEST_ASSERT(res.exit_code == 0);
+    TEST_ASSERT(contains_len(res.stdout_buf, res.stdout_len, "PATH="));
+    TEST_ASSERT(!contains_len(res.stdout_buf, res.stdout_len, "sk-secret-value"));
+    TEST_ASSERT(!contains_len(res.stdout_buf, res.stdout_len, "MY_TOKEN"));
+    TEST_ASSERT(!contains_len(res.stdout_buf, res.stdout_len, "SOME_SECRET"));
+    shell_result_free(&res);
+    unsetenv("IOT_CLAW_API_KEY");
+    unsetenv("MY_TOKEN");
+    unsetenv("SOME_SECRET");
+}
+
+static void test_setup_errors(void) {
+    struct shell_options opts = {"/tmp", 5, 65536};
+    struct shell_result res = {0};
+    TEST_ASSERT(shell_exec("", &opts, &res) == -1);
+    TEST_ASSERT(res.error != NULL && res.error[0] != '\0');
+    shell_result_free(&res);
+
+    memset(&res, 0, sizeof(res));
+    opts.cwd = "/tmp/iot-claw-no-such-dir-xyz";
+    TEST_ASSERT(shell_exec("printf hi", &opts, &res) == -1);
+    TEST_ASSERT(res.error != NULL && res.error[0] != '\0');
+    shell_result_free(&res);
+}
+
+int main(void) {
+    test_basic_and_failure();
+    test_timeout_kills_group();
+    test_truncation();
+    test_env_isolation();
+    test_setup_errors();
+    printf("test_shell: OK\n");
+    return 0;
+}
