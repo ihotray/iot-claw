@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #include "config.h"
+#include "provider/provider.h"
 #include "utils/cJSON.h"
 #include "utils/mongoose.h"
 
@@ -15,6 +16,8 @@ struct openai_result {
 };
 
 typedef void (*openai_done_fn)(void *userdata, struct openai_result result);
+
+struct provider *provider_create_openai(struct mg_mgr *mgr, const struct claw_config *cfg);
 
 struct openai_provider *openai_create(struct mg_mgr *mgr, const struct claw_config *cfg);
 void openai_destroy(struct openai_provider *p);

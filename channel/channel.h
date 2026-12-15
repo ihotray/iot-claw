@@ -15,6 +15,7 @@ struct channel_ops {
     const char *name;
     int (*start)(struct channel *ch);
     void (*stop)(struct channel *ch);
+    void (*destroy)(struct channel *ch);
     int (*send)(struct channel *ch, const char *text, int is_error);
     void (*prompt)(struct channel *ch);
 };
@@ -28,6 +29,7 @@ struct channel {
 void channel_set_callbacks(struct channel *ch, struct channel_callbacks cb);
 int channel_start(struct channel *ch);
 void channel_stop(struct channel *ch);
+void channel_destroy(struct channel *ch);
 int channel_send(struct channel *ch, const char *text, int is_error);
 void channel_prompt(struct channel *ch);
 

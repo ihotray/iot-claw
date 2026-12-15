@@ -14,10 +14,13 @@
 #include "extension/tool_worker.h"
 #include "extension/tools.h"
 #include "provider/openai.h"
+#include "provider/provider.h"
 #include "secret.h"
 #include "utils/fs_util.h"
 #include "utils/http_client.h"
 #include "utils/mongoose.h"
+
+#define CLAW_MAX_CHANNELS 8
 
 static volatile sig_atomic_t s_signo;
 
@@ -25,17 +28,23 @@ static void signal_handler(int signo) {
     s_signo = signo;
 }
 
+struct claw_channel_slot {
+    struct channel *channel;
+    struct memory *memory;
+    struct agent_session *session;
+};
+
 struct claw_private {
     struct claw_config cfg;
     struct mg_mgr mgr;
     int mgr_inited;
-    struct memory *memory;
     struct skills *skills;
     struct tool_registry *tools;
     struct tool_executor *executor;
-    struct openai_provider *provider;
-    struct channel *channel;
-    struct agent *agent;
+    struct provider *provider;
+    struct agent_core *agent_core;
+    struct claw_channel_slot channels[CLAW_MAX_CHANNELS];
+    size_t channel_count;
     int stop;
 };
 
@@ -44,15 +53,49 @@ static void on_request_exit(void *ud) {
     if (p) p->stop = 1;
 }
 
+static int claw_attach_channel(struct claw_private *p, struct channel *ch, const char *session_key) {
+    if (!p || !ch || !session_key || p->channel_count >= CLAW_MAX_CHANNELS) return -1;
+    struct memory *mem = memory_create(p->cfg.workspace, session_key, p->cfg.max_history_messages);
+    if (!mem) {
+        fprintf(stderr, "iot-claw: error: cannot open session memory (%s)\n", session_key);
+        return -1;
+    }
+    struct agent_session *session = agent_session_create(p->agent_core, ch, mem);
+    if (!session) {
+        memory_destroy(mem);
+        fprintf(stderr, "iot-claw: error: cannot create agent session (%s)\n", session_key);
+        return -1;
+    }
+    if (channel_start(ch) != 0) {
+        agent_session_destroy(session);
+        memory_destroy(mem);
+        fprintf(stderr, "iot-claw: error: cannot start channel (%s)\n",
+                ch->ops && ch->ops->name ? ch->ops->name : "unknown");
+        return -1;
+    }
+    struct claw_channel_slot *slot = &p->channels[p->channel_count++];
+    slot->channel = ch;
+    slot->memory = mem;
+    slot->session = session;
+    return 0;
+}
+
 static void claw_cleanup(struct claw_private *p) {
     if (!p) return;
-    if (p->channel) channel_stop(p->channel);
+    for (size_t i = 0; i < p->channel_count; i++) {
+        if (p->channels[i].channel) channel_stop(p->channels[i].channel);
+    }
     if (p->executor) tool_executor_destroy(p->executor);
     if (p->mgr_inited) mg_mgr_free(&p->mgr);
-    if (p->agent) agent_destroy(p->agent);
+    for (size_t i = 0; i < p->channel_count; i++) {
+        if (p->channels[i].channel) channel_destroy(p->channels[i].channel);
+        if (p->channels[i].session) agent_session_destroy(p->channels[i].session);
+        if (p->channels[i].memory) memory_destroy(p->channels[i].memory);
+    }
+    p->channel_count = 0;
+    if (p->agent_core) agent_core_destroy(p->agent_core);
     if (p->tools) tools_registry_destroy(p->tools);
-    if (p->provider) openai_destroy(p->provider);
-    if (p->memory) memory_destroy(p->memory);
+    if (p->provider) provider_destroy(p->provider);
     if (p->skills) skills_destroy(p->skills);
 }
 
@@ -105,13 +148,10 @@ int claw_init(void **priv, void *opts) {
 
     mg_mgr_init(&p->mgr);
     p->mgr_inited = 1;
+#if MG_TLS == MG_TLS_BUILTIN
     http_client_init_tls_time();
+#endif
 
-    p->memory = memory_create(p->cfg.workspace, p->cfg.session, p->cfg.max_history_messages);
-    if (!p->memory) {
-        fprintf(stderr, "iot-claw: error: cannot open session memory\n");
-        goto fail;
-    }
     p->skills = skills_load(p->cfg.workspace);
     if (!p->skills) {
         fprintf(stderr, "iot-claw: error: cannot load skills\n");
@@ -127,24 +167,34 @@ int claw_init(void **priv, void *opts) {
         fprintf(stderr, "iot-claw: error: cannot create tool executor\n");
         goto fail;
     }
-    p->provider = openai_create(&p->mgr, &p->cfg);
+    p->provider = provider_create_openai(&p->mgr, &p->cfg);
     if (!p->provider) {
         fprintf(stderr, "iot-claw: error: cannot create provider\n");
         goto fail;
     }
-    p->channel = channel_create_tui(&p->mgr);
-    if (!p->channel) {
+
+    struct agent_deps deps;
+    memset(&deps, 0, sizeof(deps));
+    deps.cfg = &p->cfg;
+    deps.skills = p->skills;
+    deps.tools = p->tools;
+    deps.executor = p->executor;
+    deps.provider = p->provider;
+    deps.request_exit = on_request_exit;
+    deps.exit_ud = p;
+    p->agent_core = agent_core_create(&deps);
+    if (!p->agent_core) {
+        fprintf(stderr, "iot-claw: error: cannot create agent core\n");
+        goto fail;
+    }
+
+    struct channel *tui = channel_create_tui(&p->mgr);
+    if (!tui) {
         fprintf(stderr, "iot-claw: error: cannot create TUI channel\n");
         goto fail;
     }
-    p->agent = agent_create(&p->mgr, p->channel, &p->cfg, p->memory, p->skills, p->tools,
-                            p->executor, p->provider, on_request_exit, p);
-    if (!p->agent) {
-        fprintf(stderr, "iot-claw: error: cannot create agent\n");
-        goto fail;
-    }
-    if (channel_start(p->channel) != 0) {
-        fprintf(stderr, "iot-claw: error: cannot start TUI channel\n");
+    if (claw_attach_channel(p, tui, p->cfg.session) != 0) {
+        channel_destroy(tui);
         goto fail;
     }
 

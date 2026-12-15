@@ -10,21 +10,24 @@
 #define BASE_SYSTEM_PROMPT \
     "You are iot-claw, a concise and helpful IoT assistant. Use tools when needed and follow skill instructions."
 
-struct agent {
-    struct mg_mgr *mgr;
-    struct channel *ch;
-    struct claw_config cfg;
-    struct memory *mem;
+struct agent_core {
+    const struct claw_config *cfg;
     const struct skills *skills;
     struct tool_registry *tools;
     struct tool_executor *executor;
-    struct openai_provider *provider;
+    struct provider *provider;
     agent_exit_fn request_exit;
     void *exit_ud;
     char *system_prompt;
-    cJSON *staged;
-    int busy;
+};
+
+struct agent_session {
+    struct agent_core *core;
+    struct channel *ch;
+    struct memory *mem;
+    enum agent_state state;
     int exit_pending;
+    cJSON *staged;
     int tool_rounds;
     cJSON *pending_calls;
     int pending_index;
@@ -43,58 +46,68 @@ static char *trim_copy(const char *s) {
     return out;
 }
 
-static void request_exit(struct agent *a) {
-    if (a->request_exit) a->request_exit(a->exit_ud);
+static void request_exit(struct agent_session *s) {
+    if (s->core && s->core->request_exit) {
+        s->core->request_exit(s->core->exit_ud);
+    }
 }
 
-static void clear_pending_tools(struct agent *a) {
-    if (a->pending_calls) {
-        cJSON_Delete(a->pending_calls);
-        a->pending_calls = NULL;
+static void clear_pending_tools(struct agent_session *s) {
+    if (s->pending_calls) {
+        cJSON_Delete(s->pending_calls);
+        s->pending_calls = NULL;
     }
-    a->pending_index = 0;
-    free(a->current_call_id);
-    a->current_call_id = NULL;
+    s->pending_index = 0;
+    free(s->current_call_id);
+    s->current_call_id = NULL;
 }
 
-static void agent_fail(struct agent *a, const char *msg) {
-    char *safe = secret_redact_dup(a->cfg.api_key, msg ? msg : "request failed");
-    channel_send(a->ch, safe ? safe : "request failed", 1);
-    free(safe);
-    if (a->staged) {
-        cJSON_Delete(a->staged);
-        a->staged = NULL;
+static void session_reset_turn(struct agent_session *s) {
+    if (s->staged) {
+        cJSON_Delete(s->staged);
+        s->staged = NULL;
     }
-    clear_pending_tools(a);
-    a->tool_rounds = 0;
-    a->busy = 0;
-    if (a->exit_pending) {
-        request_exit(a);
+    clear_pending_tools(s);
+    s->tool_rounds = 0;
+    s->state = AGENT_IDLE;
+}
+
+static void session_finish_turn(struct agent_session *s) {
+    session_reset_turn(s);
+    if (s->exit_pending) {
+        request_exit(s);
     } else {
-        channel_prompt(a->ch);
+        channel_prompt(s->ch);
     }
 }
 
-static int start_request(struct agent *a);
+static void session_fail(struct agent_session *s, const char *msg) {
+    char *safe = secret_redact_dup(s->core->cfg->api_key, msg ? msg : "request failed");
+    channel_send(s->ch, safe ? safe : "request failed", 1);
+    free(safe);
+    session_finish_turn(s);
+}
 
+static int start_request(struct agent_session *s);
 static void on_tool_done(void *ud, int is_error, const char *result);
 
-static void start_tool_call(struct agent *a, int index) {
-    if (!a->busy) return;
-    cJSON *call = cJSON_IsArray(a->pending_calls) ? cJSON_GetArrayItem(a->pending_calls, index) : NULL;
+static void start_tool_call(struct agent_session *s, int index) {
+    if (s->state == AGENT_IDLE) return;
+    s->state = AGENT_WAIT_TOOL;
+    cJSON *call = cJSON_IsArray(s->pending_calls) ? cJSON_GetArrayItem(s->pending_calls, index) : NULL;
     if (!cJSON_IsObject(call)) {
-        agent_fail(a, "invalid tool call");
+        session_fail(s, "invalid tool call");
         return;
     }
     cJSON *id = cJSON_GetObjectItemCaseSensitive(call, "id");
     char fallback[64];
-    free(a->current_call_id);
-    a->current_call_id = NULL;
+    free(s->current_call_id);
+    s->current_call_id = NULL;
     if (cJSON_IsString(id) && id->valuestring && id->valuestring[0]) {
-        a->current_call_id = strdup(id->valuestring);
+        s->current_call_id = strdup(id->valuestring);
     } else {
         snprintf(fallback, sizeof(fallback), "call_%d", index + 1);
-        a->current_call_id = strdup(fallback);
+        s->current_call_id = strdup(fallback);
     }
     cJSON *fn = cJSON_GetObjectItemCaseSensitive(call, "function");
     cJSON *name = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
@@ -109,52 +122,52 @@ static void start_tool_call(struct agent *a, int index) {
         args_json = strdup("{}");
     }
     if (!args_json) args_json = strdup("{}");
-    if (!a->current_call_id || !args_json) {
+    if (!s->current_call_id || !args_json) {
         free(args_json);
-        agent_fail(a, "out of memory");
+        session_fail(s, "out of memory");
         return;
     }
-    int rc = tool_executor_run(a->executor, name_str, args_json, on_tool_done, a);
+    int rc = tool_executor_run(s->core->executor, name_str, args_json, on_tool_done, s);
     free(args_json);
     if (rc != 0) {
-        on_tool_done(a, 1, "{\"error\":\"tool failed to start\"}");
+        on_tool_done(s, 1, "{\"error\":\"tool failed to start\"}");
     }
 }
 
 static void on_tool_done(void *ud, int is_error, const char *result) {
     (void)is_error;
-    struct agent *a = (struct agent *)ud;
-    if (!a || !a->busy) return;
-    if (!a->staged) {
-        agent_fail(a, "internal error: no staged conversation");
+    struct agent_session *s = (struct agent_session *)ud;
+    if (!s || s->state != AGENT_WAIT_TOOL) return;
+    if (!s->staged) {
+        session_fail(s, "internal error: no staged conversation");
         return;
     }
     cJSON *tool = cJSON_CreateObject();
     if (!tool) {
-        agent_fail(a, "out of memory");
+        session_fail(s, "out of memory");
         return;
     }
     cJSON_AddStringToObject(tool, "role", "tool");
-    cJSON_AddStringToObject(tool, "tool_call_id", a->current_call_id ? a->current_call_id : "");
+    cJSON_AddStringToObject(tool, "tool_call_id", s->current_call_id ? s->current_call_id : "");
     cJSON_AddStringToObject(tool, "content", result ? result : "");
-    cJSON_AddItemToArray(a->staged, tool);
-    free(a->current_call_id);
-    a->current_call_id = NULL;
-    a->pending_index++;
+    cJSON_AddItemToArray(s->staged, tool);
+    free(s->current_call_id);
+    s->current_call_id = NULL;
+    s->pending_index++;
 
-    if (!a->pending_calls || a->pending_index >= cJSON_GetArraySize(a->pending_calls)) {
-        clear_pending_tools(a);
-        start_request(a);
+    if (!s->pending_calls || s->pending_index >= cJSON_GetArraySize(s->pending_calls)) {
+        clear_pending_tools(s);
+        start_request(s);
         return;
     }
-    start_tool_call(a, a->pending_index);
+    start_tool_call(s, s->pending_index);
 }
 
-static void handle_tool_calls(struct agent *a, cJSON *msg, cJSON *tool_calls) {
-    a->tool_rounds++;
-    if (a->tool_rounds > a->cfg.max_tool_iterations) {
+static void handle_tool_calls(struct agent_session *s, cJSON *msg, cJSON *tool_calls) {
+    s->tool_rounds++;
+    if (s->tool_rounds > s->core->cfg->max_tool_iterations) {
         cJSON_Delete(msg);
-        agent_fail(a, "max tool iterations exceeded");
+        session_fail(s, "max tool iterations exceeded");
         return;
     }
     cJSON *copy = cJSON_Duplicate(msg, 1);
@@ -163,105 +176,92 @@ static void handle_tool_calls(struct agent *a, cJSON *msg, cJSON *tool_calls) {
     if (!copy || !calls) {
         cJSON_Delete(copy);
         cJSON_Delete(calls);
-        agent_fail(a, "out of memory");
+        session_fail(s, "out of memory");
         return;
     }
-    cJSON_AddItemToArray(a->staged, copy);
-    clear_pending_tools(a);
-    a->pending_calls = calls;
-    a->pending_index = 0;
+    cJSON_AddItemToArray(s->staged, copy);
+    clear_pending_tools(s);
+    s->pending_calls = calls;
+    s->pending_index = 0;
     if (cJSON_GetArraySize(calls) <= 0) {
-        clear_pending_tools(a);
-        start_request(a);
+        clear_pending_tools(s);
+        start_request(s);
         return;
     }
-    start_tool_call(a, 0);
+    start_tool_call(s, 0);
 }
 
-static void on_llm_result(void *ud, struct openai_result result) {
-    struct agent *a = (struct agent *)ud;
-    if (!a) {
-        cJSON_Delete(result.message);
-        free(result.error);
-        return;
-    }
-    if (!a->busy) {
+static void on_llm_result(void *ud, struct provider_result result) {
+    struct agent_session *s = (struct agent_session *)ud;
+    if (!s || s->state != AGENT_WAIT_LLM) {
         cJSON_Delete(result.message);
         free(result.error);
         return;
     }
     if (result.error) {
-        agent_fail(a, result.error);
+        session_fail(s, result.error);
         free(result.error);
         cJSON_Delete(result.message);
         return;
     }
     cJSON *msg = result.message;
     if (!msg) {
-        agent_fail(a, "missing assistant content");
+        session_fail(s, "missing assistant content");
         return;
     }
     cJSON *tool_calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
     if (cJSON_IsArray(tool_calls) && cJSON_GetArraySize(tool_calls) > 0) {
-        handle_tool_calls(a, msg, tool_calls);
+        handle_tool_calls(s, msg, tool_calls);
         return;
     }
     cJSON *content = cJSON_GetObjectItemCaseSensitive(msg, "content");
     if (!cJSON_IsString(content) || !content->valuestring || content->valuestring[0] == '\0') {
         cJSON_Delete(msg);
-        agent_fail(a, "missing assistant content");
+        session_fail(s, "missing assistant content");
         return;
     }
     char *reply = strdup(content->valuestring);
     if (!reply) {
         cJSON_Delete(msg);
-        agent_fail(a, "out of memory");
+        session_fail(s, "out of memory");
         return;
     }
     cJSON *copy = cJSON_Duplicate(msg, 1);
     cJSON_Delete(msg);
     if (!copy) {
         free(reply);
-        agent_fail(a, "out of memory");
+        session_fail(s, "out of memory");
         return;
     }
-    cJSON_AddItemToArray(a->staged, copy);
-    if (memory_append_turn(a->mem, a->staged) != 0) {
+    cJSON_AddItemToArray(s->staged, copy);
+    if (memory_append_turn(s->mem, s->staged) != 0) {
         free(reply);
-        agent_fail(a, "failed to save conversation history");
+        session_fail(s, "failed to save conversation history");
         return;
     }
-    channel_send(a->ch, reply, 0);
+    channel_send(s->ch, reply, 0);
     free(reply);
-    cJSON_Delete(a->staged);
-    a->staged = NULL;
-    clear_pending_tools(a);
-    a->tool_rounds = 0;
-    a->busy = 0;
-    if (a->exit_pending) {
-        request_exit(a);
-    } else {
-        channel_prompt(a->ch);
-    }
+    session_finish_turn(s);
 }
 
-static int start_request(struct agent *a) {
+static int start_request(struct agent_session *s) {
+    s->state = AGENT_WAIT_LLM;
     cJSON *messages = cJSON_CreateArray();
     if (!messages) {
-        agent_fail(a, "out of memory");
+        session_fail(s, "out of memory");
         return -1;
     }
     cJSON *sys = cJSON_CreateObject();
     if (!sys) {
         cJSON_Delete(messages);
-        agent_fail(a, "out of memory");
+        session_fail(s, "out of memory");
         return -1;
     }
     cJSON_AddStringToObject(sys, "role", "system");
-    cJSON_AddStringToObject(sys, "content", a->system_prompt);
+    cJSON_AddStringToObject(sys, "content", s->core->system_prompt);
     cJSON_AddItemToArray(messages, sys);
 
-    const cJSON *history = memory_history(a->mem);
+    const cJSON *history = memory_history(s->mem);
     if (cJSON_IsArray(history)) {
         const cJSON *item = NULL;
         cJSON_ArrayForEach(item, history) {
@@ -269,47 +269,47 @@ static int start_request(struct agent *a) {
             if (dup) cJSON_AddItemToArray(messages, dup);
         }
     }
-    if (a->staged) {
+    if (s->staged) {
         const cJSON *item = NULL;
-        cJSON_ArrayForEach(item, a->staged) {
+        cJSON_ArrayForEach(item, s->staged) {
             cJSON *dup = cJSON_Duplicate(item, 1);
             if (dup) cJSON_AddItemToArray(messages, dup);
         }
     }
-    cJSON *tools_schema = tools_openai_schema(a->tools);
+    cJSON *tools_schema = tools_openai_schema(s->core->tools);
     const cJSON *tools_arg = (tools_schema && cJSON_GetArraySize(tools_schema) > 0) ? tools_schema : NULL;
-    int rc = openai_chat_async(a->provider, messages, tools_arg, on_llm_result, a);
+    int rc = provider_chat_async(s->core->provider, messages, tools_arg, on_llm_result, s);
     cJSON_Delete(tools_schema);
     cJSON_Delete(messages);
     if (rc != 0) {
-        agent_fail(a, "failed to send request");
+        session_fail(s, "failed to send request");
     }
     return rc;
 }
 
-static void start_task(struct agent *a, const char *msg) {
-    a->busy = 1;
-    a->tool_rounds = 0;
-    clear_pending_tools(a);
-    a->staged = cJSON_CreateArray();
-    if (!a->staged) {
-        a->busy = 0;
-        channel_send(a->ch, "out of memory", 1);
-        channel_prompt(a->ch);
+static void start_task(struct agent_session *s, const char *msg) {
+    s->state = AGENT_WAIT_LLM;
+    s->tool_rounds = 0;
+    clear_pending_tools(s);
+    s->staged = cJSON_CreateArray();
+    if (!s->staged) {
+        s->state = AGENT_IDLE;
+        channel_send(s->ch, "out of memory", 1);
+        channel_prompt(s->ch);
         return;
     }
     cJSON *user = cJSON_CreateObject();
     if (!user) {
-        agent_fail(a, "out of memory");
+        session_fail(s, "out of memory");
         return;
     }
     cJSON_AddStringToObject(user, "role", "user");
     cJSON_AddStringToObject(user, "content", msg);
-    cJSON_AddItemToArray(a->staged, user);
-    start_request(a);
+    cJSON_AddItemToArray(s->staged, user);
+    start_request(s);
 }
 
-static void handle_command(struct agent *a, struct channel *ch, char *msg) {
+static void handle_command(struct agent_session *s, struct channel *ch, char *msg) {
     if (strcmp(msg, "/help") == 0) {
         channel_send(ch,
             "Commands:\n"
@@ -319,14 +319,14 @@ static void handle_command(struct agent *a, struct channel *ch, char *msg) {
             0);
         channel_prompt(ch);
     } else if (strcmp(msg, "/clear") == 0) {
-        if (memory_clear(a->mem) == 0) {
+        if (memory_clear(s->mem) == 0) {
             channel_send(ch, "history cleared", 0);
         } else {
             channel_send(ch, "failed to clear history", 1);
         }
         channel_prompt(ch);
     } else if (strcmp(msg, "/exit") == 0 || strcmp(msg, "/quit") == 0) {
-        request_exit(a);
+        request_exit(s);
     } else {
         char buf[512];
         snprintf(buf, sizeof(buf), "unknown command: %s (try /help)", msg);
@@ -337,97 +337,112 @@ static void handle_command(struct agent *a, struct channel *ch, char *msg) {
 
 void agent_handle_message(struct channel *ch, const char *text, void *ud) {
     (void)ch;
-    struct agent *a = (struct agent *)ud;
-    if (!a) return;
+    struct agent_session *s = (struct agent_session *)ud;
+    if (!s) return;
     char *msg = trim_copy(text);
     if (!msg) return;
     if (msg[0] == '\0') {
         free(msg);
         return;
     }
-    if (a->busy) {
+    if (s->state != AGENT_IDLE) {
         if (strcmp(msg, "/exit") == 0 || strcmp(msg, "/quit") == 0) {
-            a->exit_pending = 1;
-            channel_send(a->ch, "will exit after current task", 0);
+            s->exit_pending = 1;
+            channel_send(s->ch, "will exit after current task", 0);
         } else {
-            channel_send(a->ch, "busy: current task is still running", 1);
-            channel_prompt(a->ch);
+            channel_send(s->ch, "busy: current task is still running", 1);
+            channel_prompt(s->ch);
         }
         free(msg);
         return;
     }
     if (msg[0] == '/') {
-        handle_command(a, a->ch, msg);
+        handle_command(s, s->ch, msg);
         free(msg);
         return;
     }
-    start_task(a, msg);
+    start_task(s, msg);
     free(msg);
 }
 
 void agent_handle_eof(struct channel *ch, void *ud) {
     (void)ch;
-    struct agent *a = (struct agent *)ud;
-    if (!a) return;
-    if (a->busy) {
-        a->exit_pending = 1;
+    struct agent_session *s = (struct agent_session *)ud;
+    if (!s) return;
+    if (s->state != AGENT_IDLE) {
+        s->exit_pending = 1;
     } else {
-        request_exit(a);
+        request_exit(s);
     }
 }
 
-struct agent *agent_create(struct mg_mgr *mgr, struct channel *ch, const struct claw_config *cfg,
-                           struct memory *mem, const struct skills *sk, struct tool_registry *tools,
-                           struct tool_executor *executor, struct openai_provider *provider,
-                           agent_exit_fn request_exit_cb, void *exit_ud) {
-    if (!mgr || !ch || !cfg || !mem || !provider) return NULL;
-    struct agent *a = (struct agent *)calloc(1, sizeof(*a));
-    if (!a) return NULL;
-    a->mgr = mgr;
-    a->ch = ch;
-    memcpy(&a->cfg, cfg, sizeof(a->cfg));
-    a->mem = mem;
-    a->skills = sk;
-    a->tools = tools;
-    a->executor = executor;
-    a->provider = provider;
-    a->request_exit = request_exit_cb;
-    a->exit_ud = exit_ud;
+struct agent_core *agent_core_create(const struct agent_deps *deps) {
+    if (!deps || !deps->cfg || !deps->provider) return NULL;
+    struct agent_core *core = (struct agent_core *)calloc(1, sizeof(*core));
+    if (!core) return NULL;
+    core->cfg = deps->cfg;
+    core->skills = deps->skills;
+    core->tools = deps->tools;
+    core->executor = deps->executor;
+    core->provider = deps->provider;
+    core->request_exit = deps->request_exit;
+    core->exit_ud = deps->exit_ud;
 
-    char *skills_prompt = skills_build_prompt(sk);
+    char *skills_prompt = skills_build_prompt(deps->skills);
     size_t base_len = strlen(BASE_SYSTEM_PROMPT);
     size_t sk_len = skills_prompt ? strlen(skills_prompt) : 0;
     size_t total = base_len + (sk_len ? sk_len + 2 : 0) + 1;
-    a->system_prompt = (char *)malloc(total);
-    if (!a->system_prompt) {
+    core->system_prompt = (char *)malloc(total);
+    if (!core->system_prompt) {
         free(skills_prompt);
-        free(a);
+        free(core);
         return NULL;
     }
-    memcpy(a->system_prompt, BASE_SYSTEM_PROMPT, base_len);
+    memcpy(core->system_prompt, BASE_SYSTEM_PROMPT, base_len);
     if (sk_len > 0) {
-        memcpy(a->system_prompt + base_len, "\n\n", 2);
-        memcpy(a->system_prompt + base_len + 2, skills_prompt, sk_len);
+        memcpy(core->system_prompt + base_len, "\n\n", 2);
+        memcpy(core->system_prompt + base_len + 2, skills_prompt, sk_len);
     }
-    a->system_prompt[total - 1] = '\0';
+    core->system_prompt[total - 1] = '\0';
     free(skills_prompt);
+    return core;
+}
+
+void agent_core_destroy(struct agent_core *core) {
+    if (!core) return;
+    free(core->system_prompt);
+    free(core);
+}
+
+struct agent_session *agent_session_create(struct agent_core *core, struct channel *ch,
+                                           struct memory *mem) {
+    if (!core || !ch || !mem) return NULL;
+    struct agent_session *s = (struct agent_session *)calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->core = core;
+    s->ch = ch;
+    s->mem = mem;
+    s->state = AGENT_IDLE;
 
     struct channel_callbacks cb;
     cb.on_message = agent_handle_message;
     cb.on_eof = agent_handle_eof;
-    cb.ud = a;
+    cb.ud = s;
     channel_set_callbacks(ch, cb);
-    return a;
+    return s;
 }
 
-void agent_destroy(struct agent *a) {
-    if (!a) return;
-    if (a->staged) cJSON_Delete(a->staged);
-    clear_pending_tools(a);
-    free(a->system_prompt);
-    free(a);
+void agent_session_destroy(struct agent_session *s) {
+    if (!s) return;
+    if (s->staged) cJSON_Delete(s->staged);
+    clear_pending_tools(s);
+    free(s);
 }
 
-int agent_busy(const struct agent *a) {
-    return a ? a->busy : 0;
+enum agent_state agent_session_state(const struct agent_session *s) {
+    return s ? s->state : AGENT_IDLE;
+}
+
+int agent_session_busy(const struct agent_session *s) {
+    return s ? (s->state != AGENT_IDLE) : 0;
 }

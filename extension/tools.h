@@ -8,6 +8,20 @@
 
 struct tool_registry;
 
+typedef char *(*tool_execute_fn)(void *ctx, const char *args_json, int *is_error);
+typedef void (*tool_ctx_destroy_fn)(void *ctx);
+
+struct tool_def {
+    const char *name;
+    const char *description;
+    cJSON *parameters; /* ownership transferred on successful tools_register */
+    tool_execute_fn execute;
+    void *ctx;
+    tool_ctx_destroy_fn destroy_ctx;
+};
+
+struct tool_registry *tools_registry_create(void);
+int tools_register(struct tool_registry *reg, struct tool_def *def);
 struct tool_registry *tools_load(const struct claw_config *cfg);
 void tools_registry_destroy(struct tool_registry *reg);
 cJSON *tools_openai_schema(const struct tool_registry *reg);
@@ -15,5 +29,8 @@ size_t tools_count(const struct tool_registry *reg);
 int tools_has(const struct tool_registry *reg, const char *name);
 char *tools_execute_blocking(const struct tool_registry *reg, const char *name,
                              const char *args_json, int *is_error);
+
+int tools_valid_name(const char *name);
+char *tools_make_error_json(const char *fmt, ...);
 
 #endif

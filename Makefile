@@ -6,11 +6,12 @@ LDLIBS ?= -llua -lpthread -lm -lssl -lcrypto
 
 BUILD_DIR := build
 
-LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c utils/mongoose.c utils/http_client.c provider/openai.c extension/memory.c extension/skills.c extension/shell.c extension/tools.c extension/tool_worker.c
+LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c utils/mongoose.c utils/http_client.c provider/provider.c provider/openai.c extension/memory.c extension/skills.c extension/shell.c extension/lua_tool.c extension/tools.c extension/tool_worker.c
 APP_SRCS = main.c claw.c agent.c channel/channel.c channel/tui.c channel/wechat.c channel/mqtt.c
 
 LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 APP_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(APP_SRCS))
+DEPS := $(LIB_OBJS:.o=.d) $(APP_OBJS:.o=.d)
 TEST_SRCS := $(wildcard tests/test_*.c)
 TEST_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/%,$(TEST_SRCS))
 
@@ -33,7 +34,9 @@ $(BUILD_DIR)/utils/mongoose.o: utils/mongoose.c
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+
+-include $(DEPS)
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_OBJS)
 	@mkdir -p $(dir $@)

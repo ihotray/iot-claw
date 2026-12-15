@@ -18,7 +18,8 @@ struct http_ctx {
     int timeout_sec;
     size_t max_response_bytes;
     char *ca_file;
-    char *ca_data;
+    const char *external_ca_data; /* borrowed from caller (must outlive request) */
+    char *owned_ca_data;          /* loaded on demand if external_ca_data is NULL */
     http_done_fn done;
     void *userdata;
     uint64_t deadline;
@@ -34,7 +35,7 @@ static void ctx_free(struct http_ctx *ctx) {
     free(ctx->headers);
     free(ctx->body);
     free(ctx->ca_file);
-    free(ctx->ca_data);
+    free(ctx->owned_ca_data);
     free(ctx->pending_error);
     free(ctx);
 }
@@ -104,6 +105,24 @@ static char *read_ca_file(const char *path) {
     return buf;
 }
 
+char *http_client_load_ca_bundle(const char *configured, char *err, size_t errlen) {
+    const char *ca_path = http_client_resolve_ca_file(configured);
+    if (!ca_path) {
+        if (err && errlen > 0) {
+            snprintf(err, errlen, "no system CA bundle found; set tls_ca_file or SSL_CERT_FILE");
+        }
+        return NULL;
+    }
+    char *data = read_ca_file(ca_path);
+    if (!data) {
+        if (err && errlen > 0) {
+            snprintf(err, errlen, "failed to load TLS CA file");
+        }
+        return NULL;
+    }
+    return data;
+}
+
 static void format_host_header(const struct http_ctx *ctx, struct mg_connection *c,
                                char *buf, size_t len) {
     struct mg_str host = mg_url_host(ctx->url);
@@ -148,16 +167,20 @@ static void http_ev_connect_cb(struct mg_connection *c, struct http_ctx *ctx) {
         send_request(c, ctx);
         return;
     }
-    const char *ca_path = http_client_resolve_ca_file(ctx->ca_file);
-    ctx->ca_data = ca_path ? read_ca_file(ca_path) : NULL;
-    if (!ctx->ca_data) {
-        set_pending_error(c, ctx, ca_path ? "failed to load TLS CA file"
-                                          : "no system CA bundle found; set tls_ca_file or SSL_CERT_FILE");
-        return;
+    const char *ca_pem = ctx->external_ca_data;
+    if (!ca_pem) {
+        char err[160];
+        err[0] = '\0';
+        ctx->owned_ca_data = http_client_load_ca_bundle(ctx->ca_file, err, sizeof(err));
+        if (!ctx->owned_ca_data) {
+            set_pending_error(c, ctx, err[0] ? err : "failed to load TLS CA file");
+            return;
+        }
+        ca_pem = ctx->owned_ca_data;
     }
     struct mg_tls_opts opts;
     memset(&opts, 0, sizeof(opts));
-    opts.ca = mg_str(ctx->ca_data);
+    opts.ca = mg_str(ca_pem);
     opts.name = mg_url_host(ctx->url);
     mg_tls_init(c, &opts);
 }
@@ -264,6 +287,7 @@ static struct http_ctx *http_ctx_create(const struct http_request *req, http_don
     ctx->url = strdup(req->url);
     ctx->headers = copy_str_or_empty(req->headers);
     ctx->ca_file = copy_str_or_empty(req->ca_file);
+    ctx->external_ca_data = (req->ca_data && req->ca_data[0]) ? req->ca_data : NULL;
     ctx->body_len = req->body_len;
     if (req->body && req->body_len > 0) {
         ctx->body = (char *)malloc(req->body_len);
@@ -285,7 +309,9 @@ static struct http_ctx *http_ctx_create(const struct http_request *req, http_don
 int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
                        http_done_fn done, void *userdata) {
     if (!mgr || !req || !req->method || !req->url || !done) return -1;
+#if MG_TLS == MG_TLS_BUILTIN
     http_client_init_tls_time();
+#endif
     struct http_ctx *ctx = http_ctx_create(req, done, userdata);
     if (!ctx) return -1;
     if (!mg_http_connect(mgr, ctx->url, http_cb, ctx)) {

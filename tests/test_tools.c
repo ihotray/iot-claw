@@ -292,12 +292,73 @@ static void test_hostile_lua_limits(void) {
     test_remove_tree(ws);
 }
 
+static int s_custom_ctx_destroyed = 0;
+
+static void custom_ctx_destroy(void *ctx) {
+    free(ctx);
+    s_custom_ctx_destroyed++;
+}
+
+static char *custom_echo_execute(void *ctx, const char *args_json, int *is_error) {
+    const char *prefix = (const char *)ctx;
+    if (is_error) *is_error = 0;
+    cJSON *obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(obj, "prefix", prefix);
+    cJSON_AddStringToObject(obj, "raw", args_json ? args_json : "");
+    char *out = cJSON_PrintUnformatted(obj);
+    cJSON_Delete(obj);
+    return out;
+}
+
+static void test_custom_c_tool_registration(void) {
+    s_custom_ctx_destroyed = 0;
+    struct tool_registry *reg = tools_registry_create();
+    TEST_ASSERT(reg != NULL);
+
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddStringToObject(params, "type", "object");
+    struct tool_def def;
+    def.name = "custom_echo";
+    def.description = "Custom native C tool";
+    def.parameters = params;
+    def.execute = custom_echo_execute;
+    def.ctx = strdup("iot:");
+    def.destroy_ctx = custom_ctx_destroy;
+
+    TEST_ASSERT(tools_register(reg, &def) == 0);
+    TEST_ASSERT(tools_count(reg) == 1);
+    TEST_ASSERT(tools_has(reg, "custom_echo") == 1);
+
+    /* Duplicate registration must be rejected. */
+    cJSON *dup_params = cJSON_CreateObject();
+    struct tool_def dup = def;
+    dup.parameters = dup_params;
+    dup.ctx = NULL;
+    dup.destroy_ctx = NULL;
+    TEST_ASSERT(tools_register(reg, &dup) == -1);
+    cJSON_Delete(dup_params);
+
+    int is_error = 1;
+    char *res = tools_execute_blocking(reg, "custom_echo", "{\"k\":1}", &is_error);
+    TEST_ASSERT(res != NULL && is_error == 0);
+    TEST_ASSERT(strstr(res, "\"prefix\":\"iot:\"") != NULL);
+    free(res);
+
+    cJSON *schema = tools_openai_schema(reg);
+    TEST_ASSERT(cJSON_IsArray(schema) && cJSON_GetArraySize(schema) == 1);
+    cJSON_Delete(schema);
+
+    tools_registry_destroy(reg);
+    TEST_ASSERT(s_custom_ctx_destroyed == 1);
+}
+
 int main(void) {
     test_registry_and_schema();
     test_invalid_and_duplicate_lua_skipped();
     test_text_stats_and_errors();
     test_shell_blocking();
     test_hostile_lua_limits();
+    test_custom_c_tool_registration();
     printf("test_tools: OK\n");
     return 0;
 }

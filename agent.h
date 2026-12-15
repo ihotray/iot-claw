@@ -7,19 +7,38 @@
 #include "extension/skills.h"
 #include "extension/tool_worker.h"
 #include "extension/tools.h"
-#include "provider/openai.h"
-#include "utils/mongoose.h"
+#include "provider/provider.h"
 
-struct agent;
+struct agent_core;
+struct agent_session;
+
+enum agent_state {
+    AGENT_IDLE = 0,
+    AGENT_WAIT_LLM,
+    AGENT_WAIT_TOOL,
+};
 
 typedef void (*agent_exit_fn)(void *ud);
 
-struct agent *agent_create(struct mg_mgr *mgr, struct channel *ch, const struct claw_config *cfg,
-                           struct memory *mem, const struct skills *sk, struct tool_registry *tools,
-                           struct tool_executor *executor, struct openai_provider *provider,
-                           agent_exit_fn request_exit, void *exit_ud);
-void agent_destroy(struct agent *a);
-int agent_busy(const struct agent *a);
+struct agent_deps {
+    const struct claw_config *cfg;
+    const struct skills *skills;
+    struct tool_registry *tools;
+    struct tool_executor *executor;
+    struct provider *provider;
+    agent_exit_fn request_exit;
+    void *exit_ud;
+};
+
+struct agent_core *agent_core_create(const struct agent_deps *deps);
+void agent_core_destroy(struct agent_core *core);
+
+struct agent_session *agent_session_create(struct agent_core *core, struct channel *ch,
+                                           struct memory *mem);
+void agent_session_destroy(struct agent_session *session);
+enum agent_state agent_session_state(const struct agent_session *session);
+int agent_session_busy(const struct agent_session *session);
+
 void agent_handle_message(struct channel *ch, const char *text, void *ud);
 void agent_handle_eof(struct channel *ch, void *ud);
 

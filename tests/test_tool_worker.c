@@ -208,10 +208,45 @@ static void test_unknown_tool_and_destroy_waits(void) {
     test_remove_tree(ws);
 }
 
+static void test_bounded_pool_queuing(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+    struct tool_executor *ex = tool_executor_create_with_threads(&mgr, reg, 1);
+    TEST_ASSERT(ex != NULL);
+
+    struct cb_state s1, s2;
+    init_state(&s1);
+    init_state(&s2);
+    TEST_ASSERT(tool_executor_run(ex, "shell", "{\"command\":\"printf first\"}", on_done, &s1) == 0);
+    TEST_ASSERT(tool_executor_run(ex, "shell", "{\"command\":\"printf second\"}", on_done, &s2) == 0);
+    double deadline = now_ms() + 3000;
+    while ((s1.calls < 1 || s2.calls < 1) && now_ms() < deadline) {
+        mg_mgr_poll(&mgr, 10);
+    }
+    TEST_ASSERT(s1.calls == 1 && s2.calls == 1);
+    TEST_ASSERT(strstr(s1.result, "first") != NULL);
+    TEST_ASSERT(strstr(s2.result, "second") != NULL);
+    free_state(&s1);
+    free_state(&s2);
+
+    tool_executor_destroy(ex);
+    tools_registry_destroy(reg);
+    mg_mgr_free(&mgr);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_text_stats_and_shell();
     test_large_result_and_concurrent_jobs();
     test_unknown_tool_and_destroy_waits();
+    test_bounded_pool_queuing();
     printf("test_tool_worker: OK\n");
     return 0;
 }

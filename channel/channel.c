@@ -15,6 +15,12 @@ void channel_stop(struct channel *ch) {
     if (ch && ch->ops && ch->ops->stop) ch->ops->stop(ch);
 }
 
+void channel_destroy(struct channel *ch) {
+    if (!ch) return;
+    channel_stop(ch);
+    if (ch->ops && ch->ops->destroy) ch->ops->destroy(ch);
+}
+
 int channel_send(struct channel *ch, const char *text, int is_error) {
     if (!ch || !ch->ops || !ch->ops->send) return -1;
     return ch->ops->send(ch, text, is_error);

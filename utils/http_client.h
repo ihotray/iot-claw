@@ -14,6 +14,7 @@ struct http_request {
     int timeout_sec;
     size_t max_response_bytes;
     const char *ca_file;
+    const char *ca_data; /* optional pre-loaded PEM bundle; avoids re-reading ca_file per request */
 };
 
 struct http_response {
@@ -34,5 +35,8 @@ void http_client_init_tls_time(void);
 
 /* Resolve CA file: explicit configured path, else SSL_CERT_FILE, else common system bundle paths. */
 const char *http_client_resolve_ca_file(const char *configured);
+
+/* Load resolved CA bundle PEM into a heap string owned by the caller. */
+char *http_client_load_ca_bundle(const char *configured, char *err, size_t errlen);
 
 #endif

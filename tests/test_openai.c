@@ -389,6 +389,53 @@ static void test_max_recv_cap_and_truncation(void) {
     mg_mgr_free(&mgr);
 }
 
+struct provider_done_state {
+    int done;
+    struct provider_result result;
+};
+
+static void on_provider_done(void *ud, struct provider_result result) {
+    struct provider_done_state *s = (struct provider_done_state *)ud;
+    s->done = 1;
+    s->result = result;
+}
+
+static void test_generic_provider_vtable(void) {
+    struct mock_server srv;
+    const char *body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"via-vtable\"}}]}";
+    mock_start(&srv, 200, "OK", body, 0);
+
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%d/v1", srv.port);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "vtable-key");
+    snprintf(cfg.model, sizeof(cfg.model), "mock");
+
+    mg_log_set(MG_LL_ERROR);
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+    struct provider *p = provider_create_openai(&mgr, &cfg);
+    TEST_ASSERT(p != NULL);
+    TEST_ASSERT(p->ops != NULL && strcmp(p->ops->name, "openai") == 0);
+
+    cJSON *messages = make_messages();
+    struct provider_done_state st;
+    memset(&st, 0, sizeof(st));
+    TEST_ASSERT(provider_chat_async(p, messages, NULL, on_provider_done, &st) == 0);
+    double deadline = now_ms() + 3000;
+    while (!st.done && now_ms() < deadline) mg_mgr_poll(&mgr, 10);
+    TEST_ASSERT(st.done == 1);
+    TEST_ASSERT(st.result.error == NULL);
+    TEST_ASSERT(st.result.message != NULL);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(st.result.message, "content")),
+                       "via-vtable") == 0);
+    cJSON_Delete(st.result.message);
+    cJSON_Delete(messages);
+    mock_finish(&srv);
+    provider_destroy(p);
+    mg_mgr_free(&mgr);
+}
+
 int main(void) {
     test_url_and_build_request();
     test_parse_response();
@@ -397,6 +444,7 @@ int main(void) {
     test_tls_time_init();
     test_default_ca_resolution();
     test_max_recv_cap_and_truncation();
+    test_generic_provider_vtable();
     printf("test_openai: OK\n");
     return 0;
 }
