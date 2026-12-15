@@ -49,7 +49,8 @@ iot-claw 是一个用 C 实现的精简版 PicoClaw 风格 IoT AI Agent，运行
 - 语言为标准 C（GCC 可编译），沿用 `iot-http` / `iot-rpcd` 的直接 Makefile 构建方式，不引入额外 C 框架。
 - 基础库使用 `utils/mongoose`、`utils/cJSON`、系统 Lua 库（`-llua`，参考 `iot-rpcd` 的 include/链接方式）和 POSIX pthread（`-lpthread`）。
 - 主线程：mongoose 事件循环、全部网络连接与 TLS、定时器、TUI 输入、agent 状态机、memory、channel 输出、工具结果汇总。主线程不执行耗时阻塞的工具逻辑。
-- 子线程：仅执行单次工具调用（内置 `shell` 或 Lua 工具），不直接访问 mongoose、channel、memory 或全局可变状态；通过线程安全的结果队列/管道把结果交回主线程。
+- 子线程：仅执行单次工具调用（内置 `shell` 或 Lua 工具），不直接访问 mongoose、channel、memory 或全局可变状态；通过线程安全的结果队列保存完整结果，并用 mongoose 线程安全唤醒 API（`mg_wakeup` → 主线程 `MG_EV_WAKEUP`）通知主线程取回。
+- 多线程实现参考 mongoose 官方示例：https://github.com/cesanta/mongoose/blob/master/tutorials/core/multi-threaded/main.c
 - 代码结构和文件命名可参考 `iot-http` 的 `.c/.h` 分离、option 结构体、`xxx_init/run/exit/main` 模式，并按架构图分模块目录。
 - 当前环境有 `/usr/include/lua.h` 等 Lua 头文件和系统 `liblua`，可用 `-llua` 链接；mongoose 7.24 内置 TLS（`MG_TLS_BUILTIN`）可用于 HTTPS，不依赖 libiot。
 - 天气 skill 依赖系统 `curl`，README 中说明该前置条件。
@@ -97,7 +98,7 @@ extension/
   secret.c / secret.h      环境变量/配置中的敏感值解析与脱敏
   skills.c / skills.h      扫描和解析 SKILL.md，构建技能提示
   tools.c / tools.h        工具注册表、内置 shell 工具元数据、Lua 工具加载与调度
-  tool_worker.c / .h       子线程调度：参数深拷贝、执行单次工具、结果回传主线程
+  tool_worker.c / .h       子线程调度：参数深拷贝、detached 线程执行单次工具、结果队列与 mg_wakeup 回传主线程
   shell.c / shell.h        在工具子线程内执行 shell 子进程（超时/输出限制/环境隔离）
 provider/
   openai.c / openai.h      OpenAI Chat Completions 请求构建与响应解析（主线程）
@@ -153,11 +154,14 @@ tests/                     自动化测试脚本和 mock 服务
 
 ### 并发模型细节
 
+多线程实现参考 mongoose 官方示例 `tutorials/core/multi-threaded/main.c`：主线程初始化 `mg_wakeup_init(&mgr)`，子线程执行完成后调用线程安全的 `mg_wakeup(mgr, target_conn_id, data, len)`；主线程事件循环在指定连接上收到 `MG_EV_WAKEUP` 事件（`ev_data` 为 `struct mg_str *`），并在主线程中继续处理结果。
+
 **主线程职责与所有权**
 
 - 主线程拥有 `mg_mgr`、所有网络连接与 TLS、mongoose 定时器、channel 输入输出、agent 状态机、会话 memory、cJSON 请求/响应对象和配置。
-- 网络通信（provider HTTP/HTTPS、未来的 MQTT/WeChat 连接）只在主线程的 mongoose 事件循环里创建、读写和销毁；子线程不得调用 mongoose API。
-- 主线程事件循环使用较短的 poll 超时或定时器（如 20–50ms）检查子线程回传管道/结果队列，保证工具完成能及时推进任务，同时 TUI 保持可响应。
+- 网络通信（provider HTTP/HTTPS、未来的 MQTT/WeChat 连接）只在主线程的 mongoose 事件循环里创建、读写和销毁；子线程除了线程安全的 `mg_wakeup` 外不得调用 mongoose API。
+- 主线程只负责创建工具线程和接收完成事件，不执行耗时阻塞的工具逻辑。`mg_wakeup` 的 socketpair 可正常唤醒 `mg_mgr_poll`，不需要靠高频轮询检测工具完成。
+- 启动时调用 `mg_wakeup_init(&mgr)`，失败则明确报错退出。主线程还需要一个稳定的**控制连接**作为 wakeup 目标（可通过 `mg_wrapfd` 包装一对管道/socketpair 的读端，写端保持打开；保存其 `c->id`）。该连接只处理 `MG_EV_WAKEUP`，不参与业务网络。`mg_wakeup` 只传小通知，避免大的工具结果超过 socketpair 缓冲。
 
 **每 channel 单任务**
 
@@ -166,15 +170,15 @@ tests/                     自动化测试脚本和 mock 服务
 - 未来 MQTT/WeChat channel 复用同一约束：每个 channel 单任务，不并发处理同一 channel 的两条消息。
 - 一个任务内部的多轮工具调用按模型返回的 `tool_calls` 顺序**串行**执行，同一时刻每个任务最多一个工具子线程；简化状态管理并保证 tool result 顺序。
 
-**工具子线程**
+**工具子线程执行与回传**
 
 - 当 agent 在主线程解析出一次工具调用时：
-  1. 主线程深拷贝必要数据：工具名、cJSON 参数转成的字符串/Lua table 输入、只读的配置副本（如 shell 的 cwd/timeout/max_output_bytes）；不把主线程可变对象指针交给子线程。
-  2. 创建一个 pthread 子线程（或由上层 `tool_worker` 模块管理的等价单次执行线程），在子线程中执行该工具：`shell` 工具通过 `fork`/`exec` 运行 `/bin/sh -c` 子进程并等待/读取/超时杀死；Lua 工具创建独立的 `lua_State` 加载脚本并调用 handler。
-  3. 子线程将结果字符串（成功或错误文本）、完成状态写入与主线程共享的线程安全结果槽，并通过管道/eventfd 发送一个字节通知；随后线程结束。
-  4. 主线程定时器非阻塞检测到通知后，取出结果并 `pthread_join` 回收线程，调用 agent 的工具完成回调，追加 tool 消息并继续后续逻辑。
-- 子线程不能访问 memory、channel、mongoose、agent 状态或彼此共享的 Lua 状态；退出/失败时由子线程负责释放自己分配的内存并把结果所有权交给主线程。
-- 主线程若在等待工具期间收到退出信号：停止接收新任务，等待当前工具完成或被取消（shell 会收到终止信号，Lua 通过指令上限中止），回收线程后退出。
+  1. 主线程深拷贝必要数据：工具名、cJSON 参数转成的字符串/Lua table 输入、只读配置副本（如 shell 的 cwd/timeout/max_output_bytes）；不把主线程可变对象指针交给子线程。为本次调用分配任务 id。
+  2. 参考官方示例创建一个 detached pthread（`PTHREAD_CREATE_DETACHED`），在子线程中执行该工具：`shell` 工具通过 `fork`/`exec` 运行 `/bin/sh -c` 子进程并等待/读取/超时杀死；Lua 工具创建独立 `lua_State` 加载脚本并调用 handler。
+  3. 子线程把完整结果（结果字符串、错误状态，以及必要的 task id）放入由互斥锁保护的**完成队列**（线程安全，主线程持有消费者职权），维护进行中的 worker 计数；随后调用 `mg_wakeup(mgr, control_conn_id, &task_id, sizeof(task_id))`，只传递很小的通知数据，然后释放自己持有的输入副本并退出。
+  4. 主线程事件循环在控制连接的 `MG_EV_WAKEUP` 回调中读取 task id，锁定完成队列取出对应结果（每项只消费一次，结果内存所有权转交主线程），调用 agent 的工具完成回调，追加 tool 消息并继续后续逻辑，最后释放结果内存。
+- 子线程不能访问 memory、channel、mongoose、agent 状态、配置可变部分或彼此共享的 Lua 状态；退出/失败时由子线程负责释放自己持有的输入内存，把结果所有权通过完成队列交给主线程。
+- 主线程若在等待工具期间收到退出信号：停止接收新任务，等待当前 active worker 归零（shell 超时和 Lua 指令上限保证有界）并清理完成队列，再释放 `mg_mgr` 退出；关闭流程不得遗留无人回收的结果节点或僵尸子进程。
 - Lua 工具应设置指令数/时间上限（如 `lua_sethook` 计数钩子）避免死循环永久占用子线程；超限返回错误 tool result。
 - **核心网络规则**：`provider/openai` 和所有 channel 的协议网络通信在主线程 mongoose 事件循环实现；`shell` 工具中 `curl` 等外部命令的网络行为属于工具子进程内部，由子线程管理的子进程负责，不在主线程/mongoose 中操作。
 
@@ -250,7 +254,7 @@ tests/                     自动化测试脚本和 mock 服务
   - 启动本地 mock OpenAI 服务和 mock 天气 HTTP 服务（供 `curl` 访问），通过管道或伪终端驱动 TUI。
   - 普通对话：mock 返回纯文本，检查 TUI 输出和会话 JSONL 追加。
   - 天气链路（方案 C）：mock 模型返回 `shell` tool call，命令通过 `curl` 访问本地 mock 天气服务；检查请求体包含 weather 技能提示、`shell` 工具 Schema，且 tool result 中的天气响应进入下一轮请求，最终输出回复。
-  - 并发约束：任务进行中向 TUI 输入第二行普通提示词，确认不会启动第二个任务并看到忙碌提示；工具执行发生在子线程（例如用长耗时命令验证主线程事件循环仍能处理定时器/信号或 mock 网络事件）。
+  - 并发约束：任务进行中向 TUI 输入第二行普通提示词，确认不会启动第二个任务并看到忙碌提示；工具执行发生在子线程（例如用长耗时命令验证主线程事件循环仍能处理定时器/信号或 mock 网络事件）；子线程结果通过 `mg_wakeup`/`MG_EV_WAKEUP` 在主线程回收，较大结果（超过唤醒通知缓冲区，完整内容放在互斥完成队列中）也不丢失。
   - `shell` 隔离与控制：验证命令在 workspace 下执行、超时会被终止、输出超限会截断、失败命令返回非零退出码、子进程环境不含 `IOT_CLAW_API_KEY` 等敏感变量。
   - Lua 工具：mock 模型调用示例 Lua 工具，验证返回值进入下一轮请求；脚本错误、死循环/超限不会崩溃。
   - 持久化：重启进程后 mock 服务收到的请求历史包含上次会话消息；`/clear` 后文件清空、历史不包含旧消息。
