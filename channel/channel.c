@@ -1,0 +1,25 @@
+#include "channel/channel.h"
+
+#include <stddef.h>
+
+void channel_set_callbacks(struct channel *ch, struct channel_callbacks cb) {
+    if (ch) ch->cb = cb;
+}
+
+int channel_start(struct channel *ch) {
+    if (!ch || !ch->ops || !ch->ops->start) return -1;
+    return ch->ops->start(ch);
+}
+
+void channel_stop(struct channel *ch) {
+    if (ch && ch->ops && ch->ops->stop) ch->ops->stop(ch);
+}
+
+int channel_send(struct channel *ch, const char *text, int is_error) {
+    if (!ch || !ch->ops || !ch->ops->send) return -1;
+    return ch->ops->send(ch, text, is_error);
+}
+
+void channel_prompt(struct channel *ch) {
+    if (ch && ch->ops && ch->ops->prompt) ch->ops->prompt(ch);
+}
