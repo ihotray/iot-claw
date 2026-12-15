@@ -737,6 +737,36 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw2.wait_and_read()
         self.assertEqual(code, 0)
 
+    def test_https_mixed_ca_bundle_no_parse_logs(self):
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cert = os.path.join(repo_root, "tests", "tls_cert.pem")
+        key = os.path.join(repo_root, "tests", "tls_key.pem")
+        bundle_path = os.path.join(self.workspace, "ca_bundle.pem")
+        system_bundle = "/etc/ssl/certs/ca-certificates.crt"
+        with open(bundle_path, "wb") as out:
+            if os.path.exists(system_bundle):
+                with open(system_bundle, "rb") as src:
+                    out.write(src.read())
+            with open(cert, "rb") as src:
+                out.write(src.read())
+
+        https = MockOpenAIServer(tls=True, certfile=cert, keyfile=key).start()
+        self.addCleanup(https.stop)
+        https.script([text_response("bundle-ok")])
+        cw = self.start_session(
+            overrides={"tls_ca_file": bundle_path},
+            session="cabundle",
+            api_base=https.api_base,
+        )
+        cw.send("hi")
+        out = cw.read_prompt(timeout=6)
+        self.assertIn("assistant> bundle-ok", out)
+        self.assertNotIn("unsupported OID", out)
+        self.assertNotIn("failed to parse certificate", out)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)

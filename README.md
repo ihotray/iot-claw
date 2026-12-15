@@ -25,7 +25,7 @@ channel/
   mqtt.c/.h            占位（未启用）
 utils/
   cJSON.c/.h           JSON 库
-  mongoose.c/.h        网络/事件/内置 TLS
+  mongoose.c/.h        网络/事件/TLS（OpenSSL 后端）
   http_client.c/.h     异步 HTTP(S) 客户端
   fs_util.c/.h         目录创建工具
 workspace/
@@ -39,6 +39,7 @@ workspace/
 
 - C 编译器（GCC，gnu11）与 `make`
 - Lua 开发头文件和库（`-llua`，参考 iot-rpcd）
+- OpenSSL 开发头文件和库（`-lssl -lcrypto`，用于 mongoose OpenSSL TLS 后端）
 - `curl`（天气 skill 执行查询用）
 - HTTPS 时需要可用的 CA 证书包（默认 `/etc/ssl/certs/ca-certificates.crt`）
 
@@ -77,7 +78,7 @@ make test
 
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）。
-- `tls_ca_file` 仅在实际发起 HTTPS 请求时读取；缺失或不可读会在请求时报清晰错误。仅使用 HTTP 配置时不需要该文件存在。HTTPS 证书校验使用宿主系统时间初始化，不依赖外部 SNTP/UDP 123 访问。
+- `tls_ca_file` 仅在实际发起 HTTPS 请求时读取；缺失或不可读会在请求时报清晰错误。仅使用 HTTP 配置时不需要该文件存在。HTTPS 使用 mongoose 的 OpenSSL 后端校验证书，可直接加载完整系统 CA bundle（包括 SHA-1/PSS/SHA-3 等根证书），不会出现内置 TLS 解析器对不支持 OID 的刷屏错误。
 - `workspace` 下包含 `skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史）。
 - `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪；磁盘 JSONL 保持追加式，`/clear` 才会清空。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
