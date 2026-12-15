@@ -1,0 +1,54 @@
+CC ?= cc
+PROG ?= iot-claw
+CPPFLAGS ?= -I. -DMG_TLS=MG_TLS_BUILTIN -D_GNU_SOURCE
+CFLAGS ?= -std=gnu11 -O2 -g -Wall -Wextra -Werror
+LDLIBS ?= -llua -lpthread -lm
+
+BUILD_DIR := build
+
+LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c
+APP_SRCS =
+
+LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SRCS))
+APP_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(APP_SRCS))
+TEST_SRCS := $(wildcard tests/test_*.c)
+TEST_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/%,$(TEST_SRCS))
+
+ifeq ($(strip $(APP_SRCS)),)
+all: $(LIB_OBJS)
+else
+all: $(PROG)
+endif
+
+$(PROG): $(APP_OBJS) $(LIB_OBJS)
+	$(CC) $(APP_OBJS) $(LIB_OBJS) $(LDLIBS) -o $@
+
+$(BUILD_DIR)/utils/cJSON.o: utils/cJSON.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) -std=gnu11 -O2 -g -c $< -o $@
+
+$(BUILD_DIR)/utils/mongoose.o: utils/mongoose.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) -std=gnu11 -O2 -g -c $< -o $@
+
+$(BUILD_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/test_%: tests/test_%.c $(LIB_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB_OBJS) $(LDLIBS) -o $@
+
+test-unit: $(TEST_BINS)
+	@set -e; for t in $(TEST_BINS); do echo "RUN $$t"; $$t; done
+
+ifneq ($(wildcard tests/test_integration.py),)
+test-integration: $(PROG)
+	python3 tests/test_integration.py ./$(PROG)
+test: test-unit test-integration
+else
+test: test-unit
+endif
+
+clean:
+	rm -rf $(BUILD_DIR) $(PROG)
