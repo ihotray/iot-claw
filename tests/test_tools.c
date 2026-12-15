@@ -1,0 +1,248 @@
+#include "extension/tools.h"
+#include "tests/test_util.h"
+#include "utils/fs_util.h"
+
+#include <time.h>
+
+static double now_sec(void) {
+    struct timespec ts;
+    TEST_ASSERT(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void install_repo_tool(const char *ws, const char *name) {
+    char dir[700], src[700], dst[800];
+    snprintf(dir, sizeof(dir), "%s/tools", ws);
+    TEST_ASSERT(fs_mkdir_p(dir) == 0);
+    snprintf(src, sizeof(src), "workspace/tools/%s.lua", name);
+    FILE *in = fopen(src, "rb");
+    TEST_ASSERT(in != NULL);
+    snprintf(dst, sizeof(dst), "%s/%s.lua", dir, name);
+    FILE *out = fopen(dst, "wb");
+    TEST_ASSERT(out != NULL);
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        TEST_ASSERT(fwrite(buf, 1, n, out) == n);
+    }
+    fclose(in);
+    fclose(out);
+}
+
+static void write_tool_file(const char *ws, const char *filename, const char *content) {
+    char dir[700], path[800];
+    snprintf(dir, sizeof(dir), "%s/tools", ws);
+    TEST_ASSERT(fs_mkdir_p(dir) == 0);
+    snprintf(path, sizeof(path), "%s/%s", dir, filename);
+    test_write_file(path, content);
+}
+
+static void setup_cfg(struct claw_config *cfg, const char *ws) {
+    config_defaults(cfg);
+    snprintf(cfg->workspace, sizeof(cfg->workspace), "%s", ws);
+    snprintf(cfg->shell.cwd, sizeof(cfg->shell.cwd), "%s", ws);
+}
+
+static cJSON *find_function(cJSON *schema, const char *name) {
+    int n = cJSON_GetArraySize(schema);
+    for (int i = 0; i < n; i++) {
+        cJSON *item = cJSON_GetArrayItem(schema, i);
+        cJSON *fn = cJSON_GetObjectItemCaseSensitive(item, "function");
+        cJSON *fname = cJSON_GetObjectItemCaseSensitive(fn, "name");
+        if (cJSON_IsString(fname) && strcmp(fname->valuestring, name) == 0) return fn;
+    }
+    return NULL;
+}
+
+static void test_registry_and_schema(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    install_repo_tool(ws, "text_stats");
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+    TEST_ASSERT(tools_count(reg) == 2);
+    TEST_ASSERT(tools_has(reg, "shell") == 1);
+    TEST_ASSERT(tools_has(reg, "text_stats") == 1);
+    TEST_ASSERT(tools_has(reg, "missing") == 0);
+
+    cJSON *schema = tools_openai_schema(reg);
+    TEST_ASSERT(cJSON_IsArray(schema));
+    TEST_ASSERT(cJSON_GetArraySize(schema) == 2);
+    cJSON *shell = find_function(schema, "shell");
+    TEST_ASSERT(shell != NULL);
+    cJSON *sh_params = cJSON_GetObjectItemCaseSensitive(shell, "parameters");
+    cJSON *sh_props = cJSON_GetObjectItemCaseSensitive(sh_params, "properties");
+    cJSON *cmd = cJSON_GetObjectItemCaseSensitive(sh_props, "command");
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cmd, "type")), "string") == 0);
+    cJSON *addl = cJSON_GetObjectItemCaseSensitive(sh_params, "additionalProperties");
+    TEST_ASSERT(cJSON_IsFalse(addl));
+    cJSON *ts = find_function(schema, "text_stats");
+    TEST_ASSERT(ts != NULL);
+    cJSON *ts_props = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(ts, "parameters"), "properties");
+    cJSON *text_param = cJSON_GetObjectItemCaseSensitive(ts_props, "text");
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(text_param, "type")), "string") == 0);
+    cJSON_Delete(schema);
+
+    /* Shell disabled: hidden from schema and execution. */
+    cfg.shell.enabled = 0;
+    struct tool_registry *reg2 = tools_load(&cfg);
+    TEST_ASSERT(reg2 != NULL);
+    TEST_ASSERT(tools_has(reg2, "shell") == 0);
+    TEST_ASSERT(tools_count(reg2) == 1);
+    cJSON *schema2 = tools_openai_schema(reg2);
+    TEST_ASSERT(find_function(schema2, "shell") == NULL);
+    TEST_ASSERT(find_function(schema2, "text_stats") != NULL);
+    cJSON_Delete(schema2);
+    int is_error = 0;
+    char *res = tools_execute_blocking(reg2, "shell", "{\"command\":\"printf ok\"}", &is_error);
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 1);
+    TEST_ASSERT(strstr(res, "error") != NULL);
+    free(res);
+
+    tools_registry_destroy(reg);
+    tools_registry_destroy(reg2);
+    test_remove_tree(ws);
+}
+
+static void test_invalid_and_duplicate_lua_skipped(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    install_repo_tool(ws, "text_stats");
+    write_tool_file(ws, "bad.lua", "return { name = \"broken\"");
+    write_tool_file(ws, "dup.lua",
+        "return { name = \"text_stats\", description = \"dup\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) return \"x\" end }\n");
+    write_tool_file(ws, "nohandler.lua",
+        "return { name = \"nohandler\", description = \"no handler\", "
+        "parameters = { type = \"object\", properties = {} } }\n");
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+    TEST_ASSERT(tools_count(reg) == 2);
+    TEST_ASSERT(tools_has(reg, "text_stats") == 1);
+    TEST_ASSERT(tools_has(reg, "broken") == 0);
+    TEST_ASSERT(tools_has(reg, "nohandler") == 0);
+    tools_registry_destroy(reg);
+    test_remove_tree(ws);
+}
+
+static void test_text_stats_and_errors(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    install_repo_tool(ws, "text_stats");
+    write_tool_file(ws, "err.lua",
+        "return { name = \"lua_err\", description = \"err\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) error(\"boom\") end }\n");
+    write_tool_file(ws, "os.lua",
+        "return { name = \"lua_os\", description = \"os\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) return os.execute(\"echo pwned > /tmp/iot-claw-lua-pwned\") end }\n");
+    write_tool_file(ws, "loop.lua",
+        "return { name = \"lua_loop\", description = \"loop\", "
+        "parameters = { type = \"object\", properties = {} }, "
+        "handler = function(args) while true do end end }\n");
+
+    unlink("/tmp/iot-claw-lua-pwned");
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+
+    int is_error = 0;
+    char *res = tools_execute_blocking(reg, "text_stats", "{\"text\":\"hello world\"}", &is_error);
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 0);
+    cJSON *parsed = cJSON_Parse(res);
+    TEST_ASSERT(parsed != NULL);
+    TEST_ASSERT(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(parsed, "words")) == 2);
+    TEST_ASSERT(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(parsed, "chars")) == 11);
+    cJSON_Delete(parsed);
+    free(res);
+
+    is_error = 1;
+    res = tools_execute_blocking(reg, "lua_err", "{}", &is_error);
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 1);
+    TEST_ASSERT(strstr(res, "error") != NULL);
+    TEST_ASSERT(strstr(res, "boom") != NULL);
+    free(res);
+
+    is_error = 0;
+    res = tools_execute_blocking(reg, "lua_os", "{}", &is_error);
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 1);
+    TEST_ASSERT(strstr(res, "error") != NULL);
+    TEST_ASSERT(access("/tmp/iot-claw-lua-pwned", F_OK) != 0);
+    free(res);
+
+    is_error = 0;
+    double start = now_sec();
+    res = tools_execute_blocking(reg, "lua_loop", "{}", &is_error);
+    double elapsed = now_sec() - start;
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 1);
+    TEST_ASSERT(strstr(res, "instruction limit") != NULL);
+    TEST_ASSERT(elapsed < 2.0);
+    free(res);
+
+    /* Unknown tool and bad args. */
+    is_error = 0;
+    res = tools_execute_blocking(reg, "nope", "{}", &is_error);
+    TEST_ASSERT(is_error == 1 && strstr(res, "error") != NULL);
+    free(res);
+
+    is_error = 0;
+    res = tools_execute_blocking(reg, "text_stats", "{bad json", &is_error);
+    TEST_ASSERT(is_error == 1 && strstr(res, "error") != NULL);
+    free(res);
+
+    tools_registry_destroy(reg);
+    test_remove_tree(ws);
+}
+
+static void test_shell_blocking(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+
+    int is_error = 1;
+    char *res = tools_execute_blocking(reg, "shell", "{\"command\":\"printf ok\"}", &is_error);
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 0);
+    cJSON *parsed = cJSON_Parse(res);
+    TEST_ASSERT(parsed != NULL);
+    TEST_ASSERT(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(parsed, "exit_code")) == 0);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(parsed, "stdout")), "ok") == 0);
+    TEST_ASSERT(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(parsed, "timed_out")));
+    TEST_ASSERT(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(parsed, "truncated")));
+    cJSON_Delete(parsed);
+    free(res);
+
+    is_error = 0;
+    res = tools_execute_blocking(reg, "shell", "{}", &is_error);
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 1);
+    TEST_ASSERT(strstr(res, "error") != NULL);
+    free(res);
+
+    tools_registry_destroy(reg);
+    test_remove_tree(ws);
+}
+
+int main(void) {
+    test_registry_and_schema();
+    test_invalid_and_duplicate_lua_skipped();
+    test_text_stats_and_errors();
+    test_shell_blocking();
+    printf("test_tools: OK\n");
+    return 0;
+}
