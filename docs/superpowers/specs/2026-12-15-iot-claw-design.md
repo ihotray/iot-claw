@@ -175,8 +175,8 @@ tests/                     自动化测试脚本和 mock 服务
 - 当 agent 在主线程解析出一次工具调用时：
   1. 主线程深拷贝必要数据：工具名、cJSON 参数转成的字符串/Lua table 输入、只读配置副本（如 shell 的 cwd/timeout/max_output_bytes）；不把主线程可变对象指针交给子线程。为本次调用分配任务 id。
   2. 参考官方示例创建一个 detached pthread（`PTHREAD_CREATE_DETACHED`），在子线程中执行该工具：`shell` 工具通过 `fork`/`exec` 运行 `/bin/sh -c` 子进程并等待/读取/超时杀死；Lua 工具创建独立 `lua_State` 加载脚本并调用 handler。
-  3. 子线程把完整结果（结果字符串、错误状态，以及必要的 task id）放入由互斥锁保护的**完成队列**（线程安全，主线程持有消费者职权），维护进行中的 worker 计数；随后调用 `mg_wakeup(mgr, control_conn_id, &task_id, sizeof(task_id))`，只传递很小的通知数据，然后释放自己持有的输入副本并退出。
-  4. 主线程事件循环在控制连接的 `MG_EV_WAKEUP` 回调中读取 task id，锁定完成队列取出对应结果（每项只消费一次，结果内存所有权转交主线程），调用 agent 的工具完成回调，追加 tool 消息并继续后续逻辑，最后释放结果内存。
+  3. 子线程把完整结果（结果字符串、错误状态，以及 task id / 回调信息）放入由互斥锁保护的**完成队列**（线程安全，主线程持有消费者职权），维护进行中的 worker 计数；随后调用 `mg_wakeup(mgr, control_conn_id, &task_id, sizeof(task_id))`，只传递很小的通知数据，然后释放自己持有的输入副本并退出。
+  4. 主线程事件循环在控制连接的 `MG_EV_WAKEUP` 回调中把完成队列里所有已就绪的结果按顺序取出（每项只消费一次，结果内存所有权转交主线程；即使多次唤醒在 socketpair 中被合并，也只把唤醒当作“队列有结果”的通知），逐项调用 agent 的工具完成回调，追加 tool 消息并继续后续逻辑，最后释放结果内存。
 - 子线程不能访问 memory、channel、mongoose、agent 状态、配置可变部分或彼此共享的 Lua 状态；退出/失败时由子线程负责释放自己持有的输入内存，把结果所有权通过完成队列交给主线程。
 - 主线程若在等待工具期间收到退出信号：停止接收新任务，等待当前 active worker 归零（shell 超时和 Lua 指令上限保证有界）并清理完成队列，再释放 `mg_mgr` 退出；关闭流程不得遗留无人回收的结果节点或僵尸子进程。
 - Lua 工具应设置指令数/时间上限（如 `lua_sethook` 计数钩子）避免死循环永久占用子线程；超限返回错误 tool result。
