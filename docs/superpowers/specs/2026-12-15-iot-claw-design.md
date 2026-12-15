@@ -15,7 +15,8 @@ iot-claw 是一个用 C 实现的精简版 PicoClaw 风格 IoT AI Agent，运行
 ### 第一版必须做到
 
 - 用仓库内 `utils/mongoose`（7.24）和 `utils/cJSON` 作为网络与 JSON 基础库。
-- `main` 解析命令行参数并启动应用；核心采用 mongoose 单线程事件循环，模块初始化/运行/退出风格参考 `iot-http`。
+- `main` 解析命令行参数并启动应用；核心网络通信采用主线程 mongoose 单线程事件循环，模块初始化/运行/退出风格参考 `iot-http`。
+- 并发模型：**每个 channel 同时只跑一个任务**；channel 提示词触发的工具调用放到**子线程**执行；网络通信（provider、channel 等）全部在**主线程 mongoose 事件循环**中完成。
 - `provider/openai` 调用 OpenAI 兼容的 `POST .../chat/completions`，支持 function calling，非流式响应。
 - `channel/tui` 提供无额外依赖的终端行式交互：提示符、输入、显示回复、处理错误；支持 `/help`、`/clear`、`/exit`（`/quit` 同义）。
 - `extension/skills` 扫描 `workspace/skills/*/SKILL.md`，解析 frontmatter 中的 `name`、`description`，把技能目录和说明内容注入系统提示词。
@@ -35,18 +36,20 @@ iot-claw 是一个用 C 实现的精简版 PicoClaw 风格 IoT AI Agent，运行
 - 不做长期语义记忆、历史摘要压缩；只保留最近若干完整轮次历史。
 - 不做 Lua 工具的热重载界面；技能和工具元数据在启动时加载。
 - 不支持除 OpenAI 兼容 Chat Completions 之外的 provider 协议。
+- 不在子线程里发起或管理 mongoose 网络连接，不引入 libuv 或额外线程池框架。
 
 ### 反目标
 
 - 不能让模型绕过 `shell` 工具的控制直接执行命令；不能把 API Key 等敏感值暴露给子进程环境、日志或错误信息。
 - 不能因为缺少 API Key、网络错误、命令失败或模型返回异常而崩溃或破坏本地会话文件。
-- 不把任意无限制的远程控制能力引入第一版；不修改、删除用户已有的 `requirement.md`、`iot-claw.png`。
+- 不修改、删除用户已有的 `requirement.md`、`iot-claw.png`。
 
 ## 约束
 
 - 语言为标准 C（GCC 可编译），沿用 `iot-http` / `iot-rpcd` 的直接 Makefile 构建方式，不引入额外 C 框架。
-- 基础库仅使用 `utils/mongoose`、`utils/cJSON` 和系统 Lua 库（`-llua`，参考 `iot-rpcd` 的 include/链接方式）。
-- 单线程事件循环：网络、定时器、TUI 输入、子进程状态都通过 mongoose `mg_mgr_poll` 驱动；不引入 pthread 或 libuv。
+- 基础库使用 `utils/mongoose`、`utils/cJSON`、系统 Lua 库（`-llua`，参考 `iot-rpcd` 的 include/链接方式）和 POSIX pthread（`-lpthread`）。
+- 主线程：mongoose 事件循环、全部网络连接与 TLS、定时器、TUI 输入、agent 状态机、memory、channel 输出、工具结果汇总。主线程不执行耗时阻塞的工具逻辑。
+- 子线程：仅执行单次工具调用（内置 `shell` 或 Lua 工具），不直接访问 mongoose、channel、memory 或全局可变状态；通过线程安全的结果队列/管道把结果交回主线程。
 - 代码结构和文件命名可参考 `iot-http` 的 `.c/.h` 分离、option 结构体、`xxx_init/run/exit/main` 模式，并按架构图分模块目录。
 - 当前环境有 `/usr/include/lua.h` 等 Lua 头文件和系统 `liblua`，可用 `-llua` 链接；mongoose 7.24 内置 TLS（`MG_TLS_BUILTIN`）可用于 HTTPS，不依赖 libiot。
 - 天气 skill 依赖系统 `curl`，README 中说明该前置条件。
@@ -59,7 +62,7 @@ iot-claw 是一个用 C 实现的精简版 PicoClaw 风格 IoT AI Agent，运行
 
 - A. `SKILL.md` + 受限 `http_get` 工具：保留 skill 说明，但新增工具需要 C 改动或 Lua 扩展；URL 白名单会限制后续 skill。
 - B. 原生 `weather(city)` C 工具：最稳定、省 token，但 skill 退化为装饰，新增能力都要改 C 代码。
-- **C. `SKILL.md` + shell 执行工具（选用）**：直接复用 PicoClaw 原版 weather skill（通过 `curl` 查询 `wttr.in` / Open-Meteo），与其他 PicoClaw shell 类 skill 兼容，模型可以按 skill 说明灵活组合命令；风险通过超时、输出限制、工作目录和环境隔离来控制。
+- **C. `SKILL.md` + shell 执行工具（选用）**：直接复用 PicoClaw 原版 weather skill（通过 `curl` 查询 `wttr.in` / Open-Meteo），与其他 PicoClaw shell 类 skill 兼容，模型可以按 skill 说明灵活组合命令；风险通过超时、输出限制、工作目录、环境隔离和子线程执行来控制。
 
 选 C 的原因：用户明确选择与 PicoClaw 原版 skill 语义一致、扩展最直接的方案。文档和 README 中需明确 `shell` 工具会把命令执行能力交给模型，部署前应了解该风险。
 
@@ -67,14 +70,18 @@ iot-claw 是一个用 C 实现的精简版 PicoClaw 风格 IoT AI Agent，运行
 
 参考 `iot-rpcd`：C 负责事件循环、协议和基础能力；Lua 脚本按调用传入 JSON/参数并返回结果，不需要重新编译即可扩展。
 
-- **Lua 放 `tools` 层（选用）**：`workspace/tools/*.lua` 声明工具元数据（名称、描述、参数 Schema）和同步处理函数；C 在需要时加载执行。
+- **Lua 放 `tools` 层（选用）**：`workspace/tools/*.lua` 声明工具元数据（名称、描述、参数 Schema）和同步处理函数；C 在工具子线程中加载执行。
 - Lua 直接实现 skill 处理逻辑：会和 `SKILL.md` 的职责重叠，不采用。
 - Lua 实现 channel：第一版不需要，保留 C channel 接口即可。
 
-### 核心执行模型
+### 核心并发与执行模型
 
-- **mongoose 单线程事件循环 + 异步操作（选用）**：符合 `iot-http` 的框架限制，TUI 输入用定时器 + 可读检测，LLM HTTP 请求和 shell 子进程都通过回调/轮询推进 agent 状态机，不长期阻塞事件循环；未来 MQTT/WeChat 回调也能复用同一套 agent 入口。
-- 同步阻塞调用（阻塞 HTTP / `popen`）：实现简单但会阻塞全部事件循环，遇到超时或长命令时 TUI 无响应，和参考架构不一致，不采用。
+- **主线程 mongoose 事件循环 + 工具子线程（选用）**：
+  - 每个 channel 维护自己的任务状态，同一时刻最多一个进行中的任务（`busy`）。
+  - 网络请求（provider 的 HTTPS/HTTP）以及渠道收发全部在主线程通过 mongoose 事件循环完成。
+  - 模型返回工具调用时，主线程只负责选择工具和构造参数，把实际执行交给子线程；子线程完成后通知主线程，由主线程追加 tool 结果并继续下一轮 provider 请求。
+- 同步在事件循环里直接执行工具（会阻塞网络/TUI）：不采用。
+- 每个工具调用独立网络线程或线程池：第一版不需要，且网络必须维持在 mongoose 主线程事件循环中。
 
 ## 总体结构
 
@@ -86,22 +93,23 @@ claw.c / claw.h            配置加载、模块装配、mg_mgr 事件循环、�
 agent.c / agent.h          agent 状态机：系统提示 + 历史 + LLM + 工具循环
 config.c / config.h        JSON 配置读取、默认值、校验
 extension/
-  memory.c / memory.h      JSONL 会话历史读写
+  memory.c / memory.h      JSONL 会话历史读写（仅主线程访问）
   secret.c / secret.h      环境变量/配置中的敏感值解析与脱敏
   skills.c / skills.h      扫描和解析 SKILL.md，构建技能提示
-  tools.c / tools.h        工具注册表、内置 shell 工具、Lua 工具加载与执行
-  shell.c / shell.h        非阻塞子进程执行、超时/输出限制/环境隔离
+  tools.c / tools.h        工具注册表、内置 shell 工具元数据、Lua 工具加载与调度
+  tool_worker.c / .h       子线程调度：参数深拷贝、执行单次工具、结果回传主线程
+  shell.c / shell.h        在工具子线程内执行 shell 子进程（超时/输出限制/环境隔离）
 provider/
-  openai.c / openai.h      OpenAI Chat Completions 请求构建与响应解析
+  openai.c / openai.h      OpenAI Chat Completions 请求构建与响应解析（主线程）
 channel/
-  channel.h                channel 抽象接口与消息回调
+  channel.h                channel 抽象接口与消息回调（每 channel 单任务状态）
   tui.c / tui.h            终端行式交互 channel
   wechat.c / wechat.h      占位，不启用
   mqtt.c / mqtt.h          占位，不启用
 utils/
   cJSON.c / cJSON.h        已有 JSON 库
   mongoose.c / mongoose.h  已有网络/事件库
-  http_client.c / .h       基于 mongoose 的异步 HTTP 客户端封装（POST、TLS、超时、大小上限）
+  http_client.c / .h       基于 mongoose 的异步 HTTP 客户端封装（仅主线程使用）
 workspace/
   skills/weather/SKILL.md  天气技能说明（PicoClaw 风格，使用 curl）
   tools/<example>.lua      一个最小 Lua 示例工具，验证扩展链路
@@ -143,22 +151,49 @@ tests/                     自动化测试脚本和 mock 服务
 
 `secret` 模块通过 `IOT_CLAW_API_KEY` 环境变量或配置 `api_key` 解析密钥；若最终为空，启动时给出清晰错误并退出。日志/错误中不得出现完整 Key。
 
+### 并发模型细节
+
+**主线程职责与所有权**
+
+- 主线程拥有 `mg_mgr`、所有网络连接与 TLS、mongoose 定时器、channel 输入输出、agent 状态机、会话 memory、cJSON 请求/响应对象和配置。
+- 网络通信（provider HTTP/HTTPS、未来的 MQTT/WeChat 连接）只在主线程的 mongoose 事件循环里创建、读写和销毁；子线程不得调用 mongoose API。
+- 主线程事件循环使用较短的 poll 超时或定时器（如 20–50ms）检查子线程回传管道/结果队列，保证工具完成能及时推进任务，同时 TUI 保持可响应。
+
+**每 channel 单任务**
+
+- 每个 channel 有独立的任务状态（空闲 / 进行中）；一个 channel 同时最多运行一个 agent 任务。
+- TUI 在任务进行中收到普通输入时，不启动第二个任务，不覆盖当前请求；直接输出忙碌提示（例如 `busy: current task is still running`）。具体允许先缓存还是直接拒绝由本设计定为**直接提示忙碌、丢弃该行输入**，`/exit`、`/quit` 和 EOF 仍按退出流程处理（有任务时等待任务结束再退出）。
+- 未来 MQTT/WeChat channel 复用同一约束：每个 channel 单任务，不并发处理同一 channel 的两条消息。
+- 一个任务内部的多轮工具调用按模型返回的 `tool_calls` 顺序**串行**执行，同一时刻每个任务最多一个工具子线程；简化状态管理并保证 tool result 顺序。
+
+**工具子线程**
+
+- 当 agent 在主线程解析出一次工具调用时：
+  1. 主线程深拷贝必要数据：工具名、cJSON 参数转成的字符串/Lua table 输入、只读的配置副本（如 shell 的 cwd/timeout/max_output_bytes）；不把主线程可变对象指针交给子线程。
+  2. 创建一个 pthread 子线程（或由上层 `tool_worker` 模块管理的等价单次执行线程），在子线程中执行该工具：`shell` 工具通过 `fork`/`exec` 运行 `/bin/sh -c` 子进程并等待/读取/超时杀死；Lua 工具创建独立的 `lua_State` 加载脚本并调用 handler。
+  3. 子线程将结果字符串（成功或错误文本）、完成状态写入与主线程共享的线程安全结果槽，并通过管道/eventfd 发送一个字节通知；随后线程结束。
+  4. 主线程定时器非阻塞检测到通知后，取出结果并 `pthread_join` 回收线程，调用 agent 的工具完成回调，追加 tool 消息并继续后续逻辑。
+- 子线程不能访问 memory、channel、mongoose、agent 状态或彼此共享的 Lua 状态；退出/失败时由子线程负责释放自己分配的内存并把结果所有权交给主线程。
+- 主线程若在等待工具期间收到退出信号：停止接收新任务，等待当前工具完成或被取消（shell 会收到终止信号，Lua 通过指令上限中止），回收线程后退出。
+- Lua 工具应设置指令数/时间上限（如 `lua_sethook` 计数钩子）避免死循环永久占用子线程；超限返回错误 tool result。
+- **核心网络规则**：`provider/openai` 和所有 channel 的协议网络通信在主线程 mongoose 事件循环实现；`shell` 工具中 `curl` 等外部命令的网络行为属于工具子进程内部，由子线程管理的子进程负责，不在主线程/mongoose 中操作。
+
 ### 模块接口
 
 保持 C 风格、低耦合；具体函数签名由实现计划确定，但需满足以下行为边界：
 
-- **channel 接口**：统一描述 `start`、`send`、`stop` 和入站消息回调。TUI 实现该接口；wechat/mqtt 文件提供不发起的占位实现，编译通过但不启用。agent 只通过 channel 接口输出最终回复。
+- **channel 接口**：统一描述 `start`、`send`、`stop`、每 channel 的任务状态和入站消息回调。TUI 实现该接口；wechat/mqtt 文件提供不发起的占位实现，编译通过但不启用。agent 只通过 channel 接口输出最终回复。
 - **skill 接口**：加载 workspace 下所有技能，返回名称/描述/路径/正文；构建技能提示块。技能提示包含可用技能目录，并包含技能正文，使模型无需额外文件读取工具也能遵循天气技能说明。提示内容有总长度上限，超出时截断并保留清晰标记。
-- **memory 接口**：按 `workspace/sessions/<sanitized_session_key>.jsonl` 管理 JSON 消息数组；每行一个 OpenAI 格式消息对象（`user` / `assistant` / `tool`，助手带 `tool_calls`）。文件保持追加式（append-only），历史裁剪只是内存/请求视图的裁剪，不回写压缩磁盘文件；`/clear` 才会清空文件。启动时读入有效行并跳过损坏行（记录警告），忽略尾部不完整的 assistant `tool_calls` 组（缺少全部匹配 `tool` 结果的部分）而不修改原文件；裁剪按 `max_history_messages` 单条消息计数，以完整用户轮次为最小单位，从 `user` 消息开始，不拆分 tool-call 组。
-- **provider 接口**：输入消息数组、模型名、工具 Schema；异步返回解析后的助手消息或错误。请求头包含 `Authorization: Bearer <key>` 和 `Content-Type: application/json`。响应必须做 HTTP 状态与 JSON 结构校验；支持 `choices[0].message` 中的字符串 `content` 与 `tool_calls` 数组。非 200 或解析失败时返回可读错误摘要（截断 body，不能泄露密钥）。
-- **tools 接口**：注册内置工具（`shell`）；生成 OpenAI `tools` 数组；按名称执行工具并回调结果。未知工具、参数不是合法 JSON 或缺少必填字段时返回错误文本作为 tool result，而不是让进程失败。工具完成回调统一约定只调用一次。
-- **http_client 封装**：基于 `mg_http_connect` 和 mongoose 事件回调，支持 http/https、POST body、请求头、超时、响应大小上限、CA 校验证书和 hostname；HTTPS 在 `MG_EV_CONNECT` 事件用 `mg_tls_init` 设置 CA 和主机名校验。请求结束/错误/超时都必须只回调一次并清理资源。
+- **memory 接口**：仅主线程访问；按 `workspace/sessions/<sanitized_session_key>.jsonl` 管理 JSON 消息数组；每行一个 OpenAI 格式消息对象（`user` / `assistant` / `tool`，助手带 `tool_calls`）。文件保持追加式（append-only），历史裁剪只是内存/请求视图的裁剪，不回写压缩磁盘文件；`/clear` 才会清空文件。启动时读入有效行并跳过损坏行（记录警告），忽略尾部不完整的 assistant `tool_calls` 组（缺少全部匹配 `tool` 结果的部分）而不修改原文件；裁剪按 `max_history_messages` 单条消息计数，以完整用户轮次为最小单位，从 `user` 消息开始，不拆分 tool-call 组。
+- **provider 接口**：仅在主线程运行；输入消息数组、模型名、工具 Schema；异步返回解析后的助手消息或错误。请求头包含 `Authorization: Bearer <key>` 和 `Content-Type: application/json`。响应必须做 HTTP 状态与 JSON 结构校验；支持 `choices[0].message` 中的字符串 `content` 与 `tool_calls` 数组。非 200 或解析失败时返回可读错误摘要（截断 body，不能泄露密钥）。
+- **tools 接口**：注册内置工具（`shell`）；生成 OpenAI `tools` 数组；按名称调度工具执行并回调结果。对外回调只在主线程发生且只调用一次。未知工具、参数不是合法 JSON 或缺少必填字段时返回错误文本作为 tool result，而不是让进程失败。Lua 工具元数据在启动时加载，执行在子线程。
+- **http_client 封装**：仅在主线程使用，基于 `mg_http_connect` 和 mongoose 事件回调，支持 http/https、POST body、请求头、超时、响应大小上限、CA 校验证书和 hostname；HTTPS 在 `MG_EV_CONNECT` 事件用 `mg_tls_init` 设置 CA 和主机名校验。请求结束/错误/超时都必须只回调一次并清理资源。
 
 ### 内置 `shell` 工具
 
 - 工具名 `shell`，参数 Schema 限定为 `{"command": string}`；`command` 必须非空。
-- 执行方式：`fork` + `exec` 运行 `/bin/sh -c <command>`，子进程放入独立进程组（`setsid`），工作目录为配置的 `cwd`（默认 workspace），stdin 接 `/dev/null`，stdout/stderr 通过非阻塞管道读取。
-- 事件循环集成：父进程不阻塞等待子进程；通过 mongoose 定时器轮询管道可读性和子进程状态（非阻塞 read + `waitpid(WNOHANG)`），超时后向子进程组发送 `SIGKILL` 并回收，避免僵尸进程。同一时刻只允许一个进行中的 shell 调用（或等价地串行化工具调用），超时/异常都必须关闭管道并释放资源。
+- 执行位置在工具子线程内：`fork` + `exec` 运行 `/bin/sh -c <command>`，子进程放入独立进程组（`setsid`），工作目录为配置的 `cwd`（默认 workspace），stdin 接 `/dev/null`，stdout/stderr 通过管道读取。
+- 子线程内可用阻塞 `poll`/`read`/`waitpid` 实现子进程读取与超时监控（因为不占用主线程事件循环）；超时后向子进程组发送 `SIGKILL` 并回收，避免僵尸进程和遗留子进程。
 - 限制与安全：
   - 超时默认 15 秒，超时返回 `timed_out: true` 及已收集输出。
   - 输出上限默认 64 KiB（stdout 与 stderr 合计或分别有上限，结果中需能看出截断；具体按实现计划确定），超出后丢弃多余数据并标记 `truncated`。
@@ -182,20 +217,20 @@ tests/                     自动化测试脚本和 mock 服务
   - `description`：工具描述。
   - `parameters`：JSON Schema 形式的参数定义（可转换为 Lua table）。
   - `handler`：函数，接收从 JSON 参数解码的 Lua table（或空 table），返回字符串、数字/布尔或 Lua table；C 将其转换为字符串结果作为 tool result。
-- 启动时扫描并加载元数据；注册失败（语法错误、缺字段、重名）时记录警告并跳过该脚本，不阻止主程序启动。
-- 每次调用使用独立 `lua_State`，按 `iot-rpcd` 的方式加载脚本并调用 handler；调用失败或返回非法结果时把错误文本返回给模型，`lua_State` 正确关闭避免泄漏。
-- 安全边界：只打开必要的标准库（base/table/string/math/utf8 等），不默认开放 `io`、`os`、`package`、`debug`，不自动给 Lua 暴露密钥或任意命令执行能力；Lua 工具是同步函数，第一版不要求发网络请求或执行命令。
+- 启动时在主线程扫描并加载元数据；注册失败（语法错误、缺字段、重名）时记录警告并跳过该脚本，不阻止主程序启动。
+- 每次调用在工具子线程中创建独立 `lua_State`，按 `iot-rpcd` 的方式加载脚本并调用 handler；调用失败或返回非法结果时把错误文本返回给模型，`lua_State` 正确关闭避免泄漏；设置指令上限防死循环。
+- 安全边界：只打开必要的标准库（base/table/string/math/utf8 等），不默认开放 `io`、`os`、`package`、`debug`，不自动给 Lua 暴露密钥或任意网络/命令执行能力；Lua 工具是同步函数，第一版不要求发网络请求或执行命令。
 - 提供一个最小示例 Lua 工具用于验证和测试。
 
 ### Agent 主流程
 
-1. TUI 收到非空用户输入；若当前正在请求，则提示忙碌或等待（不让用户输入丢失，具体由实现保证同一时刻只有一个进行中的请求）。
-2. 开始一个待提交的对话轮次：在内存暂存 user 消息；构建请求：系统提示（身份说明 + 技能提示）+ 已提交历史 + 暂存区消息 + 工具 Schema。暂存区消息在整轮成功前不写入 JSONL。
-3. 异步调用 provider。收到回复后：
-   - 若有 `tool_calls`：把助手消息（含 `tool_calls`）放入暂存区；按顺序执行每个工具调用（`shell` 或 Lua 工具），把每个匹配 `tool_call_id` 的 `tool` 消息放入暂存区；轮数未超过 `max_tool_iterations` 时带着暂存区再次发起 provider 请求。
-   - 若无工具调用：把最终助手消息放入暂存区，整轮成功，将本轮的 user、assistant（含中间 tool_calls）和 tool 消息按顺序一次性追加到 memory 内存与 JSONL，然后通过当前 channel 发送最终回复给用户，请求结束。
-4. 超过工具轮数上限、HTTP 失败、超时或响应非法：向用户输出可读错误，整个暂存区丢弃（包括本轮 user 消息），不写入 JSONL；已提交历史不受影响，恢复可输入状态。这样磁盘上不会留下悬空的 `tool_calls` 或半截损坏消息。
-5. 工具返回值始终是字符串形式的 tool result；`shell` 的 JSON 结果或 Lua 工具结果都按此传递。
+1. TUI 收到非空用户输入；如果该 channel 有进行中的任务，直接输出忙碌提示并忽略该行；否则标记 channel 为进行中。命令在空闲时处理；`/exit`、`/quit`、EOF 在任务中则等待当前任务结束后退出。
+2. 开始一个待提交的对话轮次：在内存暂存 user 消息；构建请求：系统提示（身份说明 + 技能提示）+ 已提交历史 + 暂存区消息 + 工具 Schema。
+3. 在主线程异步调用 provider（mongoose 事件循环）。收到回复后：
+   - 若有 `tool_calls`：把助手消息（含 `tool_calls`）放入暂存区；按顺序逐个把工具调用派发给工具子线程（见并发模型）；子线程完成后主线程将匹配 `tool_call_id` 的 `tool` 消息放入暂存区，所有调用结果到齐且轮数未超过 `max_tool_iterations` 时带着暂存区再次发起 provider 请求。
+   - 若无工具调用：把最终助手消息放入暂存区，整轮成功，将本轮的 user、assistant（含中间 tool_calls）和 tool 消息按顺序一次性追加到 memory 内存与 JSONL，然后通过当前 channel 发送最终回复给用户，解除 channel 忙碌状态。
+4. 超过工具轮数上限、HTTP 失败、超时或响应非法：向用户输出可读错误，整个暂存区丢弃（包括本轮 user 消息），不写入 JSONL；已提交历史不受影响，解除 channel 忙碌状态并恢复可输入。
+5. 工具返回值始终是字符串形式的 tool result；`shell` 的 JSON 结果或 Lua 工具结果都按此传递。工具子线程的结果回调只在主线程消费。
 
 系统提示词保持简短，说明身份、使用工具完成用户请求、依据技能说明行事；不塞入与任务无关的内容。
 
@@ -203,8 +238,8 @@ tests/                     自动化测试脚本和 mock 服务
 
 - 启动后显示简洁提示和 `you> ` 提示符；正常模式（非 raw 全屏）即可，利用终端自身回显，使用少量 ANSI 颜色区分用户/助手/错误，重定向到非 TTY 时输出保持可用。
 - 用 `poll` / 非阻塞读取检测 stdin，可读时读取完整行；在事件循环定时器或回调中处理，不阻塞 mongoose。
-- `/help` 显示可用命令；`/clear` 清空当前会话内存历史和磁盘 JSONL（确认或直接清空均可，但要有明确输出）；`/exit`、`/quit`、Ctrl-D（EOF）退出。EOF 时若有进行中的请求，等待其结束后退出，避免丢失回复。
-- 助手回复完整打印后重新显示提示符；请求进行中显示简单的等待状态，错误以明显但不干扰后续输入的方式输出。
+- `/help` 显示可用命令；`/clear` 清空当前会话内存历史和磁盘 JSONL；`/exit`、`/quit`、Ctrl-D（EOF）退出。仅在空闲时执行 `/clear`；任务进行中收到 `/exit`、`/quit` 或 EOF 时等待任务结束后退出。
+- 任务进行中显示简单的等待/忙碌状态，收到新的普通输入行时提示忙碌并忽略；助手回复完整打印后重新显示提示符；错误以明显但不干扰后续输入的方式输出。
 
 ## 验证方式
 
@@ -215,8 +250,9 @@ tests/                     自动化测试脚本和 mock 服务
   - 启动本地 mock OpenAI 服务和 mock 天气 HTTP 服务（供 `curl` 访问），通过管道或伪终端驱动 TUI。
   - 普通对话：mock 返回纯文本，检查 TUI 输出和会话 JSONL 追加。
   - 天气链路（方案 C）：mock 模型返回 `shell` tool call，命令通过 `curl` 访问本地 mock 天气服务；检查请求体包含 weather 技能提示、`shell` 工具 Schema，且 tool result 中的天气响应进入下一轮请求，最终输出回复。
+  - 并发约束：任务进行中向 TUI 输入第二行普通提示词，确认不会启动第二个任务并看到忙碌提示；工具执行发生在子线程（例如用长耗时命令验证主线程事件循环仍能处理定时器/信号或 mock 网络事件）。
   - `shell` 隔离与控制：验证命令在 workspace 下执行、超时会被终止、输出超限会截断、失败命令返回非零退出码、子进程环境不含 `IOT_CLAW_API_KEY` 等敏感变量。
-  - Lua 工具：mock 模型调用示例 Lua 工具，验证返回值进入下一轮请求；脚本错误不会崩溃。
+  - Lua 工具：mock 模型调用示例 Lua 工具，验证返回值进入下一轮请求；脚本错误、死循环/超限不会崩溃。
   - 持久化：重启进程后 mock 服务收到的请求历史包含上次会话消息；`/clear` 后文件清空、历史不包含旧消息。
-  - 失败路径：模型返回 500/非法 JSON/超时、Lua/ shell 异常时程序不崩溃并能继续对话。
+  - 失败路径：模型返回 500/非法 JSON/超时、工具异常时程序不崩溃、不留下悬空 tool_calls、能继续对话。
 - 提供手动验证说明：配置真实 OpenAI 兼容 API Key 后，通过 TUI 询问“成都今天天气怎么样”，观察到模型调用 `shell` 执行 `curl` 并给出包含位置的天气结果。
