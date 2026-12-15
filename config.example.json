@@ -1,0 +1,17 @@
+{
+  "model": "gpt-4o-mini",
+  "api_base": "https://api.openai.com/v1",
+  "api_key": "",
+  "workspace": "./workspace",
+  "session": "tui",
+  "tls_ca_file": "/etc/ssl/certs/ca-certificates.crt",
+  "max_tool_iterations": 8,
+  "max_history_messages": 40,
+  "request_timeout_sec": 60,
+  "shell": {
+    "enabled": true,
+    "timeout_sec": 15,
+    "max_output_bytes": 65536,
+    "cwd": ""
+  }
+}
