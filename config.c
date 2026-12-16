@@ -98,6 +98,12 @@ static int parse_string_field(cJSON *root, const char *name, char *dst, size_t d
         set_err(err, errlen, msg);
         return -1;
     }
+    if (strchr(item->valuestring, '\r') || strchr(item->valuestring, '\n')) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "config field '%s' contains invalid control characters", name);
+        set_err(err, errlen, msg);
+        return -1;
+    }
     snprintf(dst, dstlen, "%s", item->valuestring);
     return 0;
 }
@@ -277,6 +283,16 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "config 'api_base' must not be empty");
         return -1;
     }
+    if (strncmp(cfg->api_base, "http://", 7) != 0 &&
+        strncmp(cfg->api_base, "https://", 8) != 0) {
+        set_err(err, errlen, "config 'api_base' must start with http:// or https://");
+        return -1;
+    }
+    if (strchr(cfg->api_base, '\r') || strchr(cfg->api_base, '\n') ||
+        strchr(cfg->api_key, '\r') || strchr(cfg->api_key, '\n')) {
+        set_err(err, errlen, "config URL/key contains invalid control characters");
+        return -1;
+    }
     if (cfg->workspace[0] == '\0') {
         set_err(err, errlen, "config 'workspace' must not be empty");
         return -1;
@@ -285,24 +301,24 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "config 'tui.session' must not be empty");
         return -1;
     }
-    if (cfg->max_tool_iterations < 1) {
-        set_err(err, errlen, "config 'max_tool_iterations' must be >= 1");
+    if (cfg->max_tool_iterations < 1 || cfg->max_tool_iterations > 64) {
+        set_err(err, errlen, "config 'max_tool_iterations' must be between 1 and 64");
         return -1;
     }
-    if (cfg->max_history_messages < 1) {
-        set_err(err, errlen, "config 'max_history_messages' must be >= 1");
+    if (cfg->max_history_messages < 1 || cfg->max_history_messages > 1000) {
+        set_err(err, errlen, "config 'max_history_messages' must be between 1 and 1000");
         return -1;
     }
-    if (cfg->request_timeout_sec < 1) {
-        set_err(err, errlen, "config 'request_timeout_sec' must be >= 1");
+    if (cfg->request_timeout_sec < 1 || cfg->request_timeout_sec > 300) {
+        set_err(err, errlen, "config 'request_timeout_sec' must be between 1 and 300");
         return -1;
     }
-    if (cfg->shell.timeout_sec < 1) {
-        set_err(err, errlen, "config 'shell.timeout_sec' must be >= 1");
+    if (cfg->shell.timeout_sec < 1 || cfg->shell.timeout_sec > 60) {
+        set_err(err, errlen, "config 'shell.timeout_sec' must be between 1 and 60");
         return -1;
     }
-    if (cfg->shell.max_output_bytes < 1) {
-        set_err(err, errlen, "config 'shell.max_output_bytes' must be >= 1");
+    if (cfg->shell.max_output_bytes < 1 || cfg->shell.max_output_bytes > 10 * 1024 * 1024) {
+        set_err(err, errlen, "config 'shell.max_output_bytes' must be between 1 and 10485760");
         return -1;
     }
     if (cfg->shell.cwd[0] != '\0') {
@@ -319,6 +335,11 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
     if (cfg->mqtt.enabled) {
         if (cfg->mqtt.url[0] == '\0') {
             set_err(err, errlen, "config 'mqtt.url' must not be empty when mqtt is enabled");
+            return -1;
+        }
+        if (strncmp(cfg->mqtt.url, "mqtt://", 7) != 0 &&
+            strncmp(cfg->mqtt.url, "mqtts://", 8) != 0) {
+            set_err(err, errlen, "config 'mqtt.url' must start with mqtt:// or mqtts://");
             return -1;
         }
         if (cfg->mqtt.req_topic[0] == '\0' || cfg->mqtt.resp_topic[0] == '\0') {
@@ -341,6 +362,11 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
     if (cfg->wechat.enabled) {
         if (cfg->wechat.base_url[0] == '\0') {
             set_err(err, errlen, "config 'wechat.base_url' must not be empty when wechat is enabled");
+            return -1;
+        }
+        if (strncmp(cfg->wechat.base_url, "http://", 7) != 0 &&
+            strncmp(cfg->wechat.base_url, "https://", 8) != 0) {
+            set_err(err, errlen, "config 'wechat.base_url' must start with http:// or https://");
             return -1;
         }
         if (cfg->wechat.poll_timeout_sec < 1 || cfg->wechat.poll_timeout_sec > 300) {

@@ -18,6 +18,10 @@ int provider_chat_stream_async(struct provider *p, const cJSON *messages, const 
     return p->ops->chat_async(p, messages, tools, done, userdata);
 }
 
+void provider_cancel(struct provider *p, void *userdata) {
+    if (p && p->ops && p->ops->cancel) p->ops->cancel(p, userdata);
+}
+
 void provider_destroy(struct provider *p) {
     if (p && p->ops && p->ops->destroy) p->ops->destroy(p);
 }

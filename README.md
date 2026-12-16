@@ -78,7 +78,8 @@ make test
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。
 - HTTPS 使用 mongoose 的 mbedTLS 后端（`MG_TLS_MBED`）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖 OpenSSL 或系统 CA 文件）。
 - `workspace` 下包含 `skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史）。
-- `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪；磁盘 JSONL 保持追加式，`/clear` 才会清空。
+- `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪；磁盘 JSONL 追加写入，超过阈值（`max_history_messages * 4` 行或 4 MiB）时自动压缩为当前窗口，启动时最多读取尾部 4 MiB；`/clear` 会清空当前通道会话文件。
+- MQTT 自定义 `reply_topic` 与微信 `from_user_id` 会作为独立 peer 会话隔离历史（`sessions/<session>_<peer>.jsonl`），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON），回复发布到 `resp_topic` 或指定 `reply_topic`。
 - `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息，通过 `ilink/bot/sendmessage` 回复；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`。
@@ -103,7 +104,7 @@ make test
 - `/help`：查看命令帮助
 - `/skills`：列出当前加载的技能名称与描述（不调用模型）
 - `/tools`：列出当前注册的工具名称与描述（不调用模型）
-- `/stop`：立即终止当前正在进行的对话轮次（丢弃本轮暂存与在途回调，不退出进程）
+- `/stop`：立即终止当前对话轮次（取消在途模型请求/工具任务，丢弃本轮暂存与回调，不退出进程）
 - `/clear`：清空当前通道会话历史（内存与 JSONL）
 - `/exit`（仅 TUI）：立即退出程序（Ctrl-D/EOF 会在当前任务完成后退出）
 
@@ -165,8 +166,10 @@ return {
 - 默认 15 秒超时，超时杀死整个子进程组；
 - 输出上限默认 65536 字节，超出截断；
 - 默认工作目录为 workspace；
-- 子进程使用环境变量白名单，绝不传递 `IOT_CLAW_API_KEY` 或名称含 `KEY`/`SECRET`/`TOKEN` 的变量；
+- 子进程使用环境变量白名单，绝不传递 `IOT_CLAW_API_KEY` 或名称含 `KEY`/`SECRET`/`TOKEN` 的变量；程序读取密钥后会擦除自身环境变量中的密钥值；
 - API Key 日志与错误信息脱敏。
+
+注意：`shell` 与主进程同一用户运行，仍可读取配置文件、进程内存/文件系统；环境变量白名单和擦除不是完整的密钥隔离边界。面向不可信网络输入（MQTT/微信）时请谨慎开启 `shell`，必要时使用独立系统用户/权限隔离，或在配置中关闭 `shell`。
 
 仍可通过配置 `"shell": {"enabled": false}` 关闭 `shell` 工具（天气技能将无法执行）。不要在不信任的输入或生产设备上开放无约束 shell。
 

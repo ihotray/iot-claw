@@ -18,6 +18,12 @@ static int resolve_env_field(const char *env_name, char *dst, size_t dstlen, int
             set_err(err, errlen, msg);
             return -1;
         }
+        if (strchr(env, '\r') || strchr(env, '\n')) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s contains invalid control characters", env_name);
+            set_err(err, errlen, msg);
+            return -1;
+        }
         snprintf(dst, dstlen, "%s", env);
         return 0;
     }
@@ -51,6 +57,30 @@ int secret_resolve_all(struct claw_config *cfg, char *err, size_t errlen) {
         return -1;
     }
     return 0;
+}
+
+extern char **environ;
+
+static void scrub_secret_from_environ(const char *secret) {
+    if (!secret || !secret[0]) return;
+    for (char **e = environ; e && *e; e++) {
+        char *eq = strchr(*e, '=');
+        if (!eq) continue;
+        char *val = eq + 1;
+        if (strstr(val, secret)) {
+            memset(val, 0, strlen(val));
+        }
+    }
+}
+
+void secret_scrub_env(const struct claw_config *cfg) {
+    if (!cfg) return;
+    scrub_secret_from_environ(cfg->api_key);
+    scrub_secret_from_environ(cfg->wechat.token);
+    scrub_secret_from_environ(cfg->mqtt.password);
+    unsetenv("IOT_CLAW_API_KEY");
+    unsetenv("IOT_CLAW_WECHAT_TOKEN");
+    unsetenv("IOT_CLAW_MQTT_PASSWORD");
 }
 
 char *secret_redact_dup(const char *secret, const char *input) {

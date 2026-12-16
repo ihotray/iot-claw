@@ -23,12 +23,15 @@ struct channel_ops {
     int (*send_delta)(struct channel *ch, const char *delta, size_t len);
     void (*send_end)(struct channel *ch);
     void (*prompt)(struct channel *ch);
+    void (*bind_turn)(struct channel *ch);
 };
 
 struct channel {
     const struct channel_ops *ops;
     void *ctx;
     struct channel_callbacks cb;
+    const char *inbound_peer;
+    int in_inbound;
 };
 
 void channel_set_callbacks(struct channel *ch, struct channel_callbacks cb);
@@ -40,5 +43,8 @@ int channel_supports_stream(const struct channel *ch);
 int channel_send_delta(struct channel *ch, const char *delta, size_t len);
 void channel_send_end(struct channel *ch);
 void channel_prompt(struct channel *ch);
+void channel_set_inbound(struct channel *ch, const char *peer);
+void channel_clear_inbound(struct channel *ch);
+void channel_bind_turn(struct channel *ch);
 
 #endif

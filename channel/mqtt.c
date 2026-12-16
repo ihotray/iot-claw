@@ -6,6 +6,8 @@
 
 #include "utils/cJSON.h"
 
+#define MQTT_MAX_PAYLOAD_BYTES (32 * 1024)
+
 struct mqtt_channel {
     struct channel ch;
     struct mg_mgr *mgr;
@@ -15,11 +17,20 @@ struct mqtt_channel {
     int active_keepalive;
     uint64_t ping_active;
     uint64_t pong_active;
-    char reply_topic[256];
+    char inbound_reply_topic[256];
+    char task_reply_topic[256];
     int connected;
     int started;
     int stopped;
 };
+
+static int mqtt_valid_reply_topic(const char *topic) {
+    if (!topic || !topic[0] || strlen(topic) >= 256) return 0;
+    for (const char *p = topic; *p; p++) {
+        if (*p == '#' || *p == '+') return 0;
+    }
+    return 1;
+}
 
 static void mqtt_ev_open_cb(struct mg_connection *c, struct mqtt_channel *m) {
     (void)c;
@@ -32,7 +43,7 @@ static void mqtt_ev_connect_cb(struct mg_connection *c, struct mqtt_channel *m) 
     struct mg_tls_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.name = mg_url_host(m->cfg.url);
-    opts.skip_verification = true;
+    //opts.skip_verification = true;
     mg_tls_init(c, &opts);
 }
 
@@ -103,6 +114,10 @@ static void mqtt_ev_mqtt_cmd_cb(struct mqtt_channel *m, void *ev_data) {
 static void mqtt_ev_mqtt_msg_cb(struct mqtt_channel *m, void *ev_data) {
     struct mg_mqtt_message *mm = (struct mg_mqtt_message *)ev_data;
     if (!mm || mm->data.len == 0 || m->stopped) return;
+    if (mm->data.len > MQTT_MAX_PAYLOAD_BYTES) {
+        MG_ERROR(("mqtt: dropping oversized payload (%zu bytes)", mm->data.len));
+        return;
+    }
 
     MG_DEBUG(("received %.*s <- %.*s",
               (int)mm->data.len, mm->data.buf,
@@ -113,14 +128,29 @@ static void mqtt_ev_mqtt_msg_cb(struct mqtt_channel *m, void *ev_data) {
     memcpy(payload, mm->data.buf, mm->data.len);
     payload[mm->data.len] = '\0';
 
-    snprintf(m->reply_topic, sizeof(m->reply_topic), "%s", m->cfg.resp_topic);
+    snprintf(m->inbound_reply_topic, sizeof(m->inbound_reply_topic), "%s", m->cfg.resp_topic);
+    const char *peer = NULL;
     const char *text = payload;
+    cJSON *root = NULL;
 
-    cJSON *root = cJSON_ParseWithLength(payload, mm->data.len);
-    if (cJSON_IsObject(root)) {
+    if (payload[0] == '{') {
+        root = cJSON_ParseWithLength(payload, mm->data.len);
+        if (!cJSON_IsObject(root)) {
+            MG_ERROR(("mqtt: invalid JSON payload dropped"));
+            cJSON_Delete(root);
+            free(payload);
+            return;
+        }
         cJSON *rt = cJSON_GetObjectItemCaseSensitive(root, "reply_topic");
         if (cJSON_IsString(rt) && rt->valuestring && rt->valuestring[0]) {
-            snprintf(m->reply_topic, sizeof(m->reply_topic), "%s", rt->valuestring);
+            if (!mqtt_valid_reply_topic(rt->valuestring)) {
+                MG_ERROR(("mqtt: invalid reply_topic dropped"));
+                cJSON_Delete(root);
+                free(payload);
+                return;
+            }
+            snprintf(m->inbound_reply_topic, sizeof(m->inbound_reply_topic), "%s", rt->valuestring);
+            peer = m->inbound_reply_topic;
         }
         cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "prompt");
         if (!cJSON_IsString(msg)) msg = cJSON_GetObjectItemCaseSensitive(root, "text");
@@ -129,8 +159,12 @@ static void mqtt_ev_mqtt_msg_cb(struct mqtt_channel *m, void *ev_data) {
         }
     }
 
-    if (text[0] != '\0' && m->ch.cb.on_message) {
-        m->ch.cb.on_message(&m->ch, text, m->ch.cb.ud);
+    if (text[0] != '\0') {
+        channel_set_inbound(&m->ch, peer);
+        if (m->ch.cb.on_message) {
+            m->ch.cb.on_message(&m->ch, text, m->ch.cb.ud);
+        }
+        channel_clear_inbound(&m->ch);
     }
     cJSON_Delete(root);
     free(payload);
@@ -245,7 +279,12 @@ static int mqtt_send(struct channel *ch, const char *text, int is_error) {
     struct mqtt_channel *m = (struct mqtt_channel *)ch->ctx;
     if (!m || m->stopped || !m->conn || !m->connected) return -1;
 
-    const char *topic = m->reply_topic[0] ? m->reply_topic : m->cfg.resp_topic;
+    const char *topic = m->cfg.resp_topic;
+    if (ch->in_inbound && m->inbound_reply_topic[0]) {
+        topic = m->inbound_reply_topic;
+    } else if (m->task_reply_topic[0]) {
+        topic = m->task_reply_topic;
+    }
     struct mg_mqtt_opts pub_opts;
     memset(&pub_opts, 0, sizeof(pub_opts));
     pub_opts.topic = mg_str(topic);
@@ -255,6 +294,16 @@ static int mqtt_send(struct channel *ch, const char *text, int is_error) {
     return 0;
 }
 
+static void mqtt_bind_turn(struct channel *ch) {
+    struct mqtt_channel *m = (struct mqtt_channel *)ch->ctx;
+    if (!m) return;
+    if (m->inbound_reply_topic[0]) {
+        snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", m->inbound_reply_topic);
+    } else {
+        snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", m->cfg.resp_topic);
+    }
+}
+
 static const struct channel_ops s_mqtt_ops = {
     .name = "mqtt",
     .start = mqtt_start,
@@ -262,6 +311,7 @@ static const struct channel_ops s_mqtt_ops = {
     .destroy = mqtt_destroy,
     .send = mqtt_send,
     .prompt = NULL,
+    .bind_turn = mqtt_bind_turn,
 };
 
 struct channel *channel_create_mqtt(struct mg_mgr *mgr, const struct claw_config *cfg) {
@@ -271,7 +321,8 @@ struct channel *channel_create_mqtt(struct mg_mgr *mgr, const struct claw_config
     m->mgr = mgr;
     m->cfg = cfg->mqtt;
     m->active_keepalive = cfg->mqtt.keepalive;
-    snprintf(m->reply_topic, sizeof(m->reply_topic), "%s", cfg->mqtt.resp_topic);
+    snprintf(m->inbound_reply_topic, sizeof(m->inbound_reply_topic), "%s", cfg->mqtt.resp_topic);
+    snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", cfg->mqtt.resp_topic);
     m->ch.ops = &s_mqtt_ops;
     m->ch.ctx = m;
     return &m->ch;

@@ -42,3 +42,19 @@ void channel_send_end(struct channel *ch) {
 void channel_prompt(struct channel *ch) {
     if (ch && ch->ops && ch->ops->prompt) ch->ops->prompt(ch);
 }
+
+void channel_set_inbound(struct channel *ch, const char *peer) {
+    if (!ch) return;
+    ch->inbound_peer = peer;
+    ch->in_inbound = 1;
+}
+
+void channel_clear_inbound(struct channel *ch) {
+    if (!ch) return;
+    ch->inbound_peer = NULL;
+    ch->in_inbound = 0;
+}
+
+void channel_bind_turn(struct channel *ch) {
+    if (ch && ch->ops && ch->ops->bind_turn) ch->ops->bind_turn(ch);
+}

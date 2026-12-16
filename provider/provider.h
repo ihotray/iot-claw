@@ -25,6 +25,7 @@ struct provider_ops {
                       provider_done_fn done, void *userdata);
     int (*chat_stream_async)(struct provider *p, const cJSON *messages, const cJSON *tools,
                              provider_delta_fn on_delta, provider_done_fn done, void *userdata);
+    void (*cancel)(struct provider *p, void *userdata);
     void (*destroy)(struct provider *p);
 };
 
@@ -37,6 +38,7 @@ int provider_chat_async(struct provider *p, const cJSON *messages, const cJSON *
                         provider_done_fn done, void *userdata);
 int provider_chat_stream_async(struct provider *p, const cJSON *messages, const cJSON *tools,
                                provider_delta_fn on_delta, provider_done_fn done, void *userdata);
+void provider_cancel(struct provider *p, void *userdata);
 void provider_destroy(struct provider *p);
 
 #endif

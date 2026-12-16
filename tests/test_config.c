@@ -86,6 +86,11 @@ static void test_missing_file_and_errors(void) {
     TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == -1);
     TEST_ASSERT(err[0] != '\0');
 
+    test_write_file(path, "{\"api_key\": \"abc\\r\\nInjected: 1\"}");
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == -1);
+    TEST_ASSERT(err[0] != '\0');
+
     test_remove_tree(dir);
 }
 
@@ -118,6 +123,22 @@ static void test_validate(void) {
 
     config_defaults(&cfg);
     cfg.shell.max_output_bytes = 0;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+
+    config_defaults(&cfg);
+    cfg.max_tool_iterations = 1000;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+
+    config_defaults(&cfg);
+    cfg.shell.timeout_sec = 999;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+
+    config_defaults(&cfg);
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "ftp://example.com");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+
+    config_defaults(&cfg);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "abc\r\nInjected: 1");
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
 
     config_defaults(&cfg);

@@ -7,6 +7,7 @@ struct shell_options {
     const char *cwd;
     int timeout_sec;
     size_t max_output_bytes;
+    const volatile int *cancel;
 };
 
 struct shell_result {

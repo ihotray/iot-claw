@@ -1,6 +1,7 @@
 #include "channel/tui.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -96,18 +97,31 @@ static void tui_sock_cb(struct mg_connection *c, int ev, void *ev_data) {
     }
 }
 
-static int write_all(int fd, const char *buf, size_t len) {
+static int write_all(struct tui_channel *t, const char *buf, size_t len) {
     size_t off = 0;
-    while (off < len) {
-        ssize_t w = send(fd, buf + off, len - off, MSG_NOSIGNAL);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            return -1;
+    while (off < len && !t->stopped) {
+        ssize_t w = send(t->sock_write_fd, buf + off, len - off, MSG_NOSIGNAL);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
         }
-        if (w == 0) return -1;
-        off += (size_t)w;
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfds[2] = {
+                {t->sock_write_fd, POLLOUT, 0},
+                {t->stop_pipe[0], POLLIN, 0},
+            };
+            int pr = poll(pfds, 2, -1);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) return -1;
+            continue;
+        }
+        return -1;
     }
-    return 0;
+    return off == len ? 0 : -1;
 }
 
 static void *tui_reader_main(void *arg) {
@@ -120,6 +134,7 @@ static void *tui_reader_main(void *arg) {
 
     char buf[512];
     for (;;) {
+        if (t->stopped) break;
         pfds[0].revents = 0;
         pfds[1].revents = 0;
         int pr = poll(pfds, 2, -1);
@@ -137,7 +152,7 @@ static void *tui_reader_main(void *arg) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 break;
             }
-            if (write_all(t->sock_write_fd, buf, (size_t)n) != 0) break;
+            if (write_all(t, buf, (size_t)n) != 0) break;
         }
     }
 
@@ -160,6 +175,8 @@ static int tui_start(struct channel *ch) {
         return -1;
     }
 
+    int flags = fcntl(sv[1], F_GETFL, 0);
+    if (flags >= 0) fcntl(sv[1], F_SETFL, flags | O_NONBLOCK);
     t->sock_write_fd = sv[1];
     t->conn = mg_wrapfd(t->mgr, sv[0], tui_sock_cb, t);
     if (!t->conn) {

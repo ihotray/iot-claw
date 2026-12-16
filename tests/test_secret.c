@@ -66,9 +66,28 @@ static void test_redaction(void) {
     free(r);
 }
 
+static void test_env_scrub(void) {
+    struct claw_config cfg;
+    char err[256];
+    config_defaults(&cfg);
+    TEST_ASSERT(setenv("IOT_CLAW_API_KEY", "scrub-secret-xyz", 1) == 0);
+    TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == 0);
+    secret_scrub_env(&cfg);
+    TEST_ASSERT(getenv("IOT_CLAW_API_KEY") == NULL);
+
+    FILE *f = fopen("/proc/self/environ", "rb");
+    TEST_ASSERT(f != NULL);
+    char buf[65536];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    TEST_ASSERT(n > 0 && n < sizeof(buf));
+    TEST_ASSERT(memmem(buf, n, "scrub-secret-xyz", strlen("scrub-secret-xyz")) == NULL);
+}
+
 int main(void) {
     test_env_override_and_fallback();
     test_redaction();
+    test_env_scrub();
     printf("test_secret: OK\n");
     return 0;
 }

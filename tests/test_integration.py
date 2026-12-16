@@ -82,8 +82,25 @@ class MockOpenAIServer:
                         data = chunk.encode("utf-8")
                         self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
                         self.wfile.flush()
-                    self.wfile.write(b"0\r\n\r\n")
+                    if not spec.get("sse_truncate"):
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    else:
+                        self.close_connection = True
+                    return
+                sse_raw = spec.get("sse_raw")
+                if sse_raw is not None:
+                    payload = sse_raw.encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
                     self.wfile.flush()
+                    hold = spec.get("sse_raw_hold", 0)
+                    if hold:
+                        time.sleep(hold)
+                    self.close_connection = True
                     return
                 body = spec.get("body", server.default_spec["body"])
                 if isinstance(body, (dict, list)):
@@ -1166,6 +1183,404 @@ class IntegrationTests(unittest.TestCase):
         cw_tui.send("/exit")
         code, _ = cw_tui.wait_and_read()
         self.assertEqual(code, 0)
+
+    def test_sse_truncated_stream_and_content_length_keepalive(self):
+        self.server.script([
+            {
+                "status": 200,
+                "sse_chunks": ['data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'],
+                "sse_truncate": True,
+            },
+            text_response("recovered"),
+        ])
+        cw = self.start_session(session="ssetrunc")
+        cw.send("hi")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("error>", out)
+        session_file = os.path.join(self.workspace, "sessions", "ssetrunc.jsonl")
+        self.assertEqual(read_jsonl(session_file), [])
+        cw.send("next")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> recovered", out)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+        raw_sse = (
+            'data: {"choices":[{"delta":{"content":"cl"}}]}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        self.server.script([
+            {"status": 200, "sse_raw": raw_sse, "sse_raw_hold": 2.0},
+        ])
+        cw2 = self.start_session(
+            overrides={"request_timeout_sec": 1},
+            session="sseraw",
+        )
+        start = time.monotonic()
+        cw2.send("hi")
+        out = cw2.read_prompt(timeout=3)
+        elapsed = time.monotonic() - start
+        self.assertIn("assistant> cl", out)
+        self.assertLess(elapsed, 1.2)
+        cw2.send("/exit")
+        code, _ = cw2.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_tui_exit_ignores_buffered_input(self):
+        cw = ClawSession(self.workspace, self.server.api_base, session="flood", tui_mode=True)
+        self.addCleanup(cw.close)
+        cw.read_prompt(timeout=3)
+        payload = b"/exit\n" + (b"x" * 1000 + b"\n") * 300
+
+        def feed():
+            try:
+                cw.proc.stdin.write(payload)
+                cw.proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                pass
+
+        writer = threading.Thread(target=feed)
+        writer.start()
+        code, _ = cw.wait_and_read(timeout=5)
+        writer.join(timeout=2)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(code, 0)
+        self.assertEqual(self.server.request_count(), 0)
+
+    def test_tool_call_count_limit_and_synchronous_failures(self):
+        too_many = [
+            {
+                "id": f"c{i}",
+                "type": "function",
+                "function": {"name": "shell", "arguments": '{"command":"printf x"}'},
+            }
+            for i in range(17)
+        ]
+        self.server.script([
+            {
+                "status": 200,
+                "body": {"choices": [{"message": {
+                    "role": "assistant", "content": None, "tool_calls": too_many,
+                }}]},
+            },
+            text_response("after-cap"),
+        ])
+        cw = self.start_session(session="toolcap")
+        cw.send("hi")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("error>", out)
+        self.assertIn("too many tool calls", out)
+        self.assertEqual(self.server.request_count(), 1)
+        session_file = os.path.join(self.workspace, "sessions", "toolcap.jsonl")
+        self.assertEqual(read_jsonl(session_file), [])
+        cw.send("next")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> after-cap", out)
+
+        unknown = [
+            {
+                "id": f"u{i}",
+                "type": "function",
+                "function": {"name": "missing_tool", "arguments": "{}"},
+            }
+            for i in range(8)
+        ]
+        before = self.server.request_count()
+        self.server.script([
+            {
+                "status": 200,
+                "body": {"choices": [{"message": {
+                    "role": "assistant", "content": None, "tool_calls": unknown,
+                }}]},
+            },
+            text_response("after-unknowns"),
+        ])
+        cw.send("many unknown")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> after-unknowns", out)
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), before + 2)
+        tool_msgs = reqs[-1]["json"]["messages"][-8:]
+        self.assertTrue(all(m.get("role") == "tool" for m in tool_msgs))
+        self.assertTrue(all("error" in m.get("content", "") for m in tool_msgs))
+        self.assertEqual([m["tool_call_id"] for m in tool_msgs], [f"u{i}" for i in range(8)])
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_wechat_peer_reply_binding_and_history_isolation(self):
+        wx_sent = []
+        wx_cond = threading.Condition()
+        wx_poll = [0]
+        b1_allowed = threading.Event()
+        b1_sent = [False]
+        b2_allowed = threading.Event()
+        b2_sent = [False]
+
+        class PeerHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if self.path.endswith("/ilink/bot/getupdates"):
+                    wx_poll[0] += 1
+                    msgs = []
+                    if wx_poll[0] == 1:
+                        msgs = [{
+                            "from_user_id": "userA",
+                            "context_token": "tok-A",
+                            "item_list": [{"type": 1, "text_item": {"text": "hello-A"}}],
+                        }]
+                    elif b1_allowed.is_set() and not b1_sent[0]:
+                        b1_sent[0] = True
+                        msgs = [{
+                            "from_user_id": "userB",
+                            "context_token": "tok-B",
+                            "item_list": [{"type": 1, "text_item": {"text": "hello-B"}}],
+                        }]
+                    elif b2_allowed.is_set() and not b2_sent[0]:
+                        b2_sent[0] = True
+                        msgs = [{
+                            "from_user_id": "userB",
+                            "context_token": "tok-B",
+                            "item_list": [{"type": 1, "text_item": {"text": "hello-B2"}}],
+                        }]
+                    else:
+                        time.sleep(0.05)
+                    data = json.dumps({"ret": 0, "errcode": 0, "msgs": msgs}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif self.path.endswith("/ilink/bot/sendmessage"):
+                    with wx_cond:
+                        wx_sent.append(body["msg"])
+                        wx_cond.notify_all()
+                    data = b'{"ret":0,"errcode":0}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), PeerHandler)
+        wx_port = wx_srv.server_address[1]
+        wx_thread = threading.Thread(target=wx_srv.serve_forever, daemon=True)
+        wx_thread.start()
+        self.addCleanup(wx_srv.shutdown)
+        self.addCleanup(wx_srv.server_close)
+
+        def wait_for_sent(pred, timeout=5.0):
+            deadline = time.monotonic() + timeout
+            with wx_cond:
+                while True:
+                    for m in wx_sent:
+                        if pred(m):
+                            return m
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise AssertionError(f"timeout waiting sendmessage; sent={wx_sent}")
+                    wx_cond.wait(remaining)
+
+        def text_of(m):
+            return m["item_list"][0]["text_item"]["text"]
+
+        gate = threading.Event()
+        self.server.script([
+            {"status": 200, "gate": gate, "gate_timeout": 5,
+             "body": text_response("answer-A")["body"]},
+            text_response("answer-B"),
+        ])
+        cw = self.start_session(
+            overrides={
+                "wechat": {
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 5,
+                    "session": "wechat-peers",
+                }
+            },
+            env={"IOT_CLAW_WECHAT_TOKEN": "wx-secret-token"},
+            session="ignored",
+            tui_mode=False,
+        )
+        self.server.wait_for_requests(1)
+        b1_allowed.set()
+        busy = wait_for_sent(lambda m: "busy" in text_of(m))
+        self.assertEqual(busy["to_user_id"], "userB")
+        self.assertEqual(busy["context_token"], "tok-B")
+        self.assertEqual(self.server.request_count(), 1)
+        gate.set()
+        answer_a = wait_for_sent(lambda m: text_of(m) == "answer-A")
+        self.assertEqual(answer_a["to_user_id"], "userA")
+        self.assertEqual(answer_a["context_token"], "tok-A")
+
+        b2_allowed.set()
+        answer_b = wait_for_sent(lambda m: text_of(m) == "answer-B")
+        self.assertEqual(answer_b["to_user_id"], "userB")
+        self.assertEqual(answer_b["context_token"], "tok-B")
+        self.assertEqual(self.server.request_count(), 2)
+
+        sessions_dir = os.path.join(self.workspace, "sessions")
+        hist_a = read_jsonl(os.path.join(sessions_dir, "wechat-peers_userA.jsonl"))
+        hist_b = read_jsonl(os.path.join(sessions_dir, "wechat-peers_userB.jsonl"))
+        text_a = json.dumps(hist_a)
+        text_b = json.dumps(hist_b)
+        self.assertIn("hello-A", text_a)
+        self.assertIn("answer-A", text_a)
+        self.assertNotIn("hello-B2", text_a)
+        self.assertIn("hello-B2", text_b)
+        self.assertIn("answer-B", text_b)
+        self.assertNotIn("hello-A", text_b)
+        self.assertNotIn("busy", text_b)
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
+    def test_mqtt_busy_reply_topic_binding(self):
+        def encode_rem_len(n):
+            out = bytearray()
+            while True:
+                b = n % 128
+                n //= 128
+                if n:
+                    b |= 0x80
+                out.append(b)
+                if not n:
+                    break
+            return bytes(out)
+
+        def read_packet(conn):
+            hdr = conn.recv(1)
+            if not hdr:
+                return None, b""
+            mult = 1
+            length = 0
+            while True:
+                b = conn.recv(1)
+                if not b:
+                    return hdr[0], b""
+                length += (b[0] & 0x7F) * mult
+                if not (b[0] & 0x80):
+                    break
+                mult *= 128
+            data = b""
+            while len(data) < length:
+                chunk = conn.recv(length - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            return hdr[0], data
+
+        def build_publish(topic, data):
+            tb = topic.encode("utf-8")
+            db = data.encode("utf-8")
+            body = len(tb).to_bytes(2, "big") + tb + bytes([0x00]) + db
+            return bytes([0x30]) + encode_rem_len(len(body)) + body
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+        srv.settimeout(6)
+        self.addCleanup(srv.close)
+
+        received = []
+        busy_event = threading.Event()
+        done_event = threading.Event()
+        broker_err = []
+
+        def broker_thread():
+            try:
+                conn, _ = srv.accept()
+                conn.settimeout(6)
+                with conn:
+                    read_packet(conn)
+                    connack_body = bytes([0x00, 0x00, 0x00])
+                    conn.sendall(bytes([0x20, len(connack_body)]) + connack_body)
+                    hdr, payload = read_packet(conn)
+                    assert (hdr >> 4) == 8
+                    pid = payload[:2]
+                    conn.sendall(bytes([0x90, 0x04]) + pid + bytes([0x00, 0x00]))
+                    conn.sendall(build_publish(
+                        "iot-claw/request",
+                        json.dumps({"prompt": "secret-A", "reply_topic": "topic/A"}),
+                    ))
+                    conn.sendall(build_publish(
+                        "iot-claw/request",
+                        json.dumps({"prompt": "secret-B", "reply_topic": "topic/B"}),
+                    ))
+                    while True:
+                        hdr, payload = read_packet(conn)
+                        if hdr is None:
+                            break
+                        if (hdr >> 4) != 3:
+                            continue
+                        tlen = int.from_bytes(payload[:2], "big")
+                        topic = payload[2:2 + tlen].decode("utf-8")
+                        off = 2 + tlen
+                        prop_len = payload[off]
+                        off += 1 + prop_len
+                        msg = payload[off:].decode("utf-8")
+                        received.append((topic, msg))
+                        if len(received) == 1:
+                            busy_event.set()
+                        elif len(received) >= 2:
+                            done_event.set()
+                            break
+            except Exception as exc:
+                broker_err.append(exc)
+
+        t = threading.Thread(target=broker_thread, daemon=True)
+        t.start()
+
+        gate = threading.Event()
+        self.server.script([
+            {"status": 200, "gate": gate, "gate_timeout": 5,
+             "body": text_response("answer-A")["body"]},
+        ])
+        cw = self.start_session(
+            overrides={
+                "mqtt": {
+                    "enabled": True,
+                    "url": f"mqtt://127.0.0.1:{port}",
+                    "req_topic": "iot-claw/request",
+                    "resp_topic": "iot-claw/response",
+                    "qos": 0,
+                    "keepalive": 60,
+                    "session": "mqtt-peers",
+                }
+            },
+            session="ignored",
+            tui_mode=False,
+        )
+        self.assertTrue(busy_event.wait(timeout=5))
+        self.assertEqual(self.server.request_count(), 1)
+        gate.set()
+        self.assertTrue(done_event.wait(timeout=5))
+        t.join(timeout=2)
+        self.assertEqual(broker_err, [])
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
+        self.assertEqual(len(received), 2)
+        by_topic = {topic: msg for topic, msg in received}
+        self.assertEqual(by_topic.get("topic/B"), "busy: current task is still running")
+        self.assertEqual(by_topic.get("topic/A"), "answer-A")
+        sessions_dir = os.path.join(self.workspace, "sessions")
+        hist = read_jsonl(os.path.join(sessions_dir, "mqtt-peers_topic_A.jsonl"))
+        text = json.dumps(hist)
+        self.assertIn("secret-A", text)
+        self.assertIn("answer-A", text)
+        self.assertNotIn("secret-B", text)
 
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)

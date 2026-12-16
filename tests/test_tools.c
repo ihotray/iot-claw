@@ -336,7 +336,9 @@ static void custom_ctx_destroy(void *ctx) {
     s_custom_ctx_destroyed++;
 }
 
-static char *custom_echo_execute(void *ctx, const char *args_json, int *is_error) {
+static char *custom_echo_execute(void *ctx, const char *args_json, int *is_error,
+                                 const volatile int *cancel) {
+    (void)cancel;
     const char *prefix = (const char *)ctx;
     if (is_error) *is_error = 0;
     cJSON *obj = cJSON_CreateObject();

@@ -114,7 +114,8 @@ static cJSON *build_shell_parameters(void) {
     return params;
 }
 
-static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error) {
+static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
+                                const volatile int *cancel) {
     const struct shell_tool_ctx *sctx = (const struct shell_tool_ctx *)ctx;
     cJSON *args = NULL;
     if (!args_json || args_json[0] == '\0') {
@@ -136,6 +137,7 @@ static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error)
     opts.cwd = sctx->cfg.cwd;
     opts.timeout_sec = sctx->cfg.timeout_sec;
     opts.max_output_bytes = sctx->cfg.max_output_bytes;
+    opts.cancel = cancel;
     struct shell_result sr;
     memset(&sr, 0, sizeof(sr));
     int rc = shell_exec(cmd->valuestring, &opts, &sr);
@@ -263,8 +265,9 @@ int tools_has(const struct tool_registry *reg, const char *name) {
     return find_entry(reg, name) != NULL;
 }
 
-char *tools_execute_blocking(const struct tool_registry *reg, const char *name,
-                             const char *args_json, int *is_error) {
+char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char *name,
+                                    const char *args_json, int *is_error,
+                                    const volatile int *cancel) {
     set_error_flag(is_error, 0);
     if (!reg || !name) {
         set_error_flag(is_error, 1);
@@ -275,5 +278,10 @@ char *tools_execute_blocking(const struct tool_registry *reg, const char *name,
         set_error_flag(is_error, 1);
         return tools_make_error_json("unknown tool: %s", name);
     }
-    return e->execute(e->ctx, args_json, is_error);
+    return e->execute(e->ctx, args_json, is_error, cancel);
+}
+
+char *tools_execute_blocking(const struct tool_registry *reg, const char *name,
+                             const char *args_json, int *is_error) {
+    return tools_execute_blocking_cancel(reg, name, args_json, is_error, NULL);
 }

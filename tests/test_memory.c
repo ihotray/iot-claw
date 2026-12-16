@@ -247,12 +247,36 @@ static void test_clear_and_invalid_inputs(void) {
     test_remove_tree(ws);
 }
 
+static void test_compaction_bounds_disk_growth(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char path[700];
+    snprintf(path, sizeof(path), "%s/sessions/s.jsonl", ws);
+    struct memory *m = memory_create(ws, "s", 2);
+    TEST_ASSERT(m != NULL);
+    for (int i = 0; i < 40; i++) {
+        cJSON *turn = make_pair("u", "a");
+        TEST_ASSERT(memory_append_turn(m, turn) == 0);
+        cJSON_Delete(turn);
+    }
+    TEST_ASSERT(memory_history_count(m) == 2);
+    long lines = file_lines(path);
+    TEST_ASSERT(lines > 0 && lines < 40);
+    memory_destroy(m);
+    m = memory_create(ws, "s", 2);
+    TEST_ASSERT(m != NULL);
+    TEST_ASSERT(memory_history_count(m) == 2);
+    memory_destroy(m);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_create_sanitize_append_reload();
     test_trim_by_complete_turns();
     test_tool_group_trim_preserves_turn();
     test_load_incomplete_group_and_corrupt_lines();
     test_clear_and_invalid_inputs();
+    test_compaction_bounds_disk_growth();
     printf("test_memory: OK\n");
     return 0;
 }

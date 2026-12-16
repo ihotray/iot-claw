@@ -34,8 +34,9 @@ struct agent_core *agent_core_create(const struct agent_deps *deps);
 void agent_core_destroy(struct agent_core *core);
 
 struct agent_session *agent_session_create(struct agent_core *core, struct channel *ch,
-                                           struct memory *mem);
+                                           struct memory *mem, const char *session_key);
 void agent_session_destroy(struct agent_session *session);
+void agent_session_cancel(struct agent_session *session);
 enum agent_state agent_session_state(const struct agent_session *session);
 int agent_session_busy(const struct agent_session *session);
 

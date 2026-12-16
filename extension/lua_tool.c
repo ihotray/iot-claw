@@ -222,7 +222,9 @@ static void lua_tool_ctx_destroy(void *ctx) {
     free(tc);
 }
 
-static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error) {
+static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error,
+                              const volatile int *cancel) {
+    (void)cancel;
     const struct lua_tool_ctx *tool = (const struct lua_tool_ctx *)ctx;
     cJSON *args = NULL;
     if (!args_json || args_json[0] == '\0') {

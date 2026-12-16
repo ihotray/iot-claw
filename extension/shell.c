@@ -23,6 +23,11 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+static void kill_process_group(pid_t pid) {
+    kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);
+}
+
 static char **build_env(void) {
     static const char *allowed[] = {
         "PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR", "USER",
@@ -161,8 +166,11 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
     int child_done = 0;
     int out_open = 1;
     int err_open = 1;
+    int poll_failed = 0;
+    int canceled = 0;
     size_t total = 0;
     char chunk[4096];
+    const volatile int *cancel = opts ? opts->cancel : NULL;
 
     while (!child_done || out_open || err_open) {
         if (!child_done) {
@@ -176,10 +184,12 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
         if (child_done && !out_open && !err_open) break;
 
         double now = now_sec();
+        if (cancel && *cancel) {
+            canceled = 1;
+            break;
+        }
         if (now >= deadline) {
             res->timed_out = 1;
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
             break;
         }
 
@@ -209,18 +219,26 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
         int pr = poll(pfds, (nfds_t)nfds, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
-            res->timed_out = 0;
+            poll_failed = 1;
             break;
         }
         if (pr == 0) continue;
 
-        for (int i = 0; i < nfds; i++) {
+        for (int i = 0; i < nfds && !res->timed_out && !canceled && !poll_failed; i++) {
             if (pfds[i].revents == 0) continue;
             int is_out = (out_open && pfds[i].fd == out_pipe[0]);
             int *is_open = is_out ? &out_open : &err_open;
             char **buf = is_out ? &res->stdout_buf : &res->stderr_buf;
             size_t *blen = is_out ? &res->stdout_len : &res->stderr_len;
             for (;;) {
+                if (now_sec() >= deadline) {
+                    res->timed_out = 1;
+                    break;
+                }
+                if (cancel && *cancel) {
+                    canceled = 1;
+                    break;
+                }
                 ssize_t n = read(pfds[i].fd, chunk, sizeof(chunk));
                 if (n > 0) {
                     size_t remaining = max_output > total ? max_output - total : 0;
@@ -231,7 +249,6 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
                     }
                     if (take > 0) {
                         if (append_output(buf, blen, chunk, take) != 0) {
-                            /* Best effort: stop storing on OOM, keep draining. */
                             res->truncated = 1;
                         } else {
                             total += take;
@@ -253,13 +270,22 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
         }
     }
 
-    if (res->timed_out) {
+    if (res->timed_out || canceled || poll_failed) {
         int st = 0;
+        kill_process_group(pid);
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
         }
         if (out_open) close(out_pipe[0]);
         if (err_open) close(err_pipe[0]);
         res->exit_code = -1;
+        if (canceled) {
+            set_error(res, "command cancelled");
+            return -1;
+        }
+        if (poll_failed) {
+            set_error(res, "poll failed");
+            return -1;
+        }
     } else {
         if (!child_done) {
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {

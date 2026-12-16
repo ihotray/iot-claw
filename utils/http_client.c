@@ -29,6 +29,8 @@ struct http_ctx {
     size_t chunk_remaining;
     int chunk_expect_crlf;
     size_t stream_bytes;
+    size_t stream_expected_len;
+    int stream_has_length;
     int completed;
     char *pending_error;
 };
@@ -134,6 +136,11 @@ static void emit_stream_bytes(struct mg_connection *c, struct http_ctx *ctx,
     ctx->stream_bytes += len;
     ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
     if (ctx->on_chunk) ctx->on_chunk(ctx->userdata, data, len);
+    if (!ctx->completed && ctx->stream_has_length &&
+        ctx->stream_bytes >= ctx->stream_expected_len) {
+        complete_stream_ok(ctx);
+        c->is_closing = 1;
+    }
 }
 
 static void drain_chunked_stream(struct mg_connection *c, struct http_ctx *ctx) {
@@ -203,7 +210,7 @@ static void http_ev_connect_cb(struct mg_connection *c, struct http_ctx *ctx) {
     struct mg_tls_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.name = mg_url_host(ctx->url);
-    opts.skip_verification = true;
+    //opts.skip_verification = true;
     mg_tls_init(c, &opts);
 }
 
@@ -224,9 +231,26 @@ static void http_ev_http_hdrs_cb(struct mg_connection *c, struct http_ctx *ctx, 
     ctx->stream_status = status;
     ctx->is_chunked = (te && str_contains_ci(*te, "chunked")) ? 1 : 0;
     ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
+    struct mg_str *cl = mg_http_get_header(hm, "Content-Length");
+    if (cl && cl->len > 0 && cl->len < 32) {
+        char num[32];
+        memcpy(num, cl->buf, cl->len);
+        num[cl->len] = '\0';
+        char *endp = NULL;
+        unsigned long long v = strtoull(num, &endp, 10);
+        if (endp != num && endp && *endp == '\0') {
+            ctx->stream_expected_len = (size_t)v;
+            ctx->stream_has_length = 1;
+        }
+    }
 
     /* Removing the HTTP headers from c->recv detaches mongoose's buffered HTTP handler. */
     mg_iobuf_del(&c->recv, 0, hm->head.len);
+    if (ctx->stream_has_length && ctx->stream_expected_len == 0) {
+        complete_stream_ok(ctx);
+        c->is_closing = 1;
+        return;
+    }
     drain_stream(c, ctx);
 }
 
@@ -281,7 +305,13 @@ static void http_ev_close_cb(struct mg_connection *c, struct http_ctx *ctx) {
         if (!ctx->completed) {
             if (ctx->pending_error) {
                 complete_error(ctx, ctx->pending_error);
+            } else if (ctx->is_chunked) {
+                complete_error(ctx, "stream ended before final chunk");
+            } else if (ctx->stream_has_length &&
+                       ctx->stream_bytes < ctx->stream_expected_len) {
+                complete_error(ctx, "stream ended before content-length complete");
             } else {
+                /* Close-delimited body: provider still verifies [DONE]/finish_reason. */
                 complete_stream_ok(ctx);
             }
         }
@@ -365,17 +395,26 @@ static struct http_ctx *http_ctx_create(const struct http_request *req, http_don
     return ctx;
 }
 
-int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
-                       http_done_fn done, void *userdata) {
+int http_request_async_conn(struct mg_mgr *mgr, const struct http_request *req,
+                            http_done_fn done, void *userdata,
+                            struct mg_connection **out_conn) {
+    if (out_conn) *out_conn = NULL;
     if (!mgr || !req || !req->method || !req->url || !done) return -1;
 #if MG_TLS == MG_TLS_BUILTIN
     http_client_init_tls_time();
 #endif
     struct http_ctx *ctx = http_ctx_create(req, done, userdata);
     if (!ctx) return -1;
-    if (!mg_http_connect(mgr, ctx->url, http_cb, ctx)) {
+    struct mg_connection *c = mg_http_connect(mgr, ctx->url, http_cb, ctx);
+    if (!c) {
         ctx_free(ctx);
         return -1;
     }
+    if (out_conn) *out_conn = c;
     return 0;
+}
+
+int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
+                       http_done_fn done, void *userdata) {
+    return http_request_async_conn(mgr, req, done, userdata, NULL);
 }

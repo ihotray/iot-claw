@@ -10,7 +10,7 @@
 #define WECHAT_CHANNEL_VERSION "2.1.1"
 #define WECHAT_ILINK_APP_ID "bot"
 #define WECHAT_CLIENT_VERSION 131329
-#define WECHAT_MAX_RESPONSE_BYTES (2 * 1024 * 1024)
+#define WECHAT_MAX_RESPONSE_BYTES (256 * 1024)
 #define WECHAT_RETRY_DELAY_MS 2000
 #define WECHAT_BACKOFF_DELAY_MS 30000
 #define WECHAT_MAX_CONSECUTIVE_FAILS 3
@@ -26,8 +26,10 @@ struct wechat_channel {
     struct wechat_config cfg;
     char sync_buf_path[640];
     char *get_updates_buf;
-    char active_user_id[256];
-    char active_context_token[512];
+    char inbound_user_id[256];
+    char inbound_context_token[512];
+    char task_user_id[256];
+    char task_context_token[512];
     struct mg_timer *poll_timer;
     int poll_timeout_sec;
     int poll_in_flight;
@@ -182,16 +184,31 @@ static void handle_inbound_msg(struct wechat_channel *w, const cJSON *msg) {
     char *text = extract_message_text(msg);
     if (!text) return;
 
-    snprintf(w->active_user_id, sizeof(w->active_user_id), "%s", from->valuestring);
     const cJSON *ct = cJSON_GetObjectItemCaseSensitive(msg, "context_token");
-    if (cJSON_IsString(ct) && ct->valuestring && ct->valuestring[0]) {
-        snprintf(w->active_context_token, sizeof(w->active_context_token), "%s", ct->valuestring);
+    w->inbound_context_token[0] = '\0';
+    if (!cJSON_IsString(ct) || !ct->valuestring || !ct->valuestring[0]) {
+        MG_ERROR(("wechat: message from %s missing context_token; rejected", from->valuestring));
+        free(text);
+        return;
     }
+    snprintf(w->inbound_user_id, sizeof(w->inbound_user_id), "%s", from->valuestring);
+    snprintf(w->inbound_context_token, sizeof(w->inbound_context_token), "%s", ct->valuestring);
 
+    channel_set_inbound(&w->ch, w->inbound_user_id);
     if (w->ch.cb.on_message) {
         w->ch.cb.on_message(&w->ch, text, w->ch.cb.ud);
     }
+    channel_clear_inbound(&w->ch);
     free(text);
+}
+
+static void wechat_bind_turn(struct channel *ch) {
+    struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
+    if (!w) return;
+    if (w->inbound_user_id[0] && w->inbound_context_token[0]) {
+        snprintf(w->task_user_id, sizeof(w->task_user_id), "%s", w->inbound_user_id);
+        snprintf(w->task_context_token, sizeof(w->task_context_token), "%s", w->inbound_context_token);
+    }
 }
 
 static void on_getupdates_done(void *userdata, const struct http_response *resp) {
@@ -239,26 +256,31 @@ static void on_getupdates_done(void *userdata, const struct http_response *resp)
     }
 
     cJSON *buf_j = cJSON_GetObjectItemCaseSensitive(root, "get_updates_buf");
+    char *new_cursor = NULL;
     if (cJSON_IsString(buf_j) && buf_j->valuestring && buf_j->valuestring[0]) {
-        char *dup = strdup(buf_j->valuestring);
-        if (dup) {
-            free(w->get_updates_buf);
-            w->get_updates_buf = dup;
-            save_sync_buf(w);
-        }
+        new_cursor = strdup(buf_j->valuestring);
     }
 
+    int msg_count = 0;
     cJSON *msgs = cJSON_GetObjectItemCaseSensitive(root, "msgs");
     if (cJSON_IsArray(msgs)) {
         const cJSON *msg = NULL;
         cJSON_ArrayForEach(msg, msgs) {
+            msg_count++;
             handle_inbound_msg(w, msg);
             if (w->stopped) break;
         }
     }
 
+    if (!w->stopped && new_cursor) {
+        free(w->get_updates_buf);
+        w->get_updates_buf = new_cursor;
+        new_cursor = NULL;
+        save_sync_buf(w);
+    }
+    free(new_cursor);
     cJSON_Delete(root);
-    if (!w->stopped) schedule_poll(w, 10);
+    if (!w->stopped) schedule_poll(w, msg_count > 0 ? 10 : 100);
 }
 
 static void start_getupdates(struct wechat_channel *w) {
@@ -306,6 +328,20 @@ static void on_send_done(void *userdata, const struct http_response *resp) {
         MG_ERROR(("wechat: sendmessage failed: %s (status=%d)",
                   resp && resp->error ? resp->error : "http error",
                   resp ? resp->status : 0));
+        return;
+    }
+    if (resp->body && resp->body_len > 0) {
+        cJSON *root = cJSON_ParseWithLength(resp->body, resp->body_len);
+        if (cJSON_IsObject(root)) {
+            cJSON *ret_j = cJSON_GetObjectItemCaseSensitive(root, "ret");
+            cJSON *err_j = cJSON_GetObjectItemCaseSensitive(root, "errcode");
+            int ret = cJSON_IsNumber(ret_j) ? (int)cJSON_GetNumberValue(ret_j) : 0;
+            int errcode = cJSON_IsNumber(err_j) ? (int)cJSON_GetNumberValue(err_j) : 0;
+            if (ret != 0 || errcode != 0) {
+                MG_ERROR(("wechat: sendmessage API error ret=%d errcode=%d", ret, errcode));
+            }
+        }
+        cJSON_Delete(root);
     }
 }
 
@@ -342,8 +378,14 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
     (void)is_error;
     struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
     if (!w || w->stopped || !text || !text[0]) return -1;
-    if (!w->active_user_id[0] || !w->active_context_token[0]) {
-        MG_ERROR(("wechat: missing active user_id or context_token"));
+    const char *user_id = (w->ch.in_inbound && w->inbound_user_id[0])
+                              ? w->inbound_user_id
+                              : w->task_user_id;
+    const char *context_token = (w->ch.in_inbound && w->inbound_context_token[0])
+                                    ? w->inbound_context_token
+                                    : w->task_context_token;
+    if (!user_id[0] || !context_token[0]) {
+        MG_ERROR(("wechat: missing reply user_id or context_token"));
         return -1;
     }
 
@@ -354,11 +396,11 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
     cJSON *msg = cJSON_AddObjectToObject(root, "msg");
-    cJSON_AddStringToObject(msg, "to_user_id", w->active_user_id);
+    cJSON_AddStringToObject(msg, "to_user_id", user_id);
     cJSON_AddStringToObject(msg, "client_id", client_id);
     cJSON_AddNumberToObject(msg, "message_type", WECHAT_MSG_TYPE_BOT);
     cJSON_AddNumberToObject(msg, "message_state", WECHAT_MSG_STATE_FINISH);
-    cJSON_AddStringToObject(msg, "context_token", w->active_context_token);
+    cJSON_AddStringToObject(msg, "context_token", context_token);
     cJSON *items = cJSON_AddArrayToObject(msg, "item_list");
     cJSON *item = cJSON_CreateObject();
     cJSON_AddNumberToObject(item, "type", WECHAT_ITEM_TYPE_TEXT);
@@ -399,6 +441,7 @@ static const struct channel_ops s_wechat_ops = {
     .destroy = wechat_destroy,
     .send = wechat_send,
     .prompt = NULL,
+    .bind_turn = wechat_bind_turn,
 };
 
 struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_config *cfg) {

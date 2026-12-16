@@ -31,6 +31,9 @@ typedef void (*http_done_fn)(void *userdata, const struct http_response *respons
 
 int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
                        http_done_fn done, void *userdata);
+int http_request_async_conn(struct mg_mgr *mgr, const struct http_request *req,
+                            http_done_fn done, void *userdata,
+                            struct mg_connection **out_conn);
 
 /* Seed mongoose built-in TLS time from the host clock so HTTPS does not depend on SNTP. */
 void http_client_init_tls_time(void);

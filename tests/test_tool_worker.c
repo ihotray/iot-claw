@@ -200,7 +200,9 @@ static void test_unknown_tool_and_destroy_waits(void) {
     double start = now_ms();
     tool_executor_destroy(ex);
     double elapsed = now_ms() - start;
-    TEST_ASSERT(elapsed >= 500.0);
+    TEST_ASSERT(elapsed < 500.0);
+    TEST_ASSERT(st.calls == 1);
+    TEST_ASSERT(st.is_error == 1);
     free_state(&st);
 
     tools_destroy(reg);

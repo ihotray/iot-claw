@@ -11,6 +11,8 @@
 #define OPENAI_MAX_RESPONSE_BYTES (4 * 1024 * 1024)
 #define OPENAI_MAX_STREAM_TOOL_CALLS 64
 
+struct provider_call;
+
 struct openai_provider {
     struct provider base;
     struct mg_mgr *mgr;
@@ -18,6 +20,7 @@ struct openai_provider {
     char *api_key;
     char *model;
     int timeout_sec;
+    struct provider_call *calls;
 };
 
 struct stream_tool_call {
@@ -31,6 +34,8 @@ struct stream_tool_call {
 
 struct provider_call {
     struct openai_provider *p;
+    struct provider_call *next;
+    struct mg_connection *conn;
     provider_delta_fn on_delta;
     provider_done_fn done;
     void *userdata;
@@ -46,6 +51,8 @@ struct provider_call {
     struct stream_tool_call *tool_calls;
     size_t tool_call_cap;
     int got_sse;
+    int saw_done;
+    int saw_finish_reason;
 };
 
 static char *error_dup(const char *fmt, ...) {
@@ -238,7 +245,10 @@ static void process_sse_line(struct provider_call *pc, const char *line, size_t 
     }
     if (plen == 0) return;
     pc->got_sse = 1;
-    if (plen == 6 && strncmp(p, "[DONE]", 6) == 0) return;
+    if (plen == 6 && strncmp(p, "[DONE]", 6) == 0) {
+        pc->saw_done = 1;
+        return;
+    }
 
     cJSON *root = cJSON_ParseWithLength(p, plen);
     if (!cJSON_IsObject(root)) {
@@ -247,6 +257,8 @@ static void process_sse_line(struct provider_call *pc, const char *line, size_t 
     }
     cJSON *choices = cJSON_GetObjectItemCaseSensitive(root, "choices");
     cJSON *choice0 = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
+    cJSON *finish = choice0 ? cJSON_GetObjectItemCaseSensitive(choice0, "finish_reason") : NULL;
+    if (finish && !cJSON_IsNull(finish)) pc->saw_finish_reason = 1;
     cJSON *delta = choice0 ? cJSON_GetObjectItemCaseSensitive(choice0, "delta") : NULL;
     if (cJSON_IsObject(delta)) {
         cJSON *content = cJSON_GetObjectItemCaseSensitive(delta, "content");
@@ -306,6 +318,10 @@ static struct provider_result build_stream_result(struct provider_call *pc) {
             break;
         }
     }
+    if (!pc->saw_done && !pc->saw_finish_reason) {
+        res.error = strdup("incomplete streaming response");
+        return res;
+    }
     if (!pc->got_sse || (pc->content_len == 0 && !has_tools)) {
         res.error = strdup("missing assistant content");
         return res;
@@ -341,24 +357,38 @@ static struct provider_result build_stream_result(struct provider_call *pc) {
     return res;
 }
 
+static void unlink_call(struct openai_provider *p, struct provider_call *pc) {
+    struct provider_call **pp = &p->calls;
+    while (*pp) {
+        if (*pp == pc) {
+            *pp = pc->next;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
 static void on_http_done(void *userdata, const struct http_response *resp) {
     struct provider_call *pc = (struct provider_call *)userdata;
+    struct openai_provider *p = pc->p;
     struct provider_result res;
     memset(&res, 0, sizeof(res));
     if (!resp) {
         res.error = strdup("http request failed");
     } else if (resp->error) {
-        res.error = secret_redact_dup(pc->p->api_key, resp->error);
+        res.error = secret_redact_dup(p->api_key, resp->error);
     } else if (resp->streamed) {
         res = build_stream_result(pc);
     } else {
         res = openai_parse_response(resp->status, resp->body, resp->body_len);
         if (res.error) {
-            char *redacted = secret_redact_dup(pc->p->api_key, res.error);
+            char *redacted = secret_redact_dup(p->api_key, res.error);
             free(res.error);
             res.error = redacted;
         }
     }
+    unlink_call(p, pc);
+    pc->conn = NULL;
     pc->done(pc->userdata, res);
     provider_call_free(pc);
 }
@@ -414,13 +444,17 @@ static int openai_send_request(struct openai_provider *p, const cJSON *messages,
     hreq.max_response_bytes = OPENAI_MAX_RESPONSE_BYTES;
     hreq.on_chunk = on_delta ? on_http_chunk : NULL;
 
-    int rc = http_request_async(p->mgr, &hreq, on_http_done, pc);
+    struct mg_connection *conn = NULL;
+    int rc = http_request_async_conn(p->mgr, &hreq, on_http_done, pc, &conn);
     free(body);
     free(headers);
     if (rc != 0) {
         provider_call_free(pc);
         return deliver_error(done, userdata, "failed to start HTTP request");
     }
+    pc->conn = conn;
+    pc->next = p->calls;
+    p->calls = pc;
     return 0;
 }
 
@@ -436,6 +470,17 @@ static int openai_chat_stream_op(struct provider *base, const cJSON *messages, c
     return openai_send_request(p, messages, tools, on_delta, done, userdata);
 }
 
+static void openai_cancel_op(struct provider *base, void *userdata) {
+    struct openai_provider *p = (struct openai_provider *)base->ctx;
+    if (!p) return;
+    for (struct provider_call *pc = p->calls; pc; pc = pc->next) {
+        if (pc->userdata == userdata && pc->conn) {
+            pc->conn->is_closing = 1;
+            return;
+        }
+    }
+}
+
 static void openai_destroy_op(struct provider *base) {
     struct openai_provider *p = (struct openai_provider *)base->ctx;
     if (!p) return;
@@ -449,6 +494,7 @@ static const struct provider_ops s_openai_ops = {
     .name = "openai",
     .chat_async = openai_chat_op,
     .chat_stream_async = openai_chat_stream_op,
+    .cancel = openai_cancel_op,
     .destroy = openai_destroy_op,
 };
 

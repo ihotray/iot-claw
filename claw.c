@@ -62,7 +62,7 @@ static int claw_attach_channel(struct claw_private *p, struct channel *ch, const
         fprintf(stderr, "iot-claw: error: cannot open session memory (%s)\n", session_key);
         return -1;
     }
-    struct agent_session *session = agent_session_create(p->agent_core, ch, mem);
+    struct agent_session *session = agent_session_create(p->agent_core, ch, mem, session_key);
     if (!session) {
         memory_destroy(mem);
         fprintf(stderr, "iot-claw: error: cannot create agent session (%s)\n", session_key);
@@ -84,6 +84,9 @@ static int claw_attach_channel(struct claw_private *p, struct channel *ch, const
 
 static void claw_cleanup(struct claw_private *p) {
     if (!p) return;
+    for (size_t i = 0; i < p->channel_count; i++) {
+        if (p->channels[i].session) agent_session_cancel(p->channels[i].session);
+    }
     for (size_t i = 0; i < p->channel_count; i++) {
         if (p->channels[i].channel) channel_stop(p->channels[i].channel);
     }
@@ -150,6 +153,11 @@ int claw_init(void **priv, void *opts) {
     if (secret_resolve_all(&p->cfg, err, sizeof(err)) != 0) {
         fprintf(stderr, "iot-claw: error: %s\n", err);
         goto fail;
+    }
+    secret_scrub_env(&p->cfg);
+    if (p->cfg.shell.enabled) {
+        fprintf(stderr, "iot-claw: warning: shell tool enabled; model can execute commands "
+                        "with user filesystem access\n");
     }
 
     mg_mgr_init(&p->mgr);

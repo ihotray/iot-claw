@@ -19,5 +19,8 @@ struct tool_executor *tool_executor_create_with_threads(struct mg_mgr *mgr,
 void tool_executor_destroy(struct tool_executor *ex);
 int tool_executor_run(struct tool_executor *ex, const char *name, const char *args_json,
                       tool_done_fn done, void *userdata);
+int tool_executor_run_ex(struct tool_executor *ex, const char *name, const char *args_json,
+                         tool_done_fn done, void *userdata, unsigned long *out_id);
+void tool_executor_cancel(struct tool_executor *ex, unsigned long job_id);
 
 #endif

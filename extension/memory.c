@@ -3,13 +3,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "utils/fs_util.h"
+
+#define MEMORY_MAX_FILE_BYTES (4 * 1024 * 1024)
+#define MEMORY_LOAD_TAIL_BYTES (4 * 1024 * 1024)
+#define MEMORY_MAX_MESSAGE_BYTES (1024 * 1024)
 
 struct memory {
     char *path;
     int max_history_messages;
     cJSON *history;
+    size_t disk_lines;
 };
 
 static int valid_message(const cJSON *item) {
@@ -147,10 +153,25 @@ struct memory *memory_create(const char *workspace, const char *session_key, int
         memory_destroy(mem);
         return NULL;
     }
+    struct stat st;
+    int skip_partial = 0;
+    if (fstat(fileno(f), &st) == 0 && st.st_size > (off_t)MEMORY_LOAD_TAIL_BYTES) {
+        if (fseek(f, st.st_size - (off_t)MEMORY_LOAD_TAIL_BYTES, SEEK_SET) != 0) {
+            fclose(f);
+            memory_destroy(mem);
+            return NULL;
+        }
+        skip_partial = 1;
+    }
     char *line = NULL;
     size_t cap = 0;
     ssize_t nread;
     while ((nread = getline(&line, &cap, f)) != -1) {
+        if (skip_partial) {
+            skip_partial = 0;
+            continue;
+        }
+        mem->disk_lines++;
         while (nread > 0 && (line[nread - 1] == '\n' || line[nread - 1] == '\r')) {
             line[--nread] = '\0';
         }
@@ -187,6 +208,52 @@ size_t memory_history_count(const struct memory *mem) {
     return (size_t)cJSON_GetArraySize(mem->history);
 }
 
+static int memory_compact(struct memory *mem) {
+    size_t plen = strlen(mem->path) + 5;
+    char *tmp = (char *)malloc(plen);
+    if (!tmp) return -1;
+    snprintf(tmp, plen, "%s.tmp", mem->path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        free(tmp);
+        return -1;
+    }
+    int count = cJSON_GetArraySize(mem->history);
+    int ok = 1;
+    for (int i = 0; i < count; i++) {
+        char *printed = cJSON_PrintUnformatted(cJSON_GetArrayItem(mem->history, i));
+        if (!printed) {
+            ok = 0;
+            break;
+        }
+        if (fputs(printed, f) == EOF || fputc('\n', f) == EOF) ok = 0;
+        cJSON_free(printed);
+        if (!ok) break;
+    }
+    if (fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, mem->path) != 0) {
+        remove(tmp);
+        free(tmp);
+        return -1;
+    }
+    free(tmp);
+    mem->disk_lines = (size_t)count;
+    return 0;
+}
+
+static void maybe_compact(struct memory *mem) {
+    size_t threshold = (size_t)mem->max_history_messages * 4;
+    if (threshold < 64) threshold = 64;
+    struct stat st;
+    int oversized = (stat(mem->path, &st) == 0 && st.st_size > (off_t)MEMORY_MAX_FILE_BYTES);
+    if (oversized || mem->disk_lines > threshold) {
+        if (memory_compact(mem) != 0) {
+            fprintf(stderr, "memory: failed to compact %s\n", mem->path);
+        }
+    }
+}
+
 int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
     if (!mem || !cJSON_IsArray(turn_messages)) return -1;
     int count = cJSON_GetArraySize(turn_messages);
@@ -210,6 +277,11 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
             return -1;
         }
         size_t plen = strlen(printed);
+        if (plen > MEMORY_MAX_MESSAGE_BYTES) {
+            cJSON_free(printed);
+            free(buf);
+            return -1;
+        }
         if (buflen + plen + 2 > bufcap) {
             size_t newcap = (buflen + plen + 2) * 2;
             char *nbuf = (char *)realloc(buf, newcap);
@@ -239,12 +311,14 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
     free(buf);
     if (written != buflen || flush_rc != 0 || close_rc != 0) return -1;
 
+    mem->disk_lines += (size_t)count;
     for (int i = 0; i < count; i++) {
         cJSON *copy = cJSON_Duplicate(cJSON_GetArrayItem(turn_messages, i), 1);
         if (!copy) return -1;
         cJSON_AddItemToArray(mem->history, copy);
     }
     trim_history(mem->history, mem->max_history_messages);
+    maybe_compact(mem);
     return 0;
 }
 
@@ -255,5 +329,6 @@ int memory_clear(struct memory *mem) {
     if (fclose(f) != 0) return -1;
     cJSON_Delete(mem->history);
     mem->history = cJSON_CreateArray();
+    mem->disk_lines = 0;
     return mem->history ? 0 : -1;
 }

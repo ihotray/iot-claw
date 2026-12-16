@@ -8,7 +8,8 @@
 
 struct tool_registry;
 
-typedef char *(*tool_execute_fn)(void *ctx, const char *args_json, int *is_error);
+typedef char *(*tool_execute_fn)(void *ctx, const char *args_json, int *is_error,
+                                  const volatile int *cancel);
 typedef void (*tool_ctx_destroy_fn)(void *ctx);
 
 struct tool_def {
@@ -30,6 +31,9 @@ char *tools_format_list(const struct tool_registry *reg);
 int tools_has(const struct tool_registry *reg, const char *name);
 char *tools_execute_blocking(const struct tool_registry *reg, const char *name,
                              const char *args_json, int *is_error);
+char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char *name,
+                                    const char *args_json, int *is_error,
+                                    const volatile int *cancel);
 
 int tools_valid_name(const char *name);
 char *tools_make_error_json(const char *fmt, ...);
