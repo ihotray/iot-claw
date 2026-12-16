@@ -27,6 +27,7 @@ struct agent_session {
     struct memory *mem;
     enum agent_state state;
     unsigned long turn_id;
+    int streamed_output;
     int exit_pending;
     cJSON *staged;
     int tool_rounds;
@@ -69,6 +70,10 @@ static void clear_pending_tools(struct agent_session *s) {
 }
 
 static void session_reset_turn(struct agent_session *s) {
+    if (s->streamed_output) {
+        channel_send_end(s->ch);
+        s->streamed_output = 0;
+    }
     if (s->staged) {
         cJSON_Delete(s->staged);
         s->staged = NULL;
@@ -209,6 +214,16 @@ static void handle_tool_calls(struct agent_session *s, cJSON *msg, cJSON *tool_c
     start_tool_call(s, 0);
 }
 
+static void on_llm_delta(void *ud, const char *delta, size_t len) {
+    struct turn_cb_ctx *cb = (struct turn_cb_ctx *)ud;
+    if (!cb || !delta || len == 0) return;
+    struct agent_session *s = cb->session;
+    if (!s || s->state != AGENT_WAIT_LLM || s->turn_id != cb->turn_id) return;
+    if (channel_send_delta(s->ch, delta, len) == 0) {
+        s->streamed_output = 1;
+    }
+}
+
 static void on_llm_result(void *ud, struct provider_result result) {
     struct turn_cb_ctx *cb = (struct turn_cb_ctx *)ud;
     if (!cb) {
@@ -237,6 +252,10 @@ static void on_llm_result(void *ud, struct provider_result result) {
     }
     cJSON *tool_calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
     if (cJSON_IsArray(tool_calls) && cJSON_GetArraySize(tool_calls) > 0) {
+        if (s->streamed_output) {
+            channel_send_end(s->ch);
+            s->streamed_output = 0;
+        }
         handle_tool_calls(s, msg, tool_calls);
         return;
     }
@@ -265,7 +284,12 @@ static void on_llm_result(void *ud, struct provider_result result) {
         session_fail(s, "failed to save conversation history");
         return;
     }
-    channel_send(s->ch, reply, 0);
+    if (s->streamed_output) {
+        channel_send_end(s->ch);
+        s->streamed_output = 0;
+    } else {
+        channel_send(s->ch, reply, 0);
+    }
     free(reply);
     session_finish_turn(s);
 }
@@ -310,9 +334,16 @@ static int start_request(struct agent_session *s) {
     }
     cb->session = s;
     cb->turn_id = s->turn_id;
+    s->streamed_output = 0;
     cJSON *tools_schema = tools_openai_schema(s->core->tools);
     const cJSON *tools_arg = (tools_schema && cJSON_GetArraySize(tools_schema) > 0) ? tools_schema : NULL;
-    int rc = provider_chat_async(s->core->provider, messages, tools_arg, on_llm_result, cb);
+    int rc;
+    if (channel_supports_stream(s->ch)) {
+        rc = provider_chat_stream_async(s->core->provider, messages, tools_arg,
+                                        on_llm_delta, on_llm_result, cb);
+    } else {
+        rc = provider_chat_async(s->core->provider, messages, tools_arg, on_llm_result, cb);
+    }
     cJSON_Delete(tools_schema);
     cJSON_Delete(messages);
     if (rc != 0) {
@@ -345,15 +376,42 @@ static void start_task(struct agent_session *s, const char *msg) {
     start_request(s);
 }
 
+static int is_tui_channel(const struct channel *ch) {
+    return ch && ch->ops && ch->ops->name && strcmp(ch->ops->name, "tui") == 0;
+}
+
 static void handle_command(struct agent_session *s, struct channel *ch, char *msg) {
     if (strcmp(msg, "/help") == 0) {
-        channel_send(ch,
-            "Commands:\n"
-            "  /help - show this help\n"
-            "  /stop - stop the current running task\n"
-            "  /clear - clear conversation history\n"
-            "  /exit - exit iot-claw",
-            0);
+        if (is_tui_channel(ch)) {
+            channel_send(ch,
+                "Commands:\n"
+                "  /help - show this help\n"
+                "  /skills - list available skills\n"
+                "  /tools - list available tools\n"
+                "  /stop - stop the current running task\n"
+                "  /clear - clear conversation history\n"
+                "  /exit - exit iot-claw",
+                0);
+        } else {
+            channel_send(ch,
+                "Commands:\n"
+                "  /help - show this help\n"
+                "  /skills - list available skills\n"
+                "  /tools - list available tools\n"
+                "  /stop - stop the current running task\n"
+                "  /clear - clear conversation history",
+                0);
+        }
+        channel_prompt(ch);
+    } else if (strcmp(msg, "/skills") == 0) {
+        char *text = skills_format_list(s->core->skills);
+        channel_send(ch, text ? text : "failed to list skills", text ? 0 : 1);
+        free(text);
+        channel_prompt(ch);
+    } else if (strcmp(msg, "/tools") == 0) {
+        char *text = tools_format_list(s->core->tools);
+        channel_send(ch, text ? text : "failed to list tools", text ? 0 : 1);
+        free(text);
         channel_prompt(ch);
     } else if (strcmp(msg, "/stop") == 0) {
         channel_send(ch, "no active task", 0);
@@ -365,7 +423,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
             channel_send(ch, "failed to clear history", 1);
         }
         channel_prompt(ch);
-    } else if (strcmp(msg, "/exit") == 0) {
+    } else if (is_tui_channel(ch) && strcmp(msg, "/exit") == 0) {
         request_exit(s);
     } else {
         char buf[512];
@@ -390,7 +448,7 @@ static void agent_handle_message(struct channel *ch, const char *text, void *ud)
             s->turn_id++;
             channel_send(s->ch, "stopped", 0);
             session_finish_turn(s);
-        } else if (strcmp(msg, "/exit") == 0) {
+        } else if (is_tui_channel(s->ch) && strcmp(msg, "/exit") == 0) {
             s->turn_id++;
             session_reset_turn(s);
             request_exit(s);

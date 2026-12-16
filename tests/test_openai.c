@@ -413,6 +413,138 @@ static void test_generic_provider_vtable(void) {
     mg_mgr_free(&mgr);
 }
 
+struct stream_state {
+    int done;
+    int delta_calls;
+    char acc[1024];
+    struct provider_result result;
+};
+
+static void on_stream_delta(void *ud, const char *delta, size_t len) {
+    struct stream_state *s = (struct stream_state *)ud;
+    s->delta_calls++;
+    size_t cur = strlen(s->acc);
+    if (cur + len < sizeof(s->acc)) {
+        memcpy(s->acc + cur, delta, len);
+        s->acc[cur + len] = '\0';
+    }
+}
+
+static void on_stream_done(void *ud, struct provider_result result) {
+    struct stream_state *s = (struct stream_state *)ud;
+    s->done = 1;
+    s->result = result;
+}
+
+static void mock_start_raw(struct mock_server *s, const char *raw_response) {
+    memset(s, 0, sizeof(*s));
+    s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(s->listen_fd >= 0);
+    int one = 1;
+    setsockopt(s->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    TEST_ASSERT(bind(s->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    TEST_ASSERT(getsockname(s->listen_fd, (struct sockaddr *)&addr, &alen) == 0);
+    s->port = ntohs(addr.sin_port);
+    TEST_ASSERT(listen(s->listen_fd, 1) == 0);
+
+    size_t len = strlen(raw_response);
+    TEST_ASSERT(len < sizeof(s->response));
+    memcpy(s->response, raw_response, len);
+    s->response_len = len;
+    TEST_ASSERT(pthread_create(&s->thread, NULL, mock_server_main, s) == 0);
+}
+
+static void test_sse_streaming_text_and_tool_calls(void) {
+    /* 1. Chunked SSE text streaming */
+    const char *c1 = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n";
+    const char *c2 = "data: {\"choices\":[{\"delta\":{\"content\":\"lo!\"}}]}\n\ndata: [DONE]\n\n";
+    char raw[4096];
+    snprintf(raw, sizeof(raw),
+             "HTTP/1.1 200 OK\r\n"
+             "Content-Type: text/event-stream\r\n"
+             "Transfer-Encoding: chunked\r\n"
+             "Connection: close\r\n\r\n"
+             "%zx\r\n%s\r\n"
+             "%zx\r\n%s\r\n"
+             "0\r\n\r\n",
+             strlen(c1), c1, strlen(c2), c2);
+
+    struct mock_server srv;
+    mock_start_raw(&srv, raw);
+
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%d/v1", srv.port);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "stream-key");
+    snprintf(cfg.model, sizeof(cfg.model), "mock");
+
+    mg_log_set(MG_LL_ERROR);
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+    struct provider *p = provider_create_openai(&mgr, &cfg);
+    TEST_ASSERT(p != NULL);
+
+    cJSON *messages = make_messages();
+    struct stream_state st;
+    memset(&st, 0, sizeof(st));
+    TEST_ASSERT(provider_chat_stream_async(p, messages, NULL, on_stream_delta, on_stream_done, &st) == 0);
+    double deadline = now_ms() + 3000;
+    while (!st.done && now_ms() < deadline) mg_mgr_poll(&mgr, 10);
+    TEST_ASSERT(st.done == 1);
+    TEST_ASSERT(st.result.error == NULL);
+    TEST_ASSERT(st.delta_calls == 2);
+    TEST_ASSERT(strcmp(st.acc, "Hello!") == 0);
+    TEST_ASSERT(st.result.message != NULL);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(st.result.message, "content")),
+                       "Hello!") == 0);
+    cJSON_Delete(st.result.message);
+    mock_finish(&srv);
+    provider_destroy(p);
+    mg_mgr_free(&mgr);
+
+    /* 2. SSE streaming tool_calls accumulation */
+    const char *t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"text_stats\",\"arguments\":\"{\\\"text\\\":\"}}]}}]}\n\n";
+    const char *t2 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"hi\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n";
+    snprintf(raw, sizeof(raw),
+             "HTTP/1.1 200 OK\r\n"
+             "Content-Type: text/event-stream\r\n"
+             "Transfer-Encoding: chunked\r\n"
+             "Connection: close\r\n\r\n"
+             "%zx\r\n%s\r\n"
+             "%zx\r\n%s\r\n"
+             "0\r\n\r\n",
+             strlen(t1), t1, strlen(t2), t2);
+    mock_start_raw(&srv, raw);
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%d/v1", srv.port);
+    mg_mgr_init(&mgr);
+    p = provider_create_openai(&mgr, &cfg);
+    memset(&st, 0, sizeof(st));
+    TEST_ASSERT(provider_chat_stream_async(p, messages, NULL, on_stream_delta, on_stream_done, &st) == 0);
+    deadline = now_ms() + 3000;
+    while (!st.done && now_ms() < deadline) mg_mgr_poll(&mgr, 10);
+    TEST_ASSERT(st.done == 1);
+    TEST_ASSERT(st.result.error == NULL);
+    TEST_ASSERT(st.delta_calls == 0);
+    cJSON *tcs = cJSON_GetObjectItemCaseSensitive(st.result.message, "tool_calls");
+    TEST_ASSERT(cJSON_IsArray(tcs) && cJSON_GetArraySize(tcs) == 1);
+    cJSON *tc0 = cJSON_GetArrayItem(tcs, 0);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(tc0, "id")), "call_s1") == 0);
+    cJSON *fn = cJSON_GetObjectItemCaseSensitive(tc0, "function");
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(fn, "name")), "text_stats") == 0);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(fn, "arguments")), "{\"text\":\"hi\"}") == 0);
+    cJSON_Delete(st.result.message);
+    cJSON_Delete(messages);
+    mock_finish(&srv);
+    provider_destroy(p);
+    mg_mgr_free(&mgr);
+}
+
 int main(void) {
     test_url_and_build_request();
     test_parse_response();
@@ -421,6 +553,7 @@ int main(void) {
     test_tls_time_init();
     test_max_recv_cap_and_truncation();
     test_generic_provider_vtable();
+    test_sse_streaming_text_and_tool_calls();
     printf("test_openai: OK\n");
     return 0;
 }

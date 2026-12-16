@@ -23,6 +23,7 @@ struct tui_channel {
     size_t line_len;
     int discarding;
     int eof_notified;
+    int streaming;
     int started;
     int stopped;
 };
@@ -235,9 +236,34 @@ static void tui_destroy(struct channel *ch) {
 static int tui_send(struct channel *ch, const char *text, int is_error) {
     struct tui_channel *t = (struct tui_channel *)ch->ctx;
     if (!t || t->stopped) return -1;
+    if (t->streaming) {
+        fputc('\n', stdout);
+        t->streaming = 0;
+    }
     fprintf(stdout, "%s> %s\n", is_error ? "error" : "assistant", text ? text : "");
     fflush(stdout);
     return 0;
+}
+
+static int tui_send_delta(struct channel *ch, const char *delta, size_t len) {
+    struct tui_channel *t = (struct tui_channel *)ch->ctx;
+    if (!t || t->stopped) return -1;
+    if (!delta || len == 0) return 0;
+    if (!t->streaming) {
+        fputs("assistant> ", stdout);
+        t->streaming = 1;
+    }
+    fwrite(delta, 1, len, stdout);
+    fflush(stdout);
+    return 0;
+}
+
+static void tui_send_end(struct channel *ch) {
+    struct tui_channel *t = (struct tui_channel *)ch->ctx;
+    if (!t || t->stopped || !t->streaming) return;
+    fputc('\n', stdout);
+    fflush(stdout);
+    t->streaming = 0;
 }
 
 static void tui_prompt_op(struct channel *ch) {
@@ -251,6 +277,8 @@ static const struct channel_ops s_tui_ops = {
     .stop = tui_stop,
     .destroy = tui_destroy,
     .send = tui_send,
+    .send_delta = tui_send_delta,
+    .send_end = tui_send_end,
     .prompt = tui_prompt_op,
 };
 

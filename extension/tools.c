@@ -239,6 +239,26 @@ size_t tools_count(const struct tool_registry *reg) {
     return reg ? reg->count : 0;
 }
 
+char *tools_format_list(const struct tool_registry *reg) {
+    size_t count = reg ? reg->count : 0;
+    size_t cap = 64;
+    for (size_t i = 0; i < count; i++) {
+        cap += strlen(reg->entries[i].name) + strlen(reg->entries[i].description) + 8;
+    }
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    size_t len = (size_t)snprintf(out, cap, "Tools (%zu):", count);
+    if (count == 0) {
+        snprintf(out + len, cap - len, " none");
+        return out;
+    }
+    for (size_t i = 0; i < count; i++) {
+        len += (size_t)snprintf(out + len, cap - len, "\n- %s: %s",
+                                reg->entries[i].name, reg->entries[i].description);
+    }
+    return out;
+}
+
 int tools_has(const struct tool_registry *reg, const char *name) {
     return find_entry(reg, name) != NULL;
 }

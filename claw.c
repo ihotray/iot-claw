@@ -129,8 +129,12 @@ int claw_init(void **priv, void *opts) {
     if (o->workspace && o->workspace[0]) {
         snprintf(p->cfg.workspace, sizeof(p->cfg.workspace), "%s", o->workspace);
     }
-    if (o->session && o->session[0]) {
-        snprintf(p->cfg.tui.session, sizeof(p->cfg.tui.session), "%s", o->session);
+    if (o->tui_mode) {
+        p->cfg.tui.enabled = 1;
+        p->cfg.mqtt.enabled = 0;
+        p->cfg.wechat.enabled = 0;
+    } else {
+        p->cfg.tui.enabled = 0;
     }
     if (p->cfg.shell.cwd[0] == '\0') {
         snprintf(p->cfg.shell.cwd, sizeof(p->cfg.shell.cwd), "%s", p->cfg.workspace);

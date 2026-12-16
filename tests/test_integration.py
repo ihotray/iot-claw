@@ -5,6 +5,8 @@ import json
 import os
 import select
 import shutil
+import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -69,6 +71,20 @@ class MockOpenAIServer:
                 if delay:
                     time.sleep(delay)
                 status = spec.get("status", 200)
+                sse_chunks = spec.get("sse_chunks")
+                if sse_chunks is not None:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    for chunk in sse_chunks:
+                        data = chunk.encode("utf-8")
+                        self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
                 body = spec.get("body", server.default_spec["body"])
                 if isinstance(body, (dict, list)):
                     payload = json.dumps(body).encode("utf-8")
@@ -236,7 +252,7 @@ def deep_merge(base, extra):
 
 
 class ClawSession:
-    def __init__(self, workspace, api_base, overrides=None, env=None, session="test"):
+    def __init__(self, workspace, api_base, overrides=None, env=None, session="test", tui_mode=True):
         self.workspace = workspace
         self.session = session
         self._tmpdir = tempfile.mkdtemp(prefix="iot-claw-cfg-")
@@ -265,8 +281,11 @@ class ClawSession:
         child_env["no_proxy"] = "127.0.0.1,localhost"
         if env:
             child_env.update(env)
+        cmd = [CLAW_BIN, "-c", self._cfg_path, "-w", workspace]
+        if tui_mode:
+            cmd.append("-t")
         self.proc = subprocess.Popen(
-            [CLAW_BIN, "-c", self._cfg_path, "-w", workspace, "-s", session],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -345,6 +364,13 @@ class ClawSession:
             rest += chunk
         return code, (self._buf + rest).decode(errors="replace")
 
+    def terminate(self, timeout=3.0):
+        try:
+            self.proc.send_signal(signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        return self.wait_and_read(timeout=timeout)
+
     def close(self):
         if self.proc.poll() is None:
             self.proc.kill()
@@ -379,16 +405,18 @@ class IntegrationTests(unittest.TestCase):
         self.server.stop()
         shutil.rmtree(self.workspace, ignore_errors=True)
 
-    def start_session(self, overrides=None, env=None, session="test", api_base=None):
+    def start_session(self, overrides=None, env=None, session="test", api_base=None, tui_mode=True):
         cw = ClawSession(
             self.workspace,
             api_base or self.server.api_base,
             overrides=overrides,
             env=env,
             session=session,
+            tui_mode=tui_mode,
         )
         self.addCleanup(cw.close)
-        cw.read_prompt()
+        if tui_mode:
+            cw.read_prompt()
         return cw
 
     def test_plain_chat_and_commands(self):
@@ -411,6 +439,27 @@ class IntegrationTests(unittest.TestCase):
         out = cw.read_prompt()
         self.assertIn("/clear", out)
         self.assertIn("/exit", out)
+        self.assertIn("/skills", out)
+        self.assertIn("/tools", out)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_skills_and_tools_commands(self):
+        copy_repo_path("workspace/skills/weather/SKILL.md", self.workspace)
+        copy_repo_path("workspace/tools/text_stats.lua", self.workspace)
+        cw = self.start_session(session="listcmds")
+        cw.send("/skills")
+        out = cw.read_prompt()
+        self.assertIn("Skills (1):", out)
+        self.assertIn("weather", out)
+        self.assertIn("Get current weather and forecasts", out)
+        cw.send("/tools")
+        out = cw.read_prompt()
+        self.assertIn("Tools (2):", out)
+        self.assertIn("- shell:", out)
+        self.assertIn("- text_stats: Count words and characters", out)
+        self.assertEqual(self.server.request_count(), 0)
         cw.send("/exit")
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
@@ -823,10 +872,18 @@ class IntegrationTests(unittest.TestCase):
                                         json.dumps({"prompt": "json prompt", "reply_topic": "custom/reply"}),
                                     )
                                 )
+                            elif len(received) == 2:
+                                conn.sendall(build_publish("iot-claw/request", "/help"))
+                            elif len(received) == 3:
+                                conn.sendall(build_publish("iot-claw/request", "/skills"))
+                            elif len(received) == 4:
+                                conn.sendall(build_publish("iot-claw/request", "/tools"))
+                            elif len(received) == 5:
+                                conn.sendall(build_publish("iot-claw/request", "/clear"))
                         elif ptype == 12:  # PINGREQ
                             ping_count[0] += 1
                             conn.sendall(bytes([0xD0, 0x00]))  # PINGRESP
-                        if len(received) >= 2 and ping_count[0] >= 1:
+                        if len(received) >= 6 and ping_count[0] >= 1:
                             break
             except Exception as e:
                 broker_err.append(e)
@@ -848,17 +905,28 @@ class IntegrationTests(unittest.TestCase):
                 }
             },
             session="tui-with-mqtt",
+            tui_mode=False,
         )
         t.join(timeout=8)
-        cw.send("/exit")
-        code, _ = cw.wait_and_read()
+        code, out = cw.terminate()
         self.assertEqual(code, 0)
+        self.assertNotIn("you> ", out)
         self.assertEqual(broker_err, [])
         self.assertGreaterEqual(ping_count[0], 1)
-        self.assertEqual(
-            received,
-            [("iot-claw/response", "mqtt-reply-1"), ("custom/reply", "mqtt-reply-2")],
-        )
+        self.assertEqual(received[:2], [("iot-claw/response", "mqtt-reply-1"), ("custom/reply", "mqtt-reply-2")])
+        self.assertEqual(received[2][0], "iot-claw/response")
+        self.assertIn("/help", received[2][1])
+        self.assertIn("/stop", received[2][1])
+        self.assertIn("/clear", received[2][1])
+        self.assertIn("/skills", received[2][1])
+        self.assertIn("/tools", received[2][1])
+        self.assertNotIn("/exit", received[2][1])
+        self.assertEqual(received[3][0], "iot-claw/response")
+        self.assertIn("Skills (0): none", received[3][1])
+        self.assertEqual(received[4][0], "iot-claw/response")
+        self.assertIn("Tools (1):", received[4][1])
+        self.assertIn("- shell:", received[4][1])
+        self.assertEqual(received[5], ("iot-claw/response", "history cleared"))
 
     def test_wechat_channel_roundtrip(self):
         wx_sent = []
@@ -934,11 +1002,12 @@ class IntegrationTests(unittest.TestCase):
             },
             env={"IOT_CLAW_WECHAT_TOKEN": "wx-secret-token"},
             session="tui-with-wx",
+            tui_mode=False,
         )
         self.assertTrue(wx_sent_event.wait(timeout=6))
-        cw.send("/exit")
-        code, _ = cw.wait_and_read()
+        code, out = cw.terminate()
         self.assertEqual(code, 0)
+        self.assertNotIn("you> ", out)
 
         self.assertEqual(len(wx_sent), 1)
         msg = wx_sent[0]["msg"]
@@ -1011,11 +1080,99 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("slow llm", hist)
         self.assertNotIn("slow tool", hist)
 
+    def test_tui_sse_streaming_and_tool_calls(self):
+        self.server.script(
+            [
+                {
+                    "status": 200,
+                    "sse_chunks": [
+                        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_s","type":"function","function":{"name":"text_stats","arguments":"{\\"text\\":"}}]}}]}\n\n',
+                        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"one two\\"}"}}]}}]}\n\n',
+                        "data: [DONE]\n\n",
+                    ],
+                },
+                {
+                    "status": 200,
+                    "sse_chunks": [
+                        'data: {"choices":[{"delta":{"role":"assistant","content":"Word count: "}}]}\n\n',
+                        'data: {"choices":[{"delta":{"content":"2"}}]}\n\n',
+                        "data: [DONE]\n\n",
+                    ],
+                },
+            ]
+        )
+        cw = self.start_session(session="ssetest")
+        cw.send("count words")
+        out = cw.read_prompt(timeout=6)
+        self.assertIn("assistant> Word count: 2\n", out)
+        self.assertEqual(self.server.request_count(), 2)
+        reqs = self.server.get_requests()
+        self.assertTrue(reqs[0]["json"].get("stream") is True)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_daemon_and_tui_mode_selection(self):
+        # Default daemon mode with no background channel enabled fails clearly without TUI prompt.
+        cw_fail = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="daemonfail",
+            tui_mode=False,
+        )
+        self.addCleanup(cw_fail.close)
+        code, out = cw_fail.wait_and_read(timeout=3)
+        self.assertNotEqual(code, 0)
+        self.assertIn("no channel enabled", out)
+        self.assertNotIn("you> ", out)
+
+        # TUI mode ignores enabled MQTT/WeChat channels (no connection attempt made).
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(0.5)
+        self.addCleanup(listener.close)
+        broker_port = listener.getsockname()[1]
+
+        self.server.script([text_response("tui-only")])
+        cw_tui = self.start_session(
+            overrides={
+                "mqtt": {
+                    "enabled": True,
+                    "url": f"mqtt://127.0.0.1:{broker_port}",
+                    "session": "should-not-start",
+                },
+                "wechat": {
+                    "enabled": True,
+                    "base_url": "http://127.0.0.1:1",
+                    "session": "should-not-start",
+                },
+            },
+            session="tui-only-session",
+            tui_mode=True,
+        )
+        cw_tui.send("hi")
+        out = cw_tui.read_prompt(timeout=5)
+        self.assertIn("assistant> tui-only", out)
+        accepted = False
+        try:
+            conn, _ = listener.accept()
+            conn.close()
+            accepted = True
+        except socket.timeout:
+            pass
+        self.assertFalse(accepted)
+        cw_tui.send("/exit")
+        code, _ = cw_tui.wait_and_read()
+        self.assertEqual(code, 0)
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)
-        for flag in ("-c", "-w", "-s", "-v"):
+        for flag in ("-c", "-w", "-t", "-v"):
             self.assertIn(flag, res.stdout + res.stderr)
+        self.assertNotIn("-s ", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

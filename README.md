@@ -25,7 +25,7 @@ channel/
   wechat.c/.h          微信 iLink Bot 通道（getupdates 长轮询 + sendmessage）
 utils/
   cJSON.c/.h           JSON 库
-  mongoose.c/.h        网络/事件/内置 TLS（MG_TLS_BUILTIN）
+  mongoose.c/.h        网络/事件/TLS（mbedTLS，MG_TLS_MBED）
   http_client.c/.h     异步 HTTP(S) 客户端
   fs_util.c/.h         目录创建工具
 workspace/
@@ -39,6 +39,7 @@ workspace/
 
 - C 编译器（GCC，gnu11）与 `make`
 - Lua 开发头文件和库（`-llua`，参考 iot-rpcd）
+- mbedTLS 开发库（`mbedtls` / `mbedx509` / `mbedcrypto`，Makefile 自动调用 `pkg-config` 获取头文件与链接参数；未安装 pkg-config 时回退 `-lmbedtls -lmbedx509 -lmbedcrypto`）
 - `curl`（天气 skill 执行查询用）
 
 ```bash
@@ -74,35 +75,37 @@ make test
 ```
 
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
-- `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）。
-- HTTPS 使用 mongoose 内置 TLS（`MG_TLS_BUILTIN`）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过证书校验（`skip_verification = true`），不依赖 OpenSSL 或系统 CA 文件。
+- `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。
+- HTTPS 使用 mongoose 的 mbedTLS 后端（`MG_TLS_MBED`）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖 OpenSSL 或系统 CA 文件）。
 - `workspace` 下包含 `skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史）。
 - `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪；磁盘 JSONL 保持追加式，`/clear` 才会清空。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON），回复发布到 `resp_topic` 或指定 `reply_topic`。
 - `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息，通过 `ilink/bot/sendmessage` 回复；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`。
-- 设置 `"tui_enabled": false` 时可无终端后台运行（仅启用 MQTT/微信通道）。
+- 运行模式由命令行决定：默认 daemon 模式不启动 TUI，只运行配置中启用的 MQTT/微信通道（若两者都未启用，会提示需启用后台通道或使用 `-t`）；传 `-t` 时只启动 TUI，自动关闭 MQTT/微信通道。配置中的 `tui.session`、`mqtt.session`、`wechat.session` 分别对应各通道会话文件。
 
 ### 命令行
 
 ```bash
-./iot-claw [-c config.json] [-w workspace] [-s session] [-v level] [-h]
+./iot-claw [-c config.json] [-w workspace] [-t] [-v level] [-h]
 ```
 
 - `-c PATH`：配置文件路径，默认 `./config.json`（不存在时使用默认值并从环境变量读取 Key）
 - `-w DIR`：覆盖 workspace 目录
-- `-s KEY`：覆盖会话 key，默认 `tui`
+- `-t`：进入交互式 TUI 模式（仅启动 TUI，不启动 MQTT/微信等后台通道）；不加 `-t` 时默认为 daemon 模式，不启动 TUI，仅运行配置中启用的后台通道
 - `-v LEVEL`：mongoose 日志级别（0..4）
 - `-h`：显示帮助
 
-## TUI 使用
+## 对话命令与 TUI 使用
 
-启动后显示 `you> ` 提示符，输入内容回车发送。命令：
+所有通道（TUI、MQTT、微信）统一支持以下斜杠命令：
 
 - `/help`：查看命令帮助
+- `/skills`：列出当前加载的技能名称与描述（不调用模型）
+- `/tools`：列出当前注册的工具名称与描述（不调用模型）
 - `/stop`：立即终止当前正在进行的对话轮次（丢弃本轮暂存与在途回调，不退出进程）
-- `/clear`：清空当前会话历史（内存与 JSONL）
-- `/exit`：立即退出程序（Ctrl-D/EOF 会在当前任务完成后退出）
+- `/clear`：清空当前通道会话历史（内存与 JSONL）
+- `/exit`（仅 TUI）：立即退出程序（Ctrl-D/EOF 会在当前任务完成后退出）
 
 同一个 channel 同时只执行一个任务；任务进行中再输入普通提示会收到 `error> busy: current task is still running` 并忽略该行。失败/超时的轮次整体丢弃，不会污染历史。
 
@@ -171,7 +174,7 @@ return {
 
 1. `cp config.example.json config.json`，设置 `model`、`api_base`，不要写入真实 Key。
 2. `export IOT_CLAW_API_KEY=sk-...`
-3. 构建并启动：`make && ./iot-claw -c config.json -w ./workspace`
+3. 构建并启动 TUI：`make && ./iot-claw -c config.json -w ./workspace -t`
 4. 在 `you> ` 后输入：`成都今天天气怎么样`
 5. 预期模型读取 `weather` 技能，通过 `shell` 工具执行 `curl` 访问 `wttr.in` 或 Open-Meteo，并返回包含匹配位置的天气结果；会话保存在 `workspace/sessions/tui.jsonl`。
 

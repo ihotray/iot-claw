@@ -9,6 +9,7 @@
 #include "utils/http_client.h"
 
 #define OPENAI_MAX_RESPONSE_BYTES (4 * 1024 * 1024)
+#define OPENAI_MAX_STREAM_TOOL_CALLS 64
 
 struct openai_provider {
     struct provider base;
@@ -19,10 +20,32 @@ struct openai_provider {
     int timeout_sec;
 };
 
+struct stream_tool_call {
+    int used;
+    char *id;
+    char *name;
+    char *args;
+    size_t args_len;
+    size_t args_cap;
+};
+
 struct provider_call {
     struct openai_provider *p;
+    provider_delta_fn on_delta;
     provider_done_fn done;
     void *userdata;
+
+    char *line_buf;
+    size_t line_len;
+    size_t line_cap;
+
+    char *content_buf;
+    size_t content_len;
+    size_t content_cap;
+
+    struct stream_tool_call *tool_calls;
+    size_t tool_call_cap;
+    int got_sse;
 };
 
 static char *error_dup(const char *fmt, ...) {
@@ -32,6 +55,36 @@ static char *error_dup(const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     return strdup(buf);
+}
+
+static int buf_append(char **buf, size_t *len, size_t *cap, const char *src, size_t n) {
+    if (n == 0) return 0;
+    size_t need = *len + n + 1;
+    if (need > *cap) {
+        size_t ncap = *cap ? *cap * 2 : 256;
+        while (ncap < need) ncap *= 2;
+        char *grown = (char *)realloc(*buf, ncap);
+        if (!grown) return -1;
+        *buf = grown;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+static void provider_call_free(struct provider_call *pc) {
+    if (!pc) return;
+    free(pc->line_buf);
+    free(pc->content_buf);
+    for (size_t i = 0; i < pc->tool_call_cap; i++) {
+        free(pc->tool_calls[i].id);
+        free(pc->tool_calls[i].name);
+        free(pc->tool_calls[i].args);
+    }
+    free(pc->tool_calls);
+    free(pc);
 }
 
 char *openai_chat_url(const char *api_base) {
@@ -121,6 +174,173 @@ struct provider_result openai_parse_response(int http_status, const char *body, 
     return res;
 }
 
+static struct stream_tool_call *ensure_tool_slot(struct provider_call *pc, size_t idx) {
+    if (idx >= OPENAI_MAX_STREAM_TOOL_CALLS) return NULL;
+    if (idx >= pc->tool_call_cap) {
+        size_t ncap = idx + 1;
+        struct stream_tool_call *grown = (struct stream_tool_call *)realloc(
+            pc->tool_calls, ncap * sizeof(*pc->tool_calls));
+        if (!grown) return NULL;
+        memset(grown + pc->tool_call_cap, 0, (ncap - pc->tool_call_cap) * sizeof(*grown));
+        pc->tool_calls = grown;
+        pc->tool_call_cap = ncap;
+    }
+    pc->tool_calls[idx].used = 1;
+    return &pc->tool_calls[idx];
+}
+
+static void handle_sse_tool_calls(struct provider_call *pc, const cJSON *tcs) {
+    const cJSON *tc = NULL;
+    cJSON_ArrayForEach(tc, tcs) {
+        if (!cJSON_IsObject(tc)) continue;
+        const cJSON *idx_j = cJSON_GetObjectItemCaseSensitive(tc, "index");
+        size_t idx = (cJSON_IsNumber(idx_j) && cJSON_GetNumberValue(idx_j) >= 0)
+                         ? (size_t)cJSON_GetNumberValue(idx_j)
+                         : 0;
+        struct stream_tool_call *slot = ensure_tool_slot(pc, idx);
+        if (!slot) continue;
+
+        const cJSON *id = cJSON_GetObjectItemCaseSensitive(tc, "id");
+        if (cJSON_IsString(id) && id->valuestring && id->valuestring[0]) {
+            free(slot->id);
+            slot->id = strdup(id->valuestring);
+        }
+        const cJSON *fn = cJSON_GetObjectItemCaseSensitive(tc, "function");
+        if (cJSON_IsObject(fn)) {
+            const cJSON *name = cJSON_GetObjectItemCaseSensitive(fn, "name");
+            if (cJSON_IsString(name) && name->valuestring && name->valuestring[0]) {
+                size_t cur = slot->name ? strlen(slot->name) : 0;
+                size_t add = strlen(name->valuestring);
+                char *grown = (char *)realloc(slot->name, cur + add + 1);
+                if (grown) {
+                    memcpy(grown + cur, name->valuestring, add + 1);
+                    slot->name = grown;
+                }
+            }
+            const cJSON *args = cJSON_GetObjectItemCaseSensitive(fn, "arguments");
+            if (cJSON_IsString(args) && args->valuestring && args->valuestring[0]) {
+                (void)buf_append(&slot->args, &slot->args_len, &slot->args_cap,
+                                 args->valuestring, strlen(args->valuestring));
+            }
+        }
+    }
+}
+
+static void process_sse_line(struct provider_call *pc, const char *line, size_t len) {
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n')) len--;
+    if (len < 5 || strncmp(line, "data:", 5) != 0) return;
+
+    const char *p = line + 5;
+    size_t plen = len - 5;
+    while (plen > 0 && *p == ' ') {
+        p++;
+        plen--;
+    }
+    if (plen == 0) return;
+    pc->got_sse = 1;
+    if (plen == 6 && strncmp(p, "[DONE]", 6) == 0) return;
+
+    cJSON *root = cJSON_ParseWithLength(p, plen);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return;
+    }
+    cJSON *choices = cJSON_GetObjectItemCaseSensitive(root, "choices");
+    cJSON *choice0 = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
+    cJSON *delta = choice0 ? cJSON_GetObjectItemCaseSensitive(choice0, "delta") : NULL;
+    if (cJSON_IsObject(delta)) {
+        cJSON *content = cJSON_GetObjectItemCaseSensitive(delta, "content");
+        if (cJSON_IsString(content) && content->valuestring && content->valuestring[0]) {
+            size_t clen = strlen(content->valuestring);
+            (void)buf_append(&pc->content_buf, &pc->content_len, &pc->content_cap,
+                             content->valuestring, clen);
+            if (pc->on_delta) pc->on_delta(pc->userdata, content->valuestring, clen);
+        }
+        cJSON *tcs = cJSON_GetObjectItemCaseSensitive(delta, "tool_calls");
+        if (cJSON_IsArray(tcs)) {
+            handle_sse_tool_calls(pc, tcs);
+        }
+    }
+    cJSON_Delete(root);
+}
+
+static void on_http_chunk(void *userdata, const char *data, size_t len) {
+    struct provider_call *pc = (struct provider_call *)userdata;
+    if (!pc || !data || len == 0) return;
+
+    const char *p = data;
+    size_t rem = len;
+    while (rem > 0) {
+        const char *nl = (const char *)memchr(p, '\n', rem);
+        if (!nl) {
+            (void)buf_append(&pc->line_buf, &pc->line_len, &pc->line_cap, p, rem);
+            break;
+        }
+        size_t part = (size_t)(nl - p);
+        if (pc->line_len > 0) {
+            if (buf_append(&pc->line_buf, &pc->line_len, &pc->line_cap, p, part) == 0) {
+                process_sse_line(pc, pc->line_buf, pc->line_len);
+            }
+            pc->line_len = 0;
+        } else {
+            process_sse_line(pc, p, part);
+        }
+        p = nl + 1;
+        rem -= part + 1;
+    }
+}
+
+static struct provider_result build_stream_result(struct provider_call *pc) {
+    struct provider_result res;
+    memset(&res, 0, sizeof(res));
+
+    if (pc->line_len > 0) {
+        process_sse_line(pc, pc->line_buf, pc->line_len);
+        pc->line_len = 0;
+    }
+
+    int has_tools = 0;
+    for (size_t i = 0; i < pc->tool_call_cap; i++) {
+        if (pc->tool_calls[i].used) {
+            has_tools = 1;
+            break;
+        }
+    }
+    if (!pc->got_sse || (pc->content_len == 0 && !has_tools)) {
+        res.error = strdup("missing assistant content");
+        return res;
+    }
+
+    cJSON *msg = cJSON_CreateObject();
+    if (!msg) {
+        res.error = strdup("out of memory");
+        return res;
+    }
+    cJSON_AddStringToObject(msg, "role", "assistant");
+    if (pc->content_len > 0) {
+        cJSON_AddStringToObject(msg, "content", pc->content_buf);
+    } else {
+        cJSON_AddNullToObject(msg, "content");
+    }
+    if (has_tools) {
+        cJSON *arr = cJSON_AddArrayToObject(msg, "tool_calls");
+        for (size_t i = 0; i < pc->tool_call_cap; i++) {
+            if (!pc->tool_calls[i].used) continue;
+            cJSON *item = cJSON_CreateObject();
+            char fallback[32];
+            snprintf(fallback, sizeof(fallback), "call_%zu", i + 1);
+            cJSON_AddStringToObject(item, "id", pc->tool_calls[i].id ? pc->tool_calls[i].id : fallback);
+            cJSON_AddStringToObject(item, "type", "function");
+            cJSON *fn = cJSON_AddObjectToObject(item, "function");
+            cJSON_AddStringToObject(fn, "name", pc->tool_calls[i].name ? pc->tool_calls[i].name : "");
+            cJSON_AddStringToObject(fn, "arguments", pc->tool_calls[i].args ? pc->tool_calls[i].args : "{}");
+            cJSON_AddItemToArray(arr, item);
+        }
+    }
+    res.message = msg;
+    return res;
+}
+
 static void on_http_done(void *userdata, const struct http_response *resp) {
     struct provider_call *pc = (struct provider_call *)userdata;
     struct provider_result res;
@@ -129,6 +349,8 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
         res.error = strdup("http request failed");
     } else if (resp->error) {
         res.error = secret_redact_dup(pc->p->api_key, resp->error);
+    } else if (resp->streamed) {
+        res = build_stream_result(pc);
     } else {
         res = openai_parse_response(resp->status, resp->body, resp->body_len);
         if (res.error) {
@@ -138,7 +360,7 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
         }
     }
     pc->done(pc->userdata, res);
-    free(pc);
+    provider_call_free(pc);
 }
 
 static int deliver_error(provider_done_fn done, void *userdata, const char *msg) {
@@ -150,30 +372,34 @@ static int deliver_error(provider_done_fn done, void *userdata, const char *msg)
     return 0;
 }
 
-static int openai_chat_op(struct provider *base, const cJSON *messages, const cJSON *tools,
-                          provider_done_fn done, void *userdata) {
-    struct openai_provider *p = (struct openai_provider *)base->ctx;
+static int openai_send_request(struct openai_provider *p, const cJSON *messages, const cJSON *tools,
+                               provider_delta_fn on_delta, provider_done_fn done, void *userdata) {
     if (!p || !messages || !done) return -1;
 
     cJSON *req = openai_build_request(p->model, messages, tools);
     if (!req) return deliver_error(done, userdata, "failed to build request");
+    if (on_delta) cJSON_AddTrueToObject(req, "stream");
     char *body = cJSON_PrintUnformatted(req);
     cJSON_Delete(req);
     if (!body) return deliver_error(done, userdata, "out of memory");
 
-    size_t hlen = 128 + strlen(p->api_key ? p->api_key : "");
+    size_t hlen = 160 + strlen(p->api_key ? p->api_key : "");
     char *headers = (char *)malloc(hlen);
     struct provider_call *pc = (struct provider_call *)calloc(1, sizeof(*pc));
     if (!headers || !pc) {
         free(body);
         free(headers);
-        free(pc);
+        provider_call_free(pc);
         return deliver_error(done, userdata, "out of memory");
     }
     snprintf(headers, hlen,
-             "Content-Type: application/json\r\nAuthorization: Bearer %s\r\n",
+             "Content-Type: application/json\r\n"
+             "%s"
+             "Authorization: Bearer %s\r\n",
+             on_delta ? "Accept: text/event-stream\r\n" : "",
              p->api_key ? p->api_key : "");
     pc->p = p;
+    pc->on_delta = on_delta;
     pc->done = done;
     pc->userdata = userdata;
 
@@ -186,15 +412,28 @@ static int openai_chat_op(struct provider *base, const cJSON *messages, const cJ
     hreq.body_len = strlen(body);
     hreq.timeout_sec = p->timeout_sec;
     hreq.max_response_bytes = OPENAI_MAX_RESPONSE_BYTES;
+    hreq.on_chunk = on_delta ? on_http_chunk : NULL;
 
     int rc = http_request_async(p->mgr, &hreq, on_http_done, pc);
     free(body);
     free(headers);
     if (rc != 0) {
-        free(pc);
+        provider_call_free(pc);
         return deliver_error(done, userdata, "failed to start HTTP request");
     }
     return 0;
+}
+
+static int openai_chat_op(struct provider *base, const cJSON *messages, const cJSON *tools,
+                          provider_done_fn done, void *userdata) {
+    struct openai_provider *p = (struct openai_provider *)base->ctx;
+    return openai_send_request(p, messages, tools, NULL, done, userdata);
+}
+
+static int openai_chat_stream_op(struct provider *base, const cJSON *messages, const cJSON *tools,
+                                 provider_delta_fn on_delta, provider_done_fn done, void *userdata) {
+    struct openai_provider *p = (struct openai_provider *)base->ctx;
+    return openai_send_request(p, messages, tools, on_delta, done, userdata);
 }
 
 static void openai_destroy_op(struct provider *base) {
@@ -209,6 +448,7 @@ static void openai_destroy_op(struct provider *base) {
 static const struct provider_ops s_openai_ops = {
     .name = "openai",
     .chat_async = openai_chat_op,
+    .chat_stream_async = openai_chat_stream_op,
     .destroy = openai_destroy_op,
 };
 

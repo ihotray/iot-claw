@@ -1,5 +1,6 @@
 #include "utils/http_client.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,10 +17,18 @@ struct http_ctx {
     size_t body_len;
     int timeout_sec;
     size_t max_response_bytes;
+    http_chunk_fn on_chunk;
     http_done_fn done;
     void *userdata;
     uint64_t deadline;
     int request_sent;
+    int streaming;
+    int stream_status;
+    int is_chunked;
+    int chunk_done;
+    size_t chunk_remaining;
+    int chunk_expect_crlf;
+    size_t stream_bytes;
     int completed;
     char *pending_error;
 };
@@ -46,9 +55,34 @@ static void complete_error(struct http_ctx *ctx, const char *msg) {
     if (!err) err = strdup("out of memory");
     struct http_response resp;
     memset(&resp, 0, sizeof(resp));
+    resp.streamed = ctx->streaming;
     resp.error = err;
     deliver(ctx, &resp);
     free(err);
+}
+
+static void complete_stream_ok(struct http_ctx *ctx) {
+    if (ctx->completed) return;
+    struct http_response resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.status = ctx->stream_status;
+    resp.body = "";
+    resp.body_len = 0;
+    resp.streamed = 1;
+    deliver(ctx, &resp);
+}
+
+static int str_contains_ci(struct mg_str hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || hay.len < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hay.len; i++) {
+        size_t j = 0;
+        while (j < nlen && tolower((unsigned char)hay.buf[i + j]) == tolower((unsigned char)needle[j])) {
+            j++;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
 }
 
 static void format_host_header(const struct http_ctx *ctx, struct mg_connection *c,
@@ -90,6 +124,77 @@ static void set_pending_error(struct mg_connection *c, struct http_ctx *ctx, con
     c->is_closing = 1;
 }
 
+static void emit_stream_bytes(struct mg_connection *c, struct http_ctx *ctx,
+                              const char *data, size_t len) {
+    if (len == 0 || ctx->completed) return;
+    if (ctx->stream_bytes + len > ctx->max_response_bytes) {
+        set_pending_error(c, ctx, "stream response exceeded max size");
+        return;
+    }
+    ctx->stream_bytes += len;
+    ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
+    if (ctx->on_chunk) ctx->on_chunk(ctx->userdata, data, len);
+}
+
+static void drain_chunked_stream(struct mg_connection *c, struct http_ctx *ctx) {
+    while (c->recv.len > 0 && !ctx->completed && !ctx->chunk_done) {
+        if (ctx->chunk_expect_crlf) {
+            if (c->recv.len < 2) return;
+            mg_iobuf_del(&c->recv, 0, 2);
+            ctx->chunk_expect_crlf = 0;
+            continue;
+        }
+        if (ctx->chunk_remaining > 0) {
+            size_t take = c->recv.len < ctx->chunk_remaining ? c->recv.len : ctx->chunk_remaining;
+            emit_stream_bytes(c, ctx, (const char *)c->recv.buf, take);
+            mg_iobuf_del(&c->recv, 0, take);
+            ctx->chunk_remaining -= take;
+            if (ctx->chunk_remaining == 0) ctx->chunk_expect_crlf = 1;
+            continue;
+        }
+        const char *buf = (const char *)c->recv.buf;
+        const char *crlf = NULL;
+        for (size_t i = 0; i + 1 < c->recv.len; i++) {
+            if (buf[i] == '\r' && buf[i + 1] == '\n') {
+                crlf = buf + i;
+                break;
+            }
+        }
+        if (!crlf) return;
+        size_t line_len = (size_t)(crlf - buf);
+        char hex[32];
+        size_t copy = line_len < sizeof(hex) - 1 ? line_len : sizeof(hex) - 1;
+        memcpy(hex, buf, copy);
+        hex[copy] = '\0';
+        char *semi = strchr(hex, ';');
+        if (semi) *semi = '\0';
+        char *endp = NULL;
+        unsigned long chunk_size = strtoul(hex, &endp, 16);
+        if (endp == hex) {
+            set_pending_error(c, ctx, "invalid chunked encoding");
+            return;
+        }
+        mg_iobuf_del(&c->recv, 0, line_len + 2);
+        if (chunk_size == 0) {
+            ctx->chunk_done = 1;
+            complete_stream_ok(ctx);
+            c->is_closing = 1;
+            return;
+        }
+        ctx->chunk_remaining = (size_t)chunk_size;
+    }
+}
+
+static void drain_stream(struct mg_connection *c, struct http_ctx *ctx) {
+    if (!ctx->streaming || ctx->completed) return;
+    if (ctx->is_chunked) {
+        drain_chunked_stream(c, ctx);
+    } else if (c->recv.len > 0) {
+        emit_stream_bytes(c, ctx, (const char *)c->recv.buf, c->recv.len);
+        mg_iobuf_del(&c->recv, 0, c->recv.len);
+    }
+}
+
 static void http_ev_connect_cb(struct mg_connection *c, struct http_ctx *ctx) {
     if (!c->is_tls) {
         send_request(c, ctx);
@@ -106,8 +211,31 @@ static void http_ev_tls_hs_cb(struct mg_connection *c, struct http_ctx *ctx) {
     send_request(c, ctx);
 }
 
+static void http_ev_http_hdrs_cb(struct mg_connection *c, struct http_ctx *ctx, void *ev_data) {
+    if (!ctx->on_chunk || ctx->streaming || ctx->completed) return;
+    struct mg_http_message *hm = (struct mg_http_message *)ev_data;
+    int status = mg_http_status(hm);
+    if (status < 200 || status >= 300) return;
+    struct mg_str *ct = mg_http_get_header(hm, "Content-Type");
+    if (!ct || !str_contains_ci(*ct, "text/event-stream")) return;
+
+    struct mg_str *te = mg_http_get_header(hm, "Transfer-Encoding");
+    ctx->streaming = 1;
+    ctx->stream_status = status;
+    ctx->is_chunked = (te && str_contains_ci(*te, "chunked")) ? 1 : 0;
+    ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
+
+    /* Removing the HTTP headers from c->recv detaches mongoose's buffered HTTP handler. */
+    mg_iobuf_del(&c->recv, 0, hm->head.len);
+    drain_stream(c, ctx);
+}
+
+static void http_ev_read_cb(struct mg_connection *c, struct http_ctx *ctx) {
+    if (ctx->streaming) drain_stream(c, ctx);
+}
+
 static void http_ev_http_msg_cb(struct mg_connection *c, struct http_ctx *ctx, void *ev_data) {
-    if (ctx->completed) return;
+    if (ctx->completed || ctx->streaming) return;
     struct mg_http_message *hm = (struct mg_http_message *)ev_data;
     size_t copy_len = hm->body.len;
     int truncated = 0;
@@ -148,7 +276,16 @@ static void http_ev_poll_cb(struct mg_connection *c, struct http_ctx *ctx) {
 }
 
 static void http_ev_close_cb(struct mg_connection *c, struct http_ctx *ctx) {
-    if (!ctx->completed) {
+    if (ctx->streaming && !ctx->completed) {
+        drain_stream(c, ctx);
+        if (!ctx->completed) {
+            if (ctx->pending_error) {
+                complete_error(ctx, ctx->pending_error);
+            } else {
+                complete_stream_ok(ctx);
+            }
+        }
+    } else if (!ctx->completed) {
         complete_error(ctx, ctx->pending_error ? ctx->pending_error : "connection closed before response");
     }
     c->fn_data = NULL;
@@ -165,6 +302,12 @@ static void http_cb(struct mg_connection *c, int ev, void *ev_data) {
             break;
         case MG_EV_TLS_HS:
             http_ev_tls_hs_cb(c, ctx);
+            break;
+        case MG_EV_HTTP_HDRS:
+            http_ev_http_hdrs_cb(c, ctx, ev_data);
+            break;
+        case MG_EV_READ:
+            http_ev_read_cb(c, ctx);
             break;
         case MG_EV_HTTP_MSG:
             http_ev_http_msg_cb(c, ctx, ev_data);
@@ -210,6 +353,7 @@ static struct http_ctx *http_ctx_create(const struct http_request *req, http_don
     }
     ctx->timeout_sec = req->timeout_sec > 0 ? req->timeout_sec : HTTP_DEFAULT_TIMEOUT;
     ctx->max_response_bytes = req->max_response_bytes > 0 ? req->max_response_bytes : HTTP_DEFAULT_MAX_RESPONSE;
+    ctx->on_chunk = req->on_chunk;
     ctx->done = done;
     ctx->userdata = userdata;
     ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;

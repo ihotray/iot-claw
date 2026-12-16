@@ -5,6 +5,8 @@
 
 #include "utils/mongoose.h"
 
+typedef void (*http_chunk_fn)(void *userdata, const char *data, size_t len);
+
 struct http_request {
     const char *method;
     const char *url;
@@ -13,6 +15,7 @@ struct http_request {
     size_t body_len;
     int timeout_sec;
     size_t max_response_bytes;
+    http_chunk_fn on_chunk; /* optional: enables incremental delivery for text/event-stream */
 };
 
 struct http_response {
@@ -20,6 +23,7 @@ struct http_response {
     char *body;
     size_t body_len;
     int truncated;
+    int streamed;
     char *error;
 };
 

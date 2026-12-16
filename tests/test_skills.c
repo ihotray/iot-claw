@@ -93,6 +93,32 @@ static void test_empty_and_truncation(void) {
     test_remove_tree(ws);
 }
 
+static void test_list_text(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct skills *sk = skills_load(ws);
+    TEST_ASSERT(sk != NULL);
+    char *text = skills_format_list(sk);
+    TEST_ASSERT(text != NULL);
+    TEST_ASSERT(strcmp(text, "Skills (0): none") == 0);
+    free(text);
+    skills_destroy(sk);
+
+    write_skill(ws, "zebra", "---\nname: zebra\ndescription: Last skill\n---\nBody\n");
+    write_skill(ws, "alpha", "---\nname: alpha\ndescription: First skill\n---\nBody\n");
+    sk = skills_load(ws);
+    TEST_ASSERT(sk != NULL);
+    text = skills_format_list(sk);
+    TEST_ASSERT(text != NULL);
+    TEST_ASSERT(strstr(text, "Skills (2):\n") != NULL);
+    TEST_ASSERT(strstr(text, "- alpha: First skill") != NULL);
+    TEST_ASSERT(strstr(text, "- zebra: Last skill") != NULL);
+    TEST_ASSERT(strstr(text, "- alpha: First skill") < strstr(text, "- zebra: Last skill"));
+    free(text);
+    skills_destroy(sk);
+    test_remove_tree(ws);
+}
+
 static void test_repo_weather_skill(void) {
     FILE *f = fopen("workspace/skills/weather/SKILL.md", "rb");
     TEST_ASSERT(f != NULL);
@@ -116,6 +142,7 @@ int main(void) {
     test_frontmatter_parse();
     test_no_frontmatter_fallback_and_sorting();
     test_empty_and_truncation();
+    test_list_text();
     test_repo_weather_skill();
     printf("test_skills: OK\n");
     return 0;

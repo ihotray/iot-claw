@@ -20,6 +20,8 @@ struct channel_ops {
     void (*stop)(struct channel *ch);
     void (*destroy)(struct channel *ch);
     int (*send)(struct channel *ch, const char *text, int is_error);
+    int (*send_delta)(struct channel *ch, const char *delta, size_t len);
+    void (*send_end)(struct channel *ch);
     void (*prompt)(struct channel *ch);
 };
 
@@ -34,6 +36,9 @@ int channel_start(struct channel *ch);
 void channel_stop(struct channel *ch);
 void channel_destroy(struct channel *ch);
 int channel_send(struct channel *ch, const char *text, int is_error);
+int channel_supports_stream(const struct channel *ch);
+int channel_send_delta(struct channel *ch, const char *delta, size_t len);
+void channel_send_end(struct channel *ch);
 void channel_prompt(struct channel *ch);
 
 #endif

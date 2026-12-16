@@ -11,7 +11,7 @@ static void print_usage(FILE *out, const char *prog, const struct claw_option *d
             "Usage: %s [OPTIONS]\n"
             "  -c PATH   - config file, default: '%s'\n"
             "  -w DIR    - workspace directory, default: './workspace' or config value\n"
-            "  -s KEY    - session key, default: 'tui' or config value\n"
+            "  -t        - interactive TUI mode only (default: daemon mode)\n"
             "  -v LEVEL  - debug level, 0..4, default: %d\n"
             "  -h        - show this help\n",
             prog, defaults->config_path ? defaults->config_path : "./config.json",
@@ -34,9 +34,8 @@ static void parse_args(int argc, char *argv[], struct claw_option *opts) {
         } else if (strcmp(argv[i], "-w") == 0) {
             if (++i >= argc) usage(argv[0], opts);
             opts->workspace = argv[i];
-        } else if (strcmp(argv[i], "-s") == 0) {
-            if (++i >= argc) usage(argv[0], opts);
-            opts->session = argv[i];
+        } else if (strcmp(argv[i], "-t") == 0) {
+            opts->tui_mode = 1;
         } else if (strcmp(argv[i], "-v") == 0) {
             if (++i >= argc) usage(argv[0], opts);
             opts->debug_level = atoi(argv[i]);
@@ -50,13 +49,13 @@ int main(int argc, char *argv[]) {
     struct claw_option opts = {
         .config_path = "./config.json",
         .workspace = NULL,
-        .session = NULL,
+        .tui_mode = 0,
         .debug_level = MG_LL_INFO,
     };
 
     parse_args(argc, argv, &opts);
 
-    MG_INFO(("iot-claw version : v%s", MG_VERSION));
+    MG_INFO(("iot-claw version : v%s", "0.1.0"));
     claw_main(&opts);
 
     return 0;

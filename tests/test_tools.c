@@ -54,6 +54,43 @@ static cJSON *find_function(cJSON *schema, const char *name) {
     return NULL;
 }
 
+static void test_list_text(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct tool_registry *empty = tools_registry_create();
+    TEST_ASSERT(empty != NULL);
+    char *text = tools_format_list(empty);
+    TEST_ASSERT(text != NULL);
+    TEST_ASSERT(strcmp(text, "Tools (0): none") == 0);
+    free(text);
+    tools_destroy(empty);
+
+    install_repo_tool(ws, "text_stats");
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+    text = tools_format_list(reg);
+    TEST_ASSERT(text != NULL);
+    TEST_ASSERT(strstr(text, "Tools (2):\n") != NULL);
+    TEST_ASSERT(strstr(text, "- shell:") != NULL);
+    TEST_ASSERT(strstr(text, "- text_stats: Count words and characters") != NULL);
+
+    cfg.shell.enabled = 0;
+    struct tool_registry *reg2 = tools_load(&cfg);
+    TEST_ASSERT(reg2 != NULL);
+    char *text2 = tools_format_list(reg2);
+    TEST_ASSERT(text2 != NULL);
+    TEST_ASSERT(strstr(text2, "Tools (1):\n") != NULL);
+    TEST_ASSERT(strstr(text2, "text_stats") != NULL);
+    TEST_ASSERT(strstr(text2, "- shell:") == NULL);
+    free(text2);
+    free(text);
+    tools_destroy(reg);
+    tools_destroy(reg2);
+    test_remove_tree(ws);
+}
+
 static void test_registry_and_schema(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
@@ -353,6 +390,7 @@ static void test_custom_c_tool_registration(void) {
 }
 
 int main(void) {
+    test_list_text();
     test_registry_and_schema();
     test_invalid_and_duplicate_lua_skipped();
     test_text_stats_and_errors();

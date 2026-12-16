@@ -310,6 +310,29 @@ size_t skills_count(const struct skills *skills) {
     return skills ? skills->count : 0;
 }
 
+char *skills_format_list(const struct skills *skills) {
+    struct strbuf sb = {0};
+    size_t count = skills ? skills->count : 0;
+    if (sb_appendf(&sb, "Skills (%zu):", count) != 0) {
+        sb_free(&sb);
+        return NULL;
+    }
+    if (count == 0) {
+        if (sb_append(&sb, " none") != 0) {
+            sb_free(&sb);
+            return NULL;
+        }
+        return sb.data;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (sb_appendf(&sb, "\n- %s: %s", skills->items[i].name, skills->items[i].description) != 0) {
+            sb_free(&sb);
+            return NULL;
+        }
+    }
+    return sb.data;
+}
+
 char *skills_build_prompt(const struct skills *skills) {
     if (!skills || skills->count == 0) return strdup("");
     struct strbuf sb = {0};

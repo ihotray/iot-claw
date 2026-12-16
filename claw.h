@@ -4,7 +4,7 @@
 struct claw_option {
     const char *config_path;
     const char *workspace;
-    const char *session;
+    int tui_mode;
     int debug_level;
 };
 

@@ -1,8 +1,10 @@
 CC ?= cc
 PROG ?= iot-claw
-CPPFLAGS ?= -I. -DMG_TLS=MG_TLS_BUILTIN -DMG_MAX_RECV_SIZE=8388608 -D_GNU_SOURCE
+MBEDTLS_CFLAGS ?= $(shell pkg-config --cflags mbedtls mbedx509 mbedcrypto 2>/dev/null)
+MBEDTLS_LIBS ?= $(shell pkg-config --libs mbedtls mbedx509 mbedcrypto 2>/dev/null || echo -lmbedtls -lmbedx509 -lmbedcrypto)
+CPPFLAGS ?= -I. -DMG_TLS=MG_TLS_MBED -DMG_MAX_RECV_SIZE=8388608 -D_GNU_SOURCE $(MBEDTLS_CFLAGS)
 CFLAGS ?= -std=gnu11 -O2 -g -Wall -Wextra -Werror
-LDLIBS ?= -llua -lpthread -lm
+LDLIBS ?= -llua -lpthread -lm $(MBEDTLS_LIBS)
 
 BUILD_DIR := build
 

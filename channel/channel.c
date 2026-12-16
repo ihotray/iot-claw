@@ -26,6 +26,19 @@ int channel_send(struct channel *ch, const char *text, int is_error) {
     return ch->ops->send(ch, text, is_error);
 }
 
+int channel_supports_stream(const struct channel *ch) {
+    return ch && ch->ops && ch->ops->send_delta != NULL;
+}
+
+int channel_send_delta(struct channel *ch, const char *delta, size_t len) {
+    if (!ch || !ch->ops || !ch->ops->send_delta) return -1;
+    return ch->ops->send_delta(ch, delta, len);
+}
+
+void channel_send_end(struct channel *ch) {
+    if (ch && ch->ops && ch->ops->send_end) ch->ops->send_end(ch);
+}
+
 void channel_prompt(struct channel *ch) {
     if (ch && ch->ops && ch->ops->prompt) ch->ops->prompt(ch);
 }

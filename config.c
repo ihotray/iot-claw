@@ -313,7 +313,7 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         }
     }
     if (!cfg->tui.enabled && !cfg->mqtt.enabled && !cfg->wechat.enabled) {
-        set_err(err, errlen, "at least one channel (tui, mqtt, or wechat) must be enabled");
+        set_err(err, errlen, "no channel enabled: enable mqtt/wechat in config or pass -t for TUI mode");
         return -1;
     }
     if (cfg->mqtt.enabled) {
