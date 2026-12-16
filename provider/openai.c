@@ -201,9 +201,12 @@ static void handle_sse_tool_calls(struct provider_call *pc, const cJSON *tcs) {
     cJSON_ArrayForEach(tc, tcs) {
         if (!cJSON_IsObject(tc)) continue;
         const cJSON *idx_j = cJSON_GetObjectItemCaseSensitive(tc, "index");
-        size_t idx = (cJSON_IsNumber(idx_j) && cJSON_GetNumberValue(idx_j) >= 0)
-                         ? (size_t)cJSON_GetNumberValue(idx_j)
-                         : 0;
+        size_t idx = 0;
+        if (cJSON_IsNumber(idx_j)) {
+            double d = cJSON_GetNumberValue(idx_j);
+            if (!(d >= 0.0 && d < (double)OPENAI_MAX_STREAM_TOOL_CALLS)) continue;
+            idx = (size_t)d;
+        }
         struct stream_tool_call *slot = ensure_tool_slot(pc, idx);
         if (!slot) continue;
 

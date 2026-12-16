@@ -740,6 +740,56 @@ static void test_chunked_sse_overflow_same_read(void) {
     mg_mgr_free(&mgr);
 }
 
+static void test_chunked_sse_malformed_and_conflicting_cl(void) {
+    /* 1. Negative chunk size must be rejected as invalid chunked encoding. */
+    const char *bad_neg =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: close\r\n\r\n"
+        "-1\r\nabc\r\n0\r\n\r\n";
+    /* 2. Conflicting Content-Length with Transfer-Encoding: chunked must ignore Content-Length
+     *    and still fail when final 0\r\n\r\n chunk is missing. */
+    const char *bad_cl_te =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Length: 5\r\n"
+        "Connection: close\r\n\r\n"
+        "5\r\nhello\r\n";
+
+    const char *cases[] = {bad_neg, bad_cl_te};
+    for (size_t i = 0; i < 2; i++) {
+        struct mock_server srv;
+        mock_start_raw(&srv, cases[i]);
+        struct mg_mgr mgr;
+        mg_log_set(MG_LL_ERROR);
+        mg_mgr_init(&mgr);
+        char url[256];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/chat/completions", srv.port);
+        struct http_request req;
+        memset(&req, 0, sizeof(req));
+        req.method = "POST";
+        req.url = url;
+        req.headers = "";
+        req.timeout_sec = 5;
+        req.max_response_bytes = 4096;
+        req.on_chunk = noop_chunk;
+
+        struct raw_http_state st;
+        memset(&st, 0, sizeof(st));
+        TEST_ASSERT(http_request_async(&mgr, &req, on_raw_http_done, &st) == 0);
+        double deadline = now_ms() + 3000;
+        while (!st.done && now_ms() < deadline) mg_mgr_poll(&mgr, 10);
+        TEST_ASSERT(st.done == 1);
+        TEST_ASSERT(st.error != NULL);
+        free(st.body);
+        free(st.error);
+        mock_finish(&srv);
+        mg_mgr_free(&mgr);
+    }
+}
+
 int main(void) {
     test_url_and_build_request();
     test_parse_response();
@@ -751,6 +801,7 @@ int main(void) {
     test_sse_streaming_text_and_tool_calls();
     test_sse_keepalive_timeout_and_activity_extension();
     test_chunked_sse_overflow_same_read();
+    test_chunked_sse_malformed_and_conflicting_cl();
     printf("test_openai: OK\n");
     return 0;
 }

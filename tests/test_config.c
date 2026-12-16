@@ -185,6 +185,17 @@ static void test_validate(void) {
     cfg.mqtt.client_id[0] = '\0';
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
 
+    /* MQTT resp_topic must not equal req_topic or use wildcards / $SYS. */
+    config_defaults(&cfg);
+    cfg.mqtt.enabled = 1;
+    snprintf(cfg.mqtt.url, sizeof(cfg.mqtt.url), "mqtt://127.0.0.1:1883");
+    snprintf(cfg.mqtt.resp_topic, sizeof(cfg.mqtt.resp_topic), "%s", cfg.mqtt.req_topic);
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    snprintf(cfg.mqtt.resp_topic, sizeof(cfg.mqtt.resp_topic), "$SYS/broker");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    snprintf(cfg.mqtt.resp_topic, sizeof(cfg.mqtt.resp_topic), "iot-claw/+/out");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+
     /* WeChat enabled validation */
     config_defaults(&cfg);
     cfg.tui.enabled = 0;

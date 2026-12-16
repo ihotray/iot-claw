@@ -2028,6 +2028,92 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(wx_sent[0]["msg"]["to_user_id"], "good-user")
         self.assertEqual(wx_sent[0]["msg"]["item_list"][0]["text_item"]["text"], "only-good-reply")
 
+    def test_wechat_cross_peer_stop_cannot_cancel_other_peer(self):
+        wx_sent = []
+        sent_lock = threading.Lock()
+        done_event = threading.Event()
+        poll_count = [0]
+
+        class WechatCrossStopHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if self.path.endswith("/ilink/bot/getupdates"):
+                    poll_count[0] += 1
+                    if poll_count[0] == 1:
+                        # Peer A starts a slow task; Peer B immediately tries /stop in the same batch.
+                        resp = {
+                            "ret": 0,
+                            "errcode": 0,
+                            "get_updates_buf": "c1",
+                            "msgs": [
+                                {
+                                    "from_user_id": "peerA",
+                                    "context_token": "tokA",
+                                    "item_list": [{"type": 1, "text_item": {"text": "slow task"}}],
+                                },
+                                {
+                                    "from_user_id": "peerB",
+                                    "context_token": "tokB",
+                                    "item_list": [{"type": 1, "text_item": {"text": "/stop"}}],
+                                },
+                            ],
+                        }
+                    else:
+                        time.sleep(0.1)
+                        resp = {"ret": 0, "errcode": 0, "get_updates_buf": "c1", "msgs": []}
+                    data = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif self.path.endswith("/ilink/bot/sendmessage"):
+                    with sent_lock:
+                        wx_sent.append(body["msg"])
+                        if len(wx_sent) >= 2:
+                            done_event.set()
+                    data = json.dumps({"ret": 0, "errcode": 0}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), WechatCrossStopHandler)
+        wx_port = wx_srv.server_address[1]
+        threading.Thread(target=wx_srv.serve_forever, daemon=True).start()
+        self.addCleanup(wx_srv.shutdown)
+        self.addCleanup(wx_srv.server_close)
+
+        self.server.script([{"delay": 0.4, **text_response("peerA-finished")}])
+        cw = self.start_session(
+            overrides={
+                "wechat": {
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 5,
+                    "session": "wx-xstop",
+                }
+            },
+            env={"IOT_CLAW_WECHAT_TOKEN": "wx-tok"},
+            session="ignored",
+            tui_mode=False,
+        )
+        self.assertTrue(done_event.wait(timeout=6))
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
+        by_user = {m["to_user_id"]: m["item_list"][0]["text_item"]["text"] for m in wx_sent}
+        self.assertIn("busy", by_user.get("peerB", ""))
+        self.assertEqual(by_user.get("peerA"), "peerA-finished")
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)

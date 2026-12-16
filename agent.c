@@ -52,6 +52,7 @@ struct agent_session {
     char *current_call_id;
     unsigned long current_tool_job_id;
     struct turn_cb_ctx *pending_llm_ctx;
+    char *active_peer;
 };
 
 struct turn_cb_ctx {
@@ -108,6 +109,8 @@ static void session_reset_turn(struct agent_session *s) {
         cJSON_Delete(s->staged);
         s->staged = NULL;
     }
+    free(s->active_peer);
+    s->active_peer = NULL;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->state = AGENT_IDLE;
@@ -416,11 +419,13 @@ static int start_request(struct agent_session *s) {
     return rc;
 }
 
-static void start_task(struct agent_session *s, const char *msg) {
+static void start_task(struct agent_session *s, const char *msg, const char *peer) {
     s->turn_id++;
     s->state = AGENT_WAIT_LLM;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
+    free(s->active_peer);
+    s->active_peer = (peer && peer[0]) ? strdup(peer) : NULL;
     clear_pending_tools(s);
     channel_bind_turn(s->ch);
     s->staged = cJSON_CreateArray();
@@ -566,9 +571,17 @@ static void agent_handle_message(struct channel *ch, const char *text, void *ud)
     }
     if (s->state != AGENT_IDLE) {
         if (strcmp(msg, "/stop") == 0) {
-            s->turn_id++;
-            channel_send(s->ch, "stopped", 0);
-            session_finish_turn(s);
+            const char *peer = s->ch ? s->ch->inbound_peer : NULL;
+            int same_peer = (!s->active_peer && (!peer || !peer[0])) ||
+                            (s->active_peer && peer && strcmp(s->active_peer, peer) == 0);
+            if (same_peer) {
+                s->turn_id++;
+                channel_send(s->ch, "stopped", 0);
+                session_finish_turn(s);
+            } else {
+                channel_send(s->ch, "busy: current task is still running", 1);
+                channel_prompt(s->ch);
+            }
         } else if (is_tui_channel(s->ch) && strcmp(msg, "/exit") == 0) {
             s->turn_id++;
             session_reset_turn(s);
@@ -593,7 +606,7 @@ static void agent_handle_message(struct channel *ch, const char *text, void *ud)
         free(msg);
         return;
     }
-    start_task(s, msg);
+    start_task(s, msg, peer);
     free(msg);
 }
 
@@ -680,6 +693,8 @@ void agent_session_cancel(struct agent_session *s) {
         cJSON_Delete(s->staged);
         s->staged = NULL;
     }
+    free(s->active_peer);
+    s->active_peer = NULL;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->exit_pending = 0;
@@ -690,6 +705,7 @@ void agent_session_destroy(struct agent_session *s) {
     if (!s) return;
     if (s->staged) cJSON_Delete(s->staged);
     clear_pending_tools(s);
+    free(s->active_peer);
     for (size_t i = 0; i < s->peer_count; i++) {
         free(s->peers[i].peer);
         memory_destroy(s->peers[i].mem);

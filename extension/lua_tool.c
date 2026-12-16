@@ -11,6 +11,7 @@
 #include <lualib.h>
 
 #define LUA_INSTRUCTION_LIMIT 100000
+#define LUA_HOOK_STEP 1000
 #define LUA_CONVERT_MAX_DEPTH 32
 #define LUA_CONVERT_MAX_NODES 100000
 #define LUA_MEMORY_LIMIT (8UL * 1024UL * 1024UL)
@@ -27,6 +28,7 @@ struct lua_ctx {
     struct lua_alloc_state alloc;
     lua_State *L;
     const _Atomic int *cancel;
+    size_t executed_steps;
 };
 
 struct lua_tool_ctx {
@@ -72,9 +74,13 @@ static void lua_hook(lua_State *L, lua_Debug *ar) {
     (void)ar;
     void *ud = NULL;
     (void)lua_getallocf(L, &ud);
-    const struct lua_alloc_state *st = (const struct lua_alloc_state *)ud;
-    if (st && st->owner && lua_cancel_requested(st->owner->cancel)) {
-        luaL_error(L, "lua tool cancelled");
+    struct lua_alloc_state *st = (struct lua_alloc_state *)ud;
+    if (st && st->owner) {
+        if (lua_cancel_requested(st->owner->cancel)) {
+            luaL_error(L, "lua tool cancelled");
+        }
+        st->owner->executed_steps += LUA_HOOK_STEP;
+        if (st->owner->executed_steps < LUA_INSTRUCTION_LIMIT) return;
     }
     luaL_error(L, "lua tool instruction limit exceeded");
 }
@@ -102,7 +108,7 @@ static struct lua_ctx *lua_ctx_create(void) {
         return NULL;
     }
     open_safe_libs(ctx->L);
-    lua_sethook(ctx->L, lua_hook, LUA_MASKCOUNT, LUA_INSTRUCTION_LIMIT);
+    lua_sethook(ctx->L, lua_hook, LUA_MASKCOUNT, LUA_HOOK_STEP);
     return ctx;
 }
 
@@ -112,7 +118,15 @@ static void lua_ctx_destroy(struct lua_ctx *ctx) {
     free(ctx);
 }
 
-static void push_cjson(lua_State *L, const cJSON *item) {
+static void push_cjson(lua_State *L, const cJSON *item, int depth, int *nodes) {
+    if (depth > LUA_CONVERT_MAX_DEPTH || !nodes || ++(*nodes) > LUA_CONVERT_MAX_NODES) {
+        luaL_error(L, "tool arguments too deeply nested or too large");
+        return;
+    }
+    if (!lua_checkstack(L, 4)) {
+        luaL_error(L, "lua stack overflow");
+        return;
+    }
     if (!item || cJSON_IsNull(item)) {
         lua_pushnil(L);
     } else if (cJSON_IsBool(item)) {
@@ -125,7 +139,7 @@ static void push_cjson(lua_State *L, const cJSON *item) {
         lua_newtable(L);
         int n = cJSON_GetArraySize(item);
         for (int i = 0; i < n; i++) {
-            push_cjson(L, cJSON_GetArrayItem(item, i));
+            push_cjson(L, cJSON_GetArrayItem(item, i), depth + 1, nodes);
             lua_rawseti(L, -2, i + 1);
         }
     } else if (cJSON_IsObject(item)) {
@@ -133,7 +147,7 @@ static void push_cjson(lua_State *L, const cJSON *item) {
         const cJSON *child = NULL;
         cJSON_ArrayForEach(child, item) {
             if (!child->string) continue;
-            push_cjson(L, child);
+            push_cjson(L, child, depth + 1, nodes);
             lua_setfield(L, -2, child->string);
         }
     } else {
@@ -141,9 +155,23 @@ static void push_cjson(lua_State *L, const cJSON *item) {
     }
 }
 
+static int lua_invoke_handler(lua_State *L) {
+    /* Stack: 1 = module table, 2 = lightuserdata (const cJSON *args) */
+    const cJSON *args = (const cJSON *)lua_touserdata(L, 2);
+    lua_getfield(L, 1, "handler");
+    if (!lua_isfunction(L, -1)) {
+        return luaL_error(L, "lua script has no handler function");
+    }
+    int nodes = 0;
+    push_cjson(L, args, 0, &nodes);
+    lua_call(L, 1, 1);
+    return 1;
+}
+
 static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
     if (depth > LUA_CONVERT_MAX_DEPTH || !nodes) return NULL;
     if (++(*nodes) > LUA_CONVERT_MAX_NODES) return NULL;
+    if (!lua_checkstack(L, 4)) return NULL;
     int absidx = lua_absindex(L, idx);
     int type = lua_type(L, absidx);
     switch (type) {
@@ -266,7 +294,7 @@ static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error,
     lua_State *L = lctx->L;
     char *result = NULL;
 
-    if (luaL_loadfile(L, tool->path) != LUA_OK) {
+    if (luaL_loadfilex(L, tool->path, "t") != LUA_OK) {
         const char *msg = lua_tostring(L, -1);
         result = tools_make_error_json("lua load error: %s", msg ? msg : "unknown");
         set_error_flag(is_error, 1);
@@ -283,15 +311,10 @@ static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error,
         set_error_flag(is_error, 1);
         goto done;
     }
-    int tbl = lua_gettop(L);
-    lua_getfield(L, tbl, "handler");
-    if (!lua_isfunction(L, -1)) {
-        result = tools_make_error_json("lua script has no handler function");
-        set_error_flag(is_error, 1);
-        goto done;
-    }
-    push_cjson(L, args);
-    if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
+    lua_pushcfunction(L, lua_invoke_handler);
+    lua_insert(L, -2);
+    lua_pushlightuserdata(L, args);
+    if (lua_pcall(L, 2, 1, 0) != LUA_OK) {
         const char *msg = lua_tostring(L, -1);
         result = tools_make_error_json("lua handler error: %s", msg ? msg : "unknown");
         set_error_flag(is_error, 1);
@@ -347,7 +370,7 @@ static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
     cJSON *parameters = NULL;
     struct lua_tool_ctx *tc = NULL;
 
-    if (luaL_loadfile(L, path) != LUA_OK) {
+    if (luaL_loadfilex(L, path, "t") != LUA_OK) {
         fprintf(stderr, "tools: failed to load %s: %s\n", path, lua_tostring(L, -1));
         goto done;
     }

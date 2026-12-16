@@ -10,6 +10,8 @@
 
 #include "utils/cJSON.h"
 
+#define CONFIG_MAX_FILE_BYTES (1024L * 1024L)
+
 static void set_err(char *err, size_t errlen, const char *msg) {
     if (err && errlen > 0) {
         snprintf(err, errlen, "%s", msg);
@@ -61,6 +63,11 @@ static char *read_entire_file(const char *path, size_t *out_len, char *err, size
     if (size < 0) {
         fclose(f);
         set_err(err, errlen, "cannot stat config file");
+        return NULL;
+    }
+    if (size > CONFIG_MAX_FILE_BYTES) {
+        fclose(f);
+        set_err(err, errlen, "config file is too large");
         return NULL;
     }
     rewind(f);
@@ -350,6 +357,15 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         }
         if (cfg->mqtt.req_topic[0] == '\0' || cfg->mqtt.resp_topic[0] == '\0') {
             set_err(err, errlen, "config 'mqtt.req_topic' and 'mqtt.resp_topic' must not be empty");
+            return -1;
+        }
+        if (cfg->mqtt.resp_topic[0] == '$' ||
+            strchr(cfg->mqtt.resp_topic, '#') || strchr(cfg->mqtt.resp_topic, '+')) {
+            set_err(err, errlen, "config 'mqtt.resp_topic' must be a valid concrete publish topic");
+            return -1;
+        }
+        if (strcmp(cfg->mqtt.req_topic, cfg->mqtt.resp_topic) == 0) {
+            set_err(err, errlen, "config 'mqtt.resp_topic' must not equal 'mqtt.req_topic'");
             return -1;
         }
         if (cfg->mqtt.qos < 0 || cfg->mqtt.qos > 1) {

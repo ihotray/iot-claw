@@ -1,5 +1,6 @@
 #include "channel/wechat.h"
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,7 @@ struct wechat_channel {
     char task_user_id[256];
     char task_context_token[512];
     struct mg_timer *poll_timer;
+    struct mg_connection *poll_conn;
     struct wechat_send_job *send_jobs;
     size_t send_job_count;
     int poll_timeout_sec;
@@ -50,9 +52,17 @@ struct wechat_send_job {
     struct wechat_channel *w;
     char *body;
     int attempts;
+    struct mg_connection *conn;
     struct mg_timer *retry_timer;
     struct wechat_send_job *next;
 };
+
+static int json_int_or(const cJSON *item, int fallback) {
+    if (!cJSON_IsNumber(item)) return fallback;
+    double v = cJSON_GetNumberValue(item);
+    if (!(v >= (double)INT_MIN && v <= (double)INT_MAX)) return fallback;
+    return (int)v;
+}
 
 static void start_getupdates(struct wechat_channel *w);
 
@@ -104,11 +114,19 @@ static void load_sync_buf(struct wechat_channel *w) {
 
 static void save_sync_buf(const struct wechat_channel *w) {
     if (!w->sync_buf_path[0] || !w->get_updates_buf) return;
-    FILE *f = fopen(w->sync_buf_path, "wb");
+    char tmp[656];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", w->sync_buf_path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return;
+    FILE *f = fopen(tmp, "wb");
     if (!f) return;
     size_t len = strlen(w->get_updates_buf);
-    if (len > 0) (void)fwrite(w->get_updates_buf, 1, len, f);
-    fclose(f);
+    int ok = 1;
+    if (len > 0 && fwrite(w->get_updates_buf, 1, len, f) != len) ok = 0;
+    if (fflush(f) != 0) ok = 0;
+    if (fclose(f) != 0) ok = 0;
+    if (!ok || rename(tmp, w->sync_buf_path) != 0) {
+        remove(tmp);
+    }
 }
 
 static void poll_timer_cb(void *arg) {
@@ -152,8 +170,8 @@ static char *extract_message_text(const cJSON *msg) {
     cJSON_ArrayForEach(item, items) {
         if (!cJSON_IsObject(item)) continue;
         const cJSON *type_j = cJSON_GetObjectItemCaseSensitive(item, "type");
-        if (!cJSON_IsNumber(type_j)) continue;
-        int type = (int)cJSON_GetNumberValue(type_j);
+        int type = json_int_or(type_j, -1);
+        if (type < 0) continue;
         const char *piece = NULL;
         if (type == WECHAT_ITEM_TYPE_TEXT) {
             const cJSON *ti = cJSON_GetObjectItemCaseSensitive(item, "text_item");
@@ -246,6 +264,7 @@ static void on_getupdates_done(void *userdata, const struct http_response *resp)
     struct wechat_channel *w = (struct wechat_channel *)userdata;
     if (!w) return;
     w->poll_in_flight = 0;
+    w->poll_conn = NULL;
     if (w->stopped) return;
 
     if (!resp || resp->error || resp->status < 200 || resp->status >= 300 || !resp->body ||
@@ -268,8 +287,8 @@ static void on_getupdates_done(void *userdata, const struct http_response *resp)
 
     cJSON *ret_j = cJSON_GetObjectItemCaseSensitive(root, "ret");
     cJSON *err_j = cJSON_GetObjectItemCaseSensitive(root, "errcode");
-    int ret = cJSON_IsNumber(ret_j) ? (int)cJSON_GetNumberValue(ret_j) : 0;
-    int errcode = cJSON_IsNumber(err_j) ? (int)cJSON_GetNumberValue(err_j) : 0;
+    int ret = json_int_or(ret_j, 0);
+    int errcode = json_int_or(err_j, 0);
     if (ret != 0 || errcode != 0) {
         cJSON *errmsg = cJSON_GetObjectItemCaseSensitive(root, "errmsg");
         MG_ERROR(("wechat: getupdates API error ret=%d errcode=%d errmsg=%s",
@@ -284,8 +303,8 @@ static void on_getupdates_done(void *userdata, const struct http_response *resp)
 
     cJSON *timeout_j = cJSON_GetObjectItemCaseSensitive(root, "longpolling_timeout_ms");
     if (cJSON_IsNumber(timeout_j)) {
-        int ms = (int)cJSON_GetNumberValue(timeout_j);
-        if (ms >= 1000 && ms <= 300000) w->poll_timeout_sec = ms / 1000;
+        double ms = cJSON_GetNumberValue(timeout_j);
+        if (ms >= 1000.0 && ms <= 300000.0) w->poll_timeout_sec = (int)(ms / 1000.0);
     }
 
     cJSON *buf_j = cJSON_GetObjectItemCaseSensitive(root, "get_updates_buf");
@@ -346,10 +365,11 @@ static void start_getupdates(struct wechat_channel *w) {
     req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
 
     w->poll_in_flight = 1;
-    int rc = http_request_async(w->mgr, &req, on_getupdates_done, w);
+    int rc = http_request_async_conn(w->mgr, &req, on_getupdates_done, w, &w->poll_conn);
     free(body);
     if (rc != 0) {
         w->poll_in_flight = 0;
+        w->poll_conn = NULL;
         schedule_poll_retry(w);
     }
 }
@@ -416,8 +436,9 @@ static void start_send_job(struct wechat_send_job *job) {
     req.timeout_sec = 30;
     req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
 
-    int rc = http_request_async(w->mgr, &req, on_send_done, job);
+    int rc = http_request_async_conn(w->mgr, &req, on_send_done, job, &job->conn);
     if (rc != 0) {
+        job->conn = NULL;
         MG_ERROR(("wechat: failed to start sendmessage request"));
         schedule_send_retry(w, job);
     }
@@ -426,6 +447,7 @@ static void start_send_job(struct wechat_send_job *job) {
 static void on_send_done(void *userdata, const struct http_response *resp) {
     struct wechat_send_job *job = (struct wechat_send_job *)userdata;
     if (!job) return;
+    job->conn = NULL;
     struct wechat_channel *w = job->w;
     if (!w || w->stopped) return;
 
@@ -446,8 +468,8 @@ static void on_send_done(void *userdata, const struct http_response *resp) {
         } else {
             cJSON *ret_j = cJSON_GetObjectItemCaseSensitive(root, "ret");
             cJSON *err_j = cJSON_GetObjectItemCaseSensitive(root, "errcode");
-            int ret = cJSON_IsNumber(ret_j) ? (int)cJSON_GetNumberValue(ret_j) : 0;
-            int errcode = cJSON_IsNumber(err_j) ? (int)cJSON_GetNumberValue(err_j) : 0;
+            int ret = json_int_or(ret_j, 0);
+            int errcode = json_int_or(err_j, 0);
             if (ret != 0 || errcode != 0) {
                 MG_ERROR(("wechat: sendmessage API error ret=%d errcode=%d", ret, errcode));
                 ok = 0;
@@ -481,7 +503,15 @@ static void wechat_stop(struct channel *ch) {
         mg_free(w->poll_timer);
         w->poll_timer = NULL;
     }
+    if (w->poll_conn) {
+        w->poll_conn->is_closing = 1;
+        w->poll_conn = NULL;
+    }
     for (struct wechat_send_job *job = w->send_jobs; job; job = job->next) {
+        if (job->conn) {
+            job->conn->is_closing = 1;
+            job->conn = NULL;
+        }
         if (job->retry_timer) {
             mg_timer_free(&w->mgr->timers, job->retry_timer);
             mg_free(job->retry_timer);

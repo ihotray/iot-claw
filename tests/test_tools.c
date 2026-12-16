@@ -400,6 +400,44 @@ static void test_custom_c_tool_registration(void) {
     TEST_ASSERT(s_custom_ctx_destroyed == 1);
 }
 
+static void test_deep_nested_args_and_bytecode_rejected(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    install_repo_tool(ws, "text_stats");
+    /* Write a fake Lua binary bytecode header (\x1bLua) to ensure binary chunks are rejected. */
+    char bin_path[640];
+    snprintf(bin_path, sizeof(bin_path), "%s/tools/bin.lua", ws);
+    FILE *bf = fopen(bin_path, "wb");
+    TEST_ASSERT(bf != NULL);
+    static const unsigned char fake_bc[] = {0x1b, 'L', 'u', 'a', 0x54, 0x00};
+    TEST_ASSERT(fwrite(fake_bc, 1, sizeof(fake_bc), bf) == sizeof(fake_bc));
+    fclose(bf);
+
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+    TEST_ASSERT(tools_has(reg, "text_stats") == 1);
+
+    /* 64-level nested JSON array exceeds LUA_CONVERT_MAX_DEPTH and default LUA_MINSTACK (20). */
+    char deep[256];
+    size_t pos = 0;
+    for (int i = 0; i < 64; i++) deep[pos++] = '[';
+    deep[pos++] = '1';
+    for (int i = 0; i < 64; i++) deep[pos++] = ']';
+    deep[pos] = '\0';
+
+    int is_error = 0;
+    char *res = tools_execute_blocking(reg, "text_stats", deep, &is_error);
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 1);
+    TEST_ASSERT(strstr(res, "too deeply nested") != NULL);
+    free(res);
+
+    tools_destroy(reg);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_list_text();
     test_registry_and_schema();
@@ -408,6 +446,7 @@ int main(void) {
     test_shell_blocking();
     test_hostile_lua_limits();
     test_custom_c_tool_registration();
+    test_deep_nested_args_and_bytecode_rejected();
     printf("test_tools: OK\n");
     return 0;
 }

@@ -8,6 +8,7 @@
 #include <string.h>
 
 #define SKILLS_PROMPT_MAX 16384
+#define SKILLS_MAX_FILE_BYTES (256L * 1024L)
 #define SKILLS_TRUNC_MARKER "\n[skills truncated]\n"
 
 struct skill {
@@ -82,7 +83,7 @@ static char *read_file(const char *path) {
         return NULL;
     }
     long size = ftell(f);
-    if (size < 0) {
+    if (size < 0 || size > SKILLS_MAX_FILE_BYTES) {
         fclose(f);
         return NULL;
     }

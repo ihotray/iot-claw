@@ -151,16 +151,22 @@ int claw_init(void **priv, void *opts) {
             goto fail;
         }
     }
-    if (p->cfg.shell.cwd[0] == '\0') {
-        snprintf(p->cfg.shell.cwd, sizeof(p->cfg.shell.cwd), "%s", p->cfg.workspace);
+    if (p->cfg.workspace[0] == '\0' ||
+        strchr(p->cfg.workspace, '\r') || strchr(p->cfg.workspace, '\n')) {
+        fprintf(stderr, "iot-claw: error: config 'workspace' is empty or contains invalid characters\n");
+        goto fail;
+    }
+    int shell_cwd_auto = (p->cfg.shell.cwd[0] == '\0');
+    if (config_validate(&p->cfg, err, sizeof(err)) != 0) {
+        fprintf(stderr, "iot-claw: error: %s\n", err);
+        goto fail;
     }
     if (fs_mkdir_p(p->cfg.workspace) != 0) {
         fprintf(stderr, "iot-claw: error: cannot create workspace %s\n", p->cfg.workspace);
         goto fail;
     }
-    if (config_validate(&p->cfg, err, sizeof(err)) != 0) {
-        fprintf(stderr, "iot-claw: error: %s\n", err);
-        goto fail;
+    if (shell_cwd_auto) {
+        snprintf(p->cfg.shell.cwd, sizeof(p->cfg.shell.cwd), "%s", p->cfg.workspace);
     }
     if (secret_resolve_all(&p->cfg, err, sizeof(err)) != 0) {
         fprintf(stderr, "iot-claw: error: %s\n", err);

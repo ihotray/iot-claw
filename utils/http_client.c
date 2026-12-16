@@ -1,6 +1,7 @@
 #include "utils/http_client.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 #define HTTP_DEFAULT_TIMEOUT 30
 #define HTTP_DEFAULT_MAX_RESPONSE (4 * 1024 * 1024)
 #define HTTP_STREAM_HARD_TIMEOUT_MULT 10
+#define HTTP_MAX_CHUNK_LINE_BYTES 256
 
 struct http_ctx {
     char *method;
@@ -137,7 +139,7 @@ static int emit_stream_bytes(struct mg_connection *c, struct http_ctx *ctx,
                              const char *data, size_t len) {
     if (len == 0 || ctx->completed) return 0;
     if (ctx->pending_error) return -1;
-    if (ctx->stream_bytes + len > ctx->max_response_bytes) {
+    if (len > ctx->max_response_bytes || ctx->stream_bytes > ctx->max_response_bytes - len) {
         set_pending_error(c, ctx, "stream response exceeded max size");
         return -1;
     }
@@ -155,6 +157,10 @@ static void drain_chunked_stream(struct mg_connection *c, struct http_ctx *ctx) 
     while (c->recv.len > 0 && !ctx->completed && !ctx->chunk_done && !ctx->pending_error) {
         if (ctx->chunk_expect_crlf) {
             if (c->recv.len < 2) return;
+            if (c->recv.buf[0] != '\r' || c->recv.buf[1] != '\n') {
+                set_pending_error(c, ctx, "invalid chunked encoding");
+                return;
+            }
             mg_iobuf_del(&c->recv, 0, 2);
             ctx->chunk_expect_crlf = 0;
             continue;
@@ -170,23 +176,45 @@ static void drain_chunked_stream(struct mg_connection *c, struct http_ctx *ctx) 
         }
         const char *buf = (const char *)c->recv.buf;
         const char *crlf = NULL;
-        for (size_t i = 0; i + 1 < c->recv.len; i++) {
+        size_t scan_max = c->recv.len;
+        if (scan_max > HTTP_MAX_CHUNK_LINE_BYTES + 2) scan_max = HTTP_MAX_CHUNK_LINE_BYTES + 2;
+        for (size_t i = 0; i + 1 < scan_max; i++) {
             if (buf[i] == '\r' && buf[i + 1] == '\n') {
                 crlf = buf + i;
                 break;
             }
         }
-        if (!crlf) return;
+        if (!crlf) {
+            if (c->recv.len > HTTP_MAX_CHUNK_LINE_BYTES) {
+                set_pending_error(c, ctx, "invalid chunked encoding");
+            }
+            return;
+        }
         size_t line_len = (size_t)(crlf - buf);
+        if (line_len == 0 || line_len > HTTP_MAX_CHUNK_LINE_BYTES) {
+            set_pending_error(c, ctx, "invalid chunked encoding");
+            return;
+        }
+        const char *semi = (const char *)memchr(buf, ';', line_len);
+        size_t hex_len = semi ? (size_t)(semi - buf) : line_len;
+        while (hex_len > 0 && (buf[hex_len - 1] == ' ' || buf[hex_len - 1] == '\t')) hex_len--;
+        if (hex_len == 0 || hex_len >= 17) {
+            set_pending_error(c, ctx, "invalid chunked encoding");
+            return;
+        }
         char hex[32];
-        size_t copy = line_len < sizeof(hex) - 1 ? line_len : sizeof(hex) - 1;
-        memcpy(hex, buf, copy);
-        hex[copy] = '\0';
-        char *semi = strchr(hex, ';');
-        if (semi) *semi = '\0';
+        for (size_t i = 0; i < hex_len; i++) {
+            if (!isxdigit((unsigned char)buf[i])) {
+                set_pending_error(c, ctx, "invalid chunked encoding");
+                return;
+            }
+            hex[i] = buf[i];
+        }
+        hex[hex_len] = '\0';
+        errno = 0;
         char *endp = NULL;
         unsigned long chunk_size = strtoul(hex, &endp, 16);
-        if (endp == hex) {
+        if (errno == ERANGE || endp == hex || !endp || *endp != '\0') {
             set_pending_error(c, ctx, "invalid chunked encoding");
             return;
         }
@@ -241,16 +269,25 @@ static void http_ev_http_hdrs_cb(struct mg_connection *c, struct http_ctx *ctx, 
     ctx->is_chunked = (te && str_contains_ci(*te, "chunked")) ? 1 : 0;
     ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
     if (ctx->deadline > ctx->hard_deadline) ctx->deadline = ctx->hard_deadline;
-    struct mg_str *cl = mg_http_get_header(hm, "Content-Length");
+    /* RFC 9112 §6.3: ignore Content-Length when Transfer-Encoding is present. */
+    struct mg_str *cl = !ctx->is_chunked ? mg_http_get_header(hm, "Content-Length") : NULL;
     if (cl && cl->len > 0 && cl->len < 32) {
         char num[32];
         memcpy(num, cl->buf, cl->len);
         num[cl->len] = '\0';
-        char *endp = NULL;
-        unsigned long long v = strtoull(num, &endp, 10);
-        if (endp != num && endp && *endp == '\0') {
-            ctx->stream_expected_len = (size_t)v;
-            ctx->stream_has_length = 1;
+        if (isdigit((unsigned char)num[0])) {
+            errno = 0;
+            char *endp = NULL;
+            unsigned long long v = strtoull(num, &endp, 10);
+            if (errno != ERANGE && endp != num && endp && *endp == '\0') {
+                if (v > (unsigned long long)ctx->max_response_bytes) {
+                    mg_iobuf_del(&c->recv, 0, hm->head.len);
+                    set_pending_error(c, ctx, "stream response exceeded max size");
+                    return;
+                }
+                ctx->stream_expected_len = (size_t)v;
+                ctx->stream_has_length = 1;
+            }
         }
     }
 
