@@ -2172,12 +2172,19 @@ class IntegrationTests(unittest.TestCase):
 
         cfg_path = os.path.join(self.workspace, "wx-login.json")
         with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump({"wechat": {"base_url": f"http://127.0.0.1:{port}"}}, f)
+            json.dump({
+                "model": "keep-model",
+                "wechat": {
+                    "enabled": False,
+                    "base_url": f"http://127.0.0.1:{port}",
+                    "session": "wx-keep",
+                },
+            }, f)
 
         # Must work without IOT_CLAW_API_KEY set.
         env = {k: v for k, v in os.environ.items() if k != "IOT_CLAW_API_KEY"}
         res = subprocess.run(
-            [CLAW_BIN, "-c", cfg_path, "--wechat-login"],
+            [CLAW_BIN, "wechat_login", "-c", cfg_path],
             capture_output=True,
             text=True,
             env=env,
@@ -2192,6 +2199,14 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("wx-fresh-bot-token", res.stdout)
         self.assertIn("IOT_CLAW_WECHAT_TOKEN='wx-fresh-bot-token'", res.stdout)
         self.assertIn("bot-42", res.stdout)
+        self.assertIn(f"Saved wechat.token and wechat.base_url to {cfg_path}", res.stdout)
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["model"], "keep-model")
+        self.assertEqual(saved["wechat"]["enabled"], False)
+        self.assertEqual(saved["wechat"]["session"], "wx-keep")
+        self.assertEqual(saved["wechat"]["token"], "wx-fresh-bot-token")
+        self.assertEqual(saved["wechat"]["base_url"], "https://ilinkai.weixin.qq.com")
 
     def test_llm_history_compaction_and_prefix_stability(self):
         # max_history_messages = 8:
@@ -2393,7 +2408,7 @@ class IntegrationTests(unittest.TestCase):
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)
-        for flag in ("-c", "-w", "-t", "--wechat-login", "-v"):
+        for flag in ("-c", "-w", "-t", "wechat_login", "-v"):
             self.assertIn(flag, res.stdout + res.stderr)
         self.assertNotIn("-s ", res.stdout + res.stderr)
 

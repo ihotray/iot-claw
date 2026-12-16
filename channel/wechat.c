@@ -1021,7 +1021,9 @@ static int fetch_login_qrcode(struct mg_mgr *mgr, const char *base_url,
     return 0;
 }
 
-int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag) {
+int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
+                    struct wechat_login_result *out) {
+    if (out) memset(out, 0, sizeof(*out));
     const char *orig_base = (base_url && base_url[0]) ? base_url : "https://ilinkai.weixin.qq.com";
     const char *scheme = (strncmp(orig_base, "http://", 7) == 0) ? "http://" : "https://";
 
@@ -1129,9 +1131,14 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag) {
                 cJSON_Delete(root);
                 break;
             }
-            const char *res_base = (cJSON_IsString(bu) && valid_wechat_field(bu->valuestring, 256))
-                                       ? bu->valuestring
-                                       : orig_base;
+            int valid_bu = cJSON_IsString(bu) && valid_wechat_field(bu->valuestring, 256) &&
+                           (strncmp(bu->valuestring, "http://", 7) == 0 ||
+                            strncmp(bu->valuestring, "https://", 8) == 0);
+            const char *res_base = valid_bu ? bu->valuestring : orig_base;
+            if (out) {
+                snprintf(out->token, sizeof(out->token), "%s", tok->valuestring);
+                snprintf(out->base_url, sizeof(out->base_url), "%s", res_base);
+            }
             printf("\nWeChat login confirmed!\n");
             printf("bot_token: %s\n", tok->valuestring);
             printf("base_url: %s\n", res_base);

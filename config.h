@@ -53,6 +53,8 @@ struct claw_config {
 
 void config_defaults(struct claw_config *cfg);
 int config_load_file(struct claw_config *cfg, const char *path, char *err, size_t errlen);
+int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
+                                   char *err, size_t errlen);
 int config_validate(const struct claw_config *cfg, char *err, size_t errlen);
 int config_mqtt_topic_matches(const char *filter, const char *topic);
 

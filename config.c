@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "utils/cJSON.h"
 
@@ -423,6 +424,142 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
             set_err(err, errlen, "config 'wechat.session' must not be empty");
             return -1;
         }
+    }
+    return 0;
+}
+
+static int set_json_string(cJSON *obj, const char *key, const char *val) {
+    cJSON *str = cJSON_CreateString(val);
+    if (!str) return -1;
+    if (cJSON_GetObjectItemCaseSensitive(obj, key)) {
+        if (!cJSON_ReplaceItemInObjectCaseSensitive(obj, key, str)) {
+            cJSON_Delete(str);
+            return -1;
+        }
+    } else if (!cJSON_AddItemToObject(obj, key, str)) {
+        cJSON_Delete(str);
+        return -1;
+    }
+    return 0;
+}
+
+static int write_all_fd(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
+                                   char *err, size_t errlen) {
+    if (!path || !path[0]) {
+        set_err(err, errlen, "config path is empty");
+        return -1;
+    }
+    if (!token || !token[0] || strlen(token) >= sizeof(((struct wechat_config *)0)->token)) {
+        set_err(err, errlen, "wechat token is empty or too long");
+        return -1;
+    }
+    if (base_url && base_url[0]) {
+        if (strlen(base_url) >= sizeof(((struct wechat_config *)0)->base_url)) {
+            set_err(err, errlen, "wechat base_url is too long");
+            return -1;
+        }
+        if (strncmp(base_url, "http://", 7) != 0 &&
+            strncmp(base_url, "https://", 8) != 0) {
+            set_err(err, errlen, "wechat base_url must start with http:// or https://");
+            return -1;
+        }
+    }
+
+    char read_err[256];
+    read_err[0] = '\0';
+    size_t raw_len = 0;
+    char *raw = read_entire_file(path, &raw_len, read_err, sizeof(read_err));
+    cJSON *root = NULL;
+    if (raw) {
+        root = cJSON_ParseWithLength(raw, raw_len);
+        free(raw);
+        if (!root || !cJSON_IsObject(root)) {
+            cJSON_Delete(root);
+            set_err(err, errlen, "existing config file is not a valid JSON object");
+            return -1;
+        }
+    } else if (read_err[0] != '\0') {
+        set_err(err, errlen, read_err);
+        return -1;
+    } else {
+        root = cJSON_CreateObject();
+        if (!root) {
+            set_err(err, errlen, "out of memory creating config JSON");
+            return -1;
+        }
+    }
+
+    cJSON *wx = cJSON_GetObjectItemCaseSensitive(root, "wechat");
+    if (!wx) {
+        wx = cJSON_CreateObject();
+        if (!wx || !cJSON_AddItemToObject(root, "wechat", wx)) {
+            cJSON_Delete(wx);
+            cJSON_Delete(root);
+            set_err(err, errlen, "out of memory updating wechat config");
+            return -1;
+        }
+    } else if (!cJSON_IsObject(wx)) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "config 'wechat' must be a JSON object");
+        return -1;
+    }
+
+    if (set_json_string(wx, "token", token) != 0 ||
+        (base_url && base_url[0] && set_json_string(wx, "base_url", base_url) != 0)) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory setting wechat credentials");
+        return -1;
+    }
+
+    char *printed = cJSON_Print(root);
+    cJSON_Delete(root);
+    if (!printed) {
+        set_err(err, errlen, "failed to serialize config JSON");
+        return -1;
+    }
+
+    char tmp_path[1024];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
+    if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+        free(printed);
+        set_err(err, errlen, "config path is too long");
+        return -1;
+    }
+
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        free(printed);
+        set_err(err, errlen, "cannot create temporary config file");
+        return -1;
+    }
+    int write_err = (fchmod(fd, 0600) != 0 ||
+                     write_all_fd(fd, printed, strlen(printed)) != 0 ||
+                     write_all_fd(fd, "\n", 1) != 0 ||
+                     fsync(fd) != 0);
+    int close_err = (close(fd) != 0);
+    free(printed);
+    if (write_err || close_err) {
+        unlink(tmp_path);
+        set_err(err, errlen, "failed to write config file");
+        return -1;
+    }
+    if (rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        set_err(err, errlen, "failed to replace config file");
+        return -1;
     }
     return 0;
 }

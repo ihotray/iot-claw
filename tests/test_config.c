@@ -259,11 +259,78 @@ static void test_mqtt_and_wechat_parsing(void) {
     test_remove_tree(dir);
 }
 
+static void test_save_wechat_credentials(void) {
+    char dir[512];
+    test_make_tmpdir(dir, sizeof(dir));
+    char path[600];
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    test_write_file(path,
+        "{\n"
+        "  \"model\": \"custom-model\",\n"
+        "  \"api_key\": \"sk-keep\",\n"
+        "  \"wechat\": {\n"
+        "    \"enabled\": true,\n"
+        "    \"base_url\": \"http://127.0.0.1:9999\",\n"
+        "    \"token\": \"old-tok\",\n"
+        "    \"session\": \"wx-keep\"\n"
+        "  }\n"
+        "}\n");
+
+    char err[256];
+    TEST_ASSERT(config_save_wechat_credentials(
+                    path, "new-tok-123", "https://ilinkai.weixin.qq.com", err, sizeof(err)) == 0);
+
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(strcmp(cfg.model, "custom-model") == 0);
+    TEST_ASSERT(strcmp(cfg.api_key, "sk-keep") == 0);
+    TEST_ASSERT(cfg.wechat.enabled == 1);
+    TEST_ASSERT(strcmp(cfg.wechat.token, "new-tok-123") == 0);
+    TEST_ASSERT(strcmp(cfg.wechat.base_url, "https://ilinkai.weixin.qq.com") == 0);
+    TEST_ASSERT(strcmp(cfg.wechat.session, "wx-keep") == 0);
+
+    /* Creating a new file when path does not exist */
+    char fresh[600];
+    snprintf(fresh, sizeof(fresh), "%s/fresh.json", dir);
+    TEST_ASSERT(config_save_wechat_credentials(
+                    fresh, "fresh-tok", "https://ilinkai.weixin.qq.com", err, sizeof(err)) == 0);
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, fresh, err, sizeof(err)) == 0);
+    TEST_ASSERT(strcmp(cfg.wechat.token, "fresh-tok") == 0);
+    TEST_ASSERT(strcmp(cfg.wechat.base_url, "https://ilinkai.weixin.qq.com") == 0);
+
+    /* Invalid JSON must fail without clobbering */
+    char bad[600];
+    snprintf(bad, sizeof(bad), "%s/bad.json", dir);
+    test_write_file(bad, "{ not json");
+    TEST_ASSERT(config_save_wechat_credentials(
+                    bad, "tok", "https://ilinkai.weixin.qq.com", err, sizeof(err)) == -1);
+
+    /* Invalid base_url scheme and overlong token/base_url rejected */
+    TEST_ASSERT(config_save_wechat_credentials(
+                    path, "tok", "ftp://bad.example.com", err, sizeof(err)) == -1);
+    char big_tok[600];
+    memset(big_tok, 'x', sizeof(big_tok) - 1);
+    big_tok[sizeof(big_tok) - 1] = '\0';
+    TEST_ASSERT(config_save_wechat_credentials(
+                    path, big_tok, "https://ilinkai.weixin.qq.com", err, sizeof(err)) == -1);
+    char big_url[300];
+    memcpy(big_url, "https://", 8);
+    memset(big_url + 8, 'a', sizeof(big_url) - 9);
+    big_url[sizeof(big_url) - 1] = '\0';
+    TEST_ASSERT(config_save_wechat_credentials(
+                    path, "tok", big_url, err, sizeof(err)) == -1);
+
+    test_remove_tree(dir);
+}
+
 int main(void) {
     test_defaults_then_overrides();
     test_missing_file_and_errors();
     test_validate();
     test_mqtt_and_wechat_parsing();
+    test_save_wechat_credentials();
     printf("test_config: OK\n");
     return 0;
 }

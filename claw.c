@@ -297,7 +297,20 @@ static int claw_wechat_login(const struct claw_option *opts) {
         fprintf(stderr, "iot-claw: error: config 'wechat.base_url' must start with http:// or https://\n");
         return -1;
     }
-    return wechat_qr_login(cfg.wechat.base_url, &s_signo);
+    struct wechat_login_result res;
+    if (wechat_qr_login(cfg.wechat.base_url, &s_signo, &res) != 0) {
+        return -1;
+    }
+    if (config_save_wechat_credentials(config_path, res.token, res.base_url,
+                                       err, sizeof(err)) != 0) {
+        fprintf(stderr, "iot-claw: warning: failed to save WeChat token to %s: %s\n",
+                config_path, err);
+        return -1;
+    }
+    printf("Saved wechat.token and wechat.base_url to %s (set wechat.enabled=true to enable)\n",
+           config_path);
+    fflush(stdout);
+    return 0;
 }
 
 int claw_main(const struct claw_option *opts) {
