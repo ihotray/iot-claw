@@ -16,6 +16,7 @@
 #define WECHAT_MAX_CONSECUTIVE_FAILS 3
 #define WECHAT_SEND_MAX_ATTEMPTS 3
 #define WECHAT_SEND_RETRY_DELAY_MS 2000
+#define WECHAT_MAX_SEND_JOBS 64
 
 #define WECHAT_MSG_TYPE_BOT 2
 #define WECHAT_MSG_STATE_FINISH 2
@@ -36,6 +37,7 @@ struct wechat_channel {
     char task_context_token[512];
     struct mg_timer *poll_timer;
     struct wechat_send_job *send_jobs;
+    size_t send_job_count;
     int poll_timeout_sec;
     int poll_in_flight;
     int consecutive_fails;
@@ -190,18 +192,33 @@ static char *extract_message_text(const cJSON *msg) {
     return out;
 }
 
+static int valid_wechat_field(const char *s, size_t max_buf) {
+    if (!s || !s[0]) return 0;
+    size_t len = strlen(s);
+    if (len >= max_buf) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7F) return 0;
+    }
+    return 1;
+}
+
 static void handle_inbound_msg(struct wechat_channel *w, const cJSON *msg) {
     if (!cJSON_IsObject(msg) || w->stopped) return;
     const cJSON *from = cJSON_GetObjectItemCaseSensitive(msg, "from_user_id");
     if (!cJSON_IsString(from) || !from->valuestring || !from->valuestring[0]) return;
+    if (!valid_wechat_field(from->valuestring, sizeof(w->inbound_user_id))) {
+        MG_ERROR(("wechat: invalid or overly long from_user_id; rejected"));
+        return;
+    }
 
     char *text = extract_message_text(msg);
     if (!text) return;
 
     const cJSON *ct = cJSON_GetObjectItemCaseSensitive(msg, "context_token");
     w->inbound_context_token[0] = '\0';
-    if (!cJSON_IsString(ct) || !ct->valuestring || !ct->valuestring[0]) {
-        MG_ERROR(("wechat: message from %s missing context_token; rejected", from->valuestring));
+    if (!cJSON_IsString(ct) || !valid_wechat_field(ct->valuestring, sizeof(w->inbound_context_token))) {
+        MG_ERROR(("wechat: message from %s has missing/invalid context_token; rejected", from->valuestring));
         free(text);
         return;
     }
@@ -344,7 +361,10 @@ static void remove_send_job(struct wechat_channel *w, struct wechat_send_job *jo
     if (!w || !job) return;
     struct wechat_send_job **pp = &w->send_jobs;
     while (*pp && *pp != job) pp = &(*pp)->next;
-    if (*pp) *pp = job->next;
+    if (*pp) {
+        *pp = job->next;
+        if (w->send_job_count > 0) w->send_job_count--;
+    }
     if (job->retry_timer) {
         mg_timer_free(&w->mgr->timers, job->retry_timer);
         mg_free(job->retry_timer);
@@ -487,6 +507,7 @@ static void wechat_destroy(struct channel *ch) {
         job = next;
     }
     w->send_jobs = NULL;
+    w->send_job_count = 0;
     free(w->get_updates_buf);
     free(w);
 }
@@ -531,6 +552,11 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
     cJSON_Delete(root);
     if (!body) return -1;
 
+    if (w->send_job_count >= WECHAT_MAX_SEND_JOBS) {
+        MG_ERROR(("wechat: send queue full (%zu pending); dropping reply", w->send_job_count));
+        free(body);
+        return -1;
+    }
     struct wechat_send_job *job = (struct wechat_send_job *)calloc(1, sizeof(*job));
     if (!job) {
         free(body);
@@ -540,6 +566,7 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
     job->body = body;
     job->next = w->send_jobs;
     w->send_jobs = job;
+    w->send_job_count++;
     start_send_job(job);
     return 0;
 }

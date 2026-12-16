@@ -39,24 +39,25 @@ static void set_error_flag(int *is_error, int value) {
 
 static void *lua_limited_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     struct lua_alloc_state *st = (struct lua_alloc_state *)ud;
+    size_t old_size = ptr ? osize : 0;
     if (nsize == 0) {
         if (ptr) {
-            if (st->used >= osize) st->used -= osize;
+            if (st->used >= old_size) st->used -= old_size;
             else st->used = 0;
             free(ptr);
         }
         return NULL;
     }
-    if (nsize > osize) {
-        size_t grow = nsize - osize;
+    if (nsize > old_size) {
+        size_t grow = nsize - old_size;
         if (st->used > st->limit || grow > st->limit - st->used) return NULL;
     }
     void *np = realloc(ptr, nsize);
     if (!np) return NULL;
-    if (nsize >= osize) {
-        st->used += nsize - osize;
-    } else if (st->used >= osize - nsize) {
-        st->used -= osize - nsize;
+    if (nsize >= old_size) {
+        st->used += nsize - old_size;
+    } else if (st->used >= old_size - nsize) {
+        st->used -= old_size - nsize;
     } else {
         st->used = 0;
     }

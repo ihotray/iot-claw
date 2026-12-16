@@ -38,7 +38,12 @@ static void parse_args(int argc, char *argv[], struct claw_option *opts) {
             opts->tui_mode = 1;
         } else if (strcmp(argv[i], "-v") == 0) {
             if (++i >= argc) usage(argv[0], opts);
-            opts->debug_level = atoi(argv[i]);
+            char *endp = NULL;
+            long lvl = strtol(argv[i], &endp, 10);
+            if (!argv[i][0] || (endp && *endp != '\0') || lvl < 0 || lvl > 4) {
+                usage(argv[0], opts);
+            }
+            opts->debug_level = (int)lvl;
         } else {
             usage(argv[0], opts);
         }

@@ -7,6 +7,7 @@
 #include "utils/cJSON.h"
 
 #define MQTT_MAX_PAYLOAD_BYTES (32 * 1024)
+#define MQTT_CONNECT_TIMEOUT_MS 15000ULL
 
 struct mqtt_channel {
     struct channel ch;
@@ -15,6 +16,7 @@ struct mqtt_channel {
     struct mg_connection *conn;
     struct mg_timer *timer;
     int active_keepalive;
+    uint64_t connect_started;
     uint64_t ping_active;
     uint64_t pong_active;
     char inbound_reply_topic[256];
@@ -53,8 +55,22 @@ static void mqtt_ev_error_cb(struct mg_connection *c, void *ev_data) {
 }
 
 static void mqtt_ev_poll_cb(struct mg_connection *c, struct mqtt_channel *m) {
-    if (m->active_keepalive <= 0 || !m->connected) return;
     uint64_t now = mg_millis();
+    if (!m->connected) {
+        uint64_t timeout_ms = MQTT_CONNECT_TIMEOUT_MS;
+        if (m->active_keepalive > 0) {
+            uint64_t ka_ms = (uint64_t)m->active_keepalive * 1000ULL;
+            if (ka_ms < timeout_ms) timeout_ms = ka_ms;
+            if (timeout_ms < 2000ULL) timeout_ms = 2000ULL;
+        }
+        if (m->connect_started && now > m->connect_started &&
+            now - m->connect_started > timeout_ms) {
+            MG_INFO(("mqtt connect/CONNACK timeout"));
+            c->is_closing = 1;
+        }
+        return;
+    }
+    if (m->active_keepalive <= 0) return;
     uint64_t limit_ms = (uint64_t)(m->active_keepalive + 3) * 1000ULL;
     if (m->pong_active && now > m->pong_active && now - m->pong_active > limit_ms) {
         MG_INFO(("mqtt client connection timeout"));
@@ -66,6 +82,7 @@ static void mqtt_ev_close_cb(struct mqtt_channel *m) {
     MG_INFO(("mqtt client connection closed"));
     m->conn = NULL;
     m->connected = 0;
+    m->connect_started = 0;
 }
 
 static void mqtt_ev_mqtt_open_cb(struct mg_connection *c, struct mqtt_channel *m, void *ev_data) {
@@ -73,6 +90,7 @@ static void mqtt_ev_mqtt_open_cb(struct mg_connection *c, struct mqtt_channel *m
     if (ack != 0) return;
 
     m->connected = 1;
+    m->connect_started = 0;
     uint64_t now = mg_millis();
     m->ping_active = now;
     m->pong_active = now;
@@ -226,6 +244,7 @@ static void timer_mqtt_fn(void *arg) {
 
         m->active_keepalive = m->cfg.keepalive;
         m->conn = mg_mqtt_connect(m->mgr, m->cfg.url, &opts, mqtt_cb, m);
+        m->connect_started = m->conn ? now : 0;
         m->ping_active = now;
         m->pong_active = now;
     } else if (m->connected && m->active_keepalive > 0) {

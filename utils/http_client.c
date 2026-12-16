@@ -68,6 +68,10 @@ static void complete_error(struct http_ctx *ctx, const char *msg) {
 
 static void complete_stream_ok(struct http_ctx *ctx) {
     if (ctx->completed) return;
+    if (ctx->pending_error) {
+        complete_error(ctx, ctx->pending_error);
+        return;
+    }
     struct http_response resp;
     memset(&resp, 0, sizeof(resp));
     resp.status = ctx->stream_status;
@@ -129,24 +133,26 @@ static void set_pending_error(struct mg_connection *c, struct http_ctx *ctx, con
     c->is_closing = 1;
 }
 
-static void emit_stream_bytes(struct mg_connection *c, struct http_ctx *ctx,
-                              const char *data, size_t len) {
-    if (len == 0 || ctx->completed) return;
+static int emit_stream_bytes(struct mg_connection *c, struct http_ctx *ctx,
+                             const char *data, size_t len) {
+    if (len == 0 || ctx->completed) return 0;
+    if (ctx->pending_error) return -1;
     if (ctx->stream_bytes + len > ctx->max_response_bytes) {
         set_pending_error(c, ctx, "stream response exceeded max size");
-        return;
+        return -1;
     }
     ctx->stream_bytes += len;
     if (ctx->on_chunk) ctx->on_chunk(ctx->userdata, data, len);
-    if (!ctx->completed && ctx->stream_has_length &&
+    if (!ctx->completed && !ctx->pending_error && ctx->stream_has_length &&
         ctx->stream_bytes >= ctx->stream_expected_len) {
         complete_stream_ok(ctx);
         c->is_closing = 1;
     }
+    return ctx->pending_error ? -1 : 0;
 }
 
 static void drain_chunked_stream(struct mg_connection *c, struct http_ctx *ctx) {
-    while (c->recv.len > 0 && !ctx->completed && !ctx->chunk_done) {
+    while (c->recv.len > 0 && !ctx->completed && !ctx->chunk_done && !ctx->pending_error) {
         if (ctx->chunk_expect_crlf) {
             if (c->recv.len < 2) return;
             mg_iobuf_del(&c->recv, 0, 2);
@@ -155,8 +161,9 @@ static void drain_chunked_stream(struct mg_connection *c, struct http_ctx *ctx) 
         }
         if (ctx->chunk_remaining > 0) {
             size_t take = c->recv.len < ctx->chunk_remaining ? c->recv.len : ctx->chunk_remaining;
-            emit_stream_bytes(c, ctx, (const char *)c->recv.buf, take);
+            int rc = emit_stream_bytes(c, ctx, (const char *)c->recv.buf, take);
             mg_iobuf_del(&c->recv, 0, take);
+            if (rc != 0) return;
             ctx->chunk_remaining -= take;
             if (ctx->chunk_remaining == 0) ctx->chunk_expect_crlf = 1;
             continue;
@@ -195,11 +202,11 @@ static void drain_chunked_stream(struct mg_connection *c, struct http_ctx *ctx) 
 }
 
 static void drain_stream(struct mg_connection *c, struct http_ctx *ctx) {
-    if (!ctx->streaming || ctx->completed) return;
+    if (!ctx->streaming || ctx->completed || ctx->pending_error) return;
     if (ctx->is_chunked) {
         drain_chunked_stream(c, ctx);
     } else if (c->recv.len > 0) {
-        emit_stream_bytes(c, ctx, (const char *)c->recv.buf, c->recv.len);
+        (void)emit_stream_bytes(c, ctx, (const char *)c->recv.buf, c->recv.len);
         mg_iobuf_del(&c->recv, 0, c->recv.len);
     }
 }

@@ -390,9 +390,50 @@ static void test_large_messages_and_history_byte_budget(void) {
     TEST_ASSERT(memory_history_count(m) == 2);
     const cJSON *h = memory_history(m);
     TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 0), "content")), "second") == 0);
+    memory_destroy(m);
+
+    /* Reload must preserve >4 MiB assistant line across tail-read boundary. */
+    m = create_mem(ws, "big", 10);
+    TEST_ASSERT(m != NULL);
+    TEST_ASSERT(memory_history_count(m) == 2);
+    h = memory_history(m);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 0), "content")), "second") == 0);
+    TEST_ASSERT(strlen(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 1), "content"))) == content_len);
     free(c1);
     free(c2);
     memory_destroy(m);
+
+    /* Truncated hashed filename (~<hash>) must not collide with an un-truncated key containing -<hash>. */
+    char long_key[220];
+    strcpy(long_key, "wechat_");
+    memset(long_key + 7, 'a', 194);
+    long_key[7 + 194] = '\0';
+
+    char spoof_key[220];
+    strcpy(spoof_key, "wechat_");
+    memset(spoof_key + 7, 'a', 176);
+    strcpy(spoof_key + 7 + 176, "-3ab2619ed2641894");
+
+    struct memory *m_long = create_mem(ws, long_key, 10);
+    struct memory *m_spoof = create_mem(ws, spoof_key, 10);
+    TEST_ASSERT(m_long != NULL && m_spoof != NULL);
+    cJSON *tl = make_pair("from-long", "reply-long");
+    cJSON *ts = make_pair("from-spoof", "reply-spoof");
+    TEST_ASSERT(memory_append_turn(m_long, tl) == 0);
+    TEST_ASSERT(memory_append_turn(m_spoof, ts) == 0);
+    cJSON_Delete(tl);
+    cJSON_Delete(ts);
+    memory_destroy(m_long);
+    memory_destroy(m_spoof);
+
+    m_long = create_mem(ws, long_key, 10);
+    m_spoof = create_mem(ws, spoof_key, 10);
+    TEST_ASSERT(memory_history_count(m_long) == 2);
+    TEST_ASSERT(memory_history_count(m_spoof) == 2);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(memory_history(m_long), 0), "content")), "from-long") == 0);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(memory_history(m_spoof), 0), "content")), "from-spoof") == 0);
+    memory_destroy(m_long);
+    memory_destroy(m_spoof);
     test_remove_tree(ws);
 }
 

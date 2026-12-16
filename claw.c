@@ -130,6 +130,10 @@ int claw_init(void **priv, void *opts) {
         goto fail;
     }
     if (o->workspace && o->workspace[0]) {
+        if (strlen(o->workspace) >= sizeof(p->cfg.workspace)) {
+            fprintf(stderr, "iot-claw: error: workspace path is too long\n");
+            goto fail;
+        }
         snprintf(p->cfg.workspace, sizeof(p->cfg.workspace), "%s", o->workspace);
     }
     if (o->tui_mode) {

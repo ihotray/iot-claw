@@ -691,6 +691,55 @@ static void test_sse_keepalive_timeout_and_activity_extension(void) {
     mg_mgr_free(&mgr);
 }
 
+static void noop_chunk(void *ud, const char *data, size_t len) {
+    (void)ud;
+    (void)data;
+    (void)len;
+}
+
+static void test_chunked_sse_overflow_same_read(void) {
+    /* Chunked SSE exceeding max_response_bytes with 0\r\n\r\n in the same read must return error. */
+    const char *chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"0123456789abcdef0123456789abcdef0123456789abcdef\"}}]}\n\n";
+    char raw[1024];
+    snprintf(raw, sizeof(raw),
+             "HTTP/1.1 200 OK\r\n"
+             "Content-Type: text/event-stream\r\n"
+             "Transfer-Encoding: chunked\r\n"
+             "Connection: close\r\n\r\n"
+             "%zx\r\n%s\r\n"
+             "0\r\n\r\n",
+             strlen(chunk), chunk);
+    struct mock_server srv;
+    mock_start_raw(&srv, raw);
+
+    struct mg_mgr mgr;
+    mg_log_set(MG_LL_ERROR);
+    mg_mgr_init(&mgr);
+    char url[256];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/chat/completions", srv.port);
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "POST";
+    req.url = url;
+    req.headers = "";
+    req.timeout_sec = 5;
+    req.max_response_bytes = 64;
+    req.on_chunk = noop_chunk;
+
+    struct raw_http_state st;
+    memset(&st, 0, sizeof(st));
+    TEST_ASSERT(http_request_async(&mgr, &req, on_raw_http_done, &st) == 0);
+    double deadline = now_ms() + 3000;
+    while (!st.done && now_ms() < deadline) mg_mgr_poll(&mgr, 10);
+    TEST_ASSERT(st.done == 1);
+    TEST_ASSERT(st.error != NULL);
+    TEST_ASSERT(strstr(st.error, "exceeded max size") != NULL);
+    free(st.body);
+    free(st.error);
+    mock_finish(&srv);
+    mg_mgr_free(&mgr);
+}
+
 int main(void) {
     test_url_and_build_request();
     test_parse_response();
@@ -701,6 +750,7 @@ int main(void) {
     test_generic_provider_vtable();
     test_sse_streaming_text_and_tool_calls();
     test_sse_keepalive_timeout_and_activity_extension();
+    test_chunked_sse_overflow_same_read();
     printf("test_openai: OK\n");
     return 0;
 }

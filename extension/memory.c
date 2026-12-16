@@ -9,7 +9,7 @@
 #include "utils/fs_util.h"
 
 #define MEMORY_MAX_FILE_BYTES (4 * 1024 * 1024)
-#define MEMORY_LOAD_TAIL_BYTES (4 * 1024 * 1024)
+#define MEMORY_LOAD_TAIL_BYTES (8 * 1024 * 1024)
 #define MEMORY_MAX_MESSAGE_BYTES (8UL * 1024UL * 1024UL)
 #define MEMORY_MAX_HISTORY_BYTES (8UL * 1024UL * 1024UL)
 #define MEMORY_NAME_MAX 200
@@ -247,7 +247,8 @@ static char *encode_component(const char *key) {
         hash *= 1099511628211ULL;
     }
     char suffix[32];
-    snprintf(suffix, sizeof(suffix), "-%016llx", (unsigned long long)hash);
+    /* '~' is never emitted by key_char_safe, so hashed names cannot collide with un-truncated names. */
+    snprintf(suffix, sizeof(suffix), "~%016llx", (unsigned long long)hash);
     size_t suffix_len = strlen(suffix);
     size_t keep = MEMORY_NAME_MAX - suffix_len;
     char *bounded = (char *)malloc(keep + suffix_len + 1);
@@ -306,12 +307,40 @@ struct memory *memory_create(const char *sessions_dir, const char *session_key, 
             return NULL;
         }
         int prev = fgetc(f);
+        if (prev != '\n') {
+            /* Scan backward to the start of the straddling line so valid large lines are not dropped. */
+            off_t min_off = offset > (off_t)MEMORY_MAX_MESSAGE_BYTES
+                                ? offset - (off_t)MEMORY_MAX_MESSAGE_BYTES
+                                : 0;
+            off_t scan = offset;
+            char buf[4096];
+            int found_nl = 0;
+            while (scan > min_off) {
+                size_t step = (size_t)(scan - min_off);
+                if (step > sizeof(buf)) step = sizeof(buf);
+                scan -= (off_t)step;
+                if (fseek(f, scan, SEEK_SET) != 0) break;
+                size_t got = fread(buf, 1, step, f);
+                if (got == 0) break;
+                for (size_t i = got; i > 0; i--) {
+                    if (buf[i - 1] == '\n') {
+                        offset = scan + (off_t)i;
+                        found_nl = 1;
+                        break;
+                    }
+                }
+                if (found_nl) break;
+            }
+            if (!found_nl) {
+                if (scan == 0) offset = 0;
+                else skip_partial = 1;
+            }
+        }
         if (fseek(f, offset, SEEK_SET) != 0) {
             fclose(f);
             memory_destroy(mem);
             return NULL;
         }
-        skip_partial = (prev != '\n');
     }
     char *line = NULL;
     size_t cap = 0;

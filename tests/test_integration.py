@@ -1822,6 +1822,212 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("answer-A", text)
         self.assertNotIn("secret-B", text)
 
+    def test_mqtt_connack_timeout_recovers(self):
+        import socket
+
+        def encode_rem_len(n):
+            out = bytearray()
+            while True:
+                b = n % 128
+                n //= 128
+                if n > 0:
+                    b |= 0x80
+                out.append(b)
+                if n == 0:
+                    break
+            return bytes(out)
+
+        def read_exact(sock, n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError()
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def read_packet(sock):
+            hdr = read_exact(sock, 1)[0]
+            mult = 1
+            rem = 0
+            while True:
+                b = read_exact(sock, 1)[0]
+                rem += (b & 0x7F) * mult
+                if (b & 0x80) == 0:
+                    break
+                mult *= 128
+            payload = read_exact(sock, rem) if rem > 0 else b""
+            return hdr, payload
+
+        def build_publish(topic, data):
+            tb = topic.encode("utf-8")
+            db = data.encode("utf-8")
+            body = len(tb).to_bytes(2, "big") + tb + bytes([0x00]) + db
+            return bytes([0x30]) + encode_rem_len(len(body)) + body
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(2)
+        srv.settimeout(8)
+        self.addCleanup(srv.close)
+
+        received = []
+        done_event = threading.Event()
+        broker_err = []
+
+        def broker_thread():
+            try:
+                # 1st connection: accept TCP and read CONNECT, but never send CONNACK.
+                c1, _ = srv.accept()
+                c1.settimeout(5)
+                try:
+                    hdr, _ = read_packet(c1)
+                    assert (hdr >> 4) == 1
+                    # Wait until client times out and reconnects on c2.
+                    c2, _ = srv.accept()
+                finally:
+                    c1.close()
+
+                c2.settimeout(5)
+                with c2:
+                    hdr, _ = read_packet(c2)
+                    assert (hdr >> 4) == 1
+                    connack = bytes([0x00, 0x00, 0x00])
+                    c2.sendall(bytes([0x20, len(connack)]) + connack)
+                    hdr, payload = read_packet(c2)
+                    assert (hdr >> 4) == 8
+                    c2.sendall(bytes([0x90, 0x04]) + payload[:2] + bytes([0x00, 0x00]))
+                    c2.sendall(build_publish("iot-claw/request", "after-timeout"))
+                    while True:
+                        hdr, payload = read_packet(c2)
+                        if (hdr >> 4) == 3:
+                            tlen = int.from_bytes(payload[:2], "big")
+                            topic = payload[2 : 2 + tlen].decode("utf-8")
+                            off = 2 + tlen
+                            prop_len = payload[off]
+                            msg = payload[off + 1 + prop_len :].decode("utf-8")
+                            received.append((topic, msg))
+                            done_event.set()
+                            break
+            except Exception as e:
+                broker_err.append(e)
+
+        t = threading.Thread(target=broker_thread, daemon=True)
+        t.start()
+        self.server.script([text_response("reconnected-ok")])
+        cw = self.start_session(
+            overrides={
+                "mqtt": {
+                    "enabled": True,
+                    "url": f"mqtt://127.0.0.1:{port}",
+                    "req_topic": "iot-claw/request",
+                    "resp_topic": "iot-claw/response",
+                    "qos": 0,
+                    "keepalive": 2,
+                    "session": "mqtt-connack",
+                }
+            },
+            session="ignored",
+            tui_mode=False,
+        )
+        self.assertTrue(done_event.wait(timeout=8))
+        t.join(timeout=2)
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+        self.assertEqual(broker_err, [])
+        self.assertEqual(received, [("iot-claw/response", "reconnected-ok")])
+
+    def test_wechat_rejects_overlong_user_and_token(self):
+        wx_sent = []
+        wx_sent_event = threading.Event()
+        poll_count = [0]
+
+        class WechatHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8"))
+                if self.path.endswith("/ilink/bot/getupdates"):
+                    poll_count[0] += 1
+                    if poll_count[0] == 1:
+                        resp = {
+                            "ret": 0,
+                            "errcode": 0,
+                            "get_updates_buf": "c1",
+                            "msgs": [
+                                {
+                                    "from_user_id": "u" * 260,
+                                    "context_token": "tok-ok",
+                                    "item_list": [{"type": 1, "text_item": {"text": "bad user"}}],
+                                },
+                                {
+                                    "from_user_id": "valid-user",
+                                    "context_token": "t" * 520,
+                                    "item_list": [{"type": 1, "text_item": {"text": "bad token"}}],
+                                },
+                                {
+                                    "from_user_id": "good-user",
+                                    "context_token": "good-token",
+                                    "item_list": [{"type": 1, "text_item": {"text": "good msg"}}],
+                                },
+                            ],
+                        }
+                    else:
+                        time.sleep(0.1)
+                        resp = {"ret": 0, "errcode": 0, "get_updates_buf": "c1", "msgs": []}
+                    data = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif self.path.endswith("/ilink/bot/sendmessage"):
+                    wx_sent.append(body)
+                    wx_sent_event.set()
+                    data = json.dumps({"ret": 0, "errcode": 0}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), WechatHandler)
+        wx_port = wx_srv.server_address[1]
+        wx_thread = threading.Thread(target=wx_srv.serve_forever, daemon=True)
+        wx_thread.start()
+        self.addCleanup(wx_srv.shutdown)
+        self.addCleanup(wx_srv.server_close)
+
+        self.server.script([text_response("only-good-reply")])
+        cw = self.start_session(
+            overrides={
+                "wechat": {
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 5,
+                    "session": "wx-overlong",
+                }
+            },
+            env={"IOT_CLAW_WECHAT_TOKEN": "wx-tok"},
+            session="ignored",
+            tui_mode=False,
+        )
+        self.assertTrue(wx_sent_event.wait(timeout=6))
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.server.request_count(), 1)
+        self.assertEqual(len(wx_sent), 1)
+        self.assertEqual(wx_sent[0]["msg"]["to_user_id"], "good-user")
+        self.assertEqual(wx_sent[0]["msg"]["item_list"][0]["text_item"]["text"], "only-good-reply")
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)

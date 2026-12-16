@@ -88,6 +88,12 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
         return -1;
     }
 
+    if (opts && opts->cancel && atomic_load_explicit(opts->cancel, memory_order_relaxed)) {
+        res->exit_code = -1;
+        set_error(res, "command cancelled");
+        return -1;
+    }
+
     const char *cwd = (opts && opts->cwd && opts->cwd[0]) ? opts->cwd : ".";
     int timeout_sec = (opts && opts->timeout_sec > 0) ? opts->timeout_sec : 15;
     size_t max_output = (opts && opts->max_output_bytes > 0) ? opts->max_output_bytes : 65536;
@@ -272,8 +278,13 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
 
     if (res->timed_out || canceled || poll_failed) {
         int st = 0;
-        kill_process_group(pid);
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        if (!child_done) {
+            kill_process_group(pid);
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+            }
+        } else {
+            /* Child already reaped; only kill remaining members of its process group, never pid directly. */
+            (void)kill(-pid, SIGKILL);
         }
         if (out_open) close(out_pipe[0]);
         if (err_open) close(err_pipe[0]);
