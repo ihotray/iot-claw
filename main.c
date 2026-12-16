@@ -50,7 +50,7 @@ int main(int argc, char *argv[]) {
         .config_path = "./config.json",
         .workspace = NULL,
         .tui_mode = 0,
-        .debug_level = MG_LL_INFO,
+        .debug_level = MG_LL_ERROR,
     };
 
     parse_args(argc, argv, &opts);
