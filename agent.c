@@ -26,12 +26,18 @@ struct agent_session {
     struct channel *ch;
     struct memory *mem;
     enum agent_state state;
+    unsigned long turn_id;
     int exit_pending;
     cJSON *staged;
     int tool_rounds;
     cJSON *pending_calls;
     int pending_index;
     char *current_call_id;
+};
+
+struct turn_cb_ctx {
+    struct agent_session *session;
+    unsigned long turn_id;
 };
 
 static char *trim_copy(const char *s) {
@@ -127,17 +133,29 @@ static void start_tool_call(struct agent_session *s, int index) {
         session_fail(s, "out of memory");
         return;
     }
-    int rc = tool_executor_run(s->core->executor, name_str, args_json, on_tool_done, s);
+    struct turn_cb_ctx *cb = (struct turn_cb_ctx *)malloc(sizeof(*cb));
+    if (!cb) {
+        free(args_json);
+        session_fail(s, "out of memory");
+        return;
+    }
+    cb->session = s;
+    cb->turn_id = s->turn_id;
+    int rc = tool_executor_run(s->core->executor, name_str, args_json, on_tool_done, cb);
     free(args_json);
     if (rc != 0) {
-        on_tool_done(s, 1, "{\"error\":\"tool failed to start\"}");
+        on_tool_done(cb, 1, "{\"error\":\"tool failed to start\"}");
     }
 }
 
 static void on_tool_done(void *ud, int is_error, const char *result) {
     (void)is_error;
-    struct agent_session *s = (struct agent_session *)ud;
-    if (!s || s->state != AGENT_WAIT_TOOL) return;
+    struct turn_cb_ctx *cb = (struct turn_cb_ctx *)ud;
+    if (!cb) return;
+    struct agent_session *s = cb->session;
+    unsigned long turn_id = cb->turn_id;
+    free(cb);
+    if (!s || s->state != AGENT_WAIT_TOOL || s->turn_id != turn_id) return;
     if (!s->staged) {
         session_fail(s, "internal error: no staged conversation");
         return;
@@ -192,8 +210,16 @@ static void handle_tool_calls(struct agent_session *s, cJSON *msg, cJSON *tool_c
 }
 
 static void on_llm_result(void *ud, struct provider_result result) {
-    struct agent_session *s = (struct agent_session *)ud;
-    if (!s || s->state != AGENT_WAIT_LLM) {
+    struct turn_cb_ctx *cb = (struct turn_cb_ctx *)ud;
+    if (!cb) {
+        cJSON_Delete(result.message);
+        free(result.error);
+        return;
+    }
+    struct agent_session *s = cb->session;
+    unsigned long turn_id = cb->turn_id;
+    free(cb);
+    if (!s || s->state != AGENT_WAIT_LLM || s->turn_id != turn_id) {
         cJSON_Delete(result.message);
         free(result.error);
         return;
@@ -276,18 +302,28 @@ static int start_request(struct agent_session *s) {
             if (dup) cJSON_AddItemToArray(messages, dup);
         }
     }
+    struct turn_cb_ctx *cb = (struct turn_cb_ctx *)malloc(sizeof(*cb));
+    if (!cb) {
+        cJSON_Delete(messages);
+        session_fail(s, "out of memory");
+        return -1;
+    }
+    cb->session = s;
+    cb->turn_id = s->turn_id;
     cJSON *tools_schema = tools_openai_schema(s->core->tools);
     const cJSON *tools_arg = (tools_schema && cJSON_GetArraySize(tools_schema) > 0) ? tools_schema : NULL;
-    int rc = provider_chat_async(s->core->provider, messages, tools_arg, on_llm_result, s);
+    int rc = provider_chat_async(s->core->provider, messages, tools_arg, on_llm_result, cb);
     cJSON_Delete(tools_schema);
     cJSON_Delete(messages);
     if (rc != 0) {
+        free(cb);
         session_fail(s, "failed to send request");
     }
     return rc;
 }
 
 static void start_task(struct agent_session *s, const char *msg) {
+    s->turn_id++;
     s->state = AGENT_WAIT_LLM;
     s->tool_rounds = 0;
     clear_pending_tools(s);
@@ -314,9 +350,13 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
         channel_send(ch,
             "Commands:\n"
             "  /help - show this help\n"
+            "  /stop - stop the current running task\n"
             "  /clear - clear conversation history\n"
-            "  /exit, /quit - exit iot-claw",
+            "  /exit - exit iot-claw",
             0);
+        channel_prompt(ch);
+    } else if (strcmp(msg, "/stop") == 0) {
+        channel_send(ch, "no active task", 0);
         channel_prompt(ch);
     } else if (strcmp(msg, "/clear") == 0) {
         if (memory_clear(s->mem) == 0) {
@@ -325,7 +365,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
             channel_send(ch, "failed to clear history", 1);
         }
         channel_prompt(ch);
-    } else if (strcmp(msg, "/exit") == 0 || strcmp(msg, "/quit") == 0) {
+    } else if (strcmp(msg, "/exit") == 0) {
         request_exit(s);
     } else {
         char buf[512];
@@ -335,7 +375,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
     }
 }
 
-void agent_handle_message(struct channel *ch, const char *text, void *ud) {
+static void agent_handle_message(struct channel *ch, const char *text, void *ud) {
     (void)ch;
     struct agent_session *s = (struct agent_session *)ud;
     if (!s) return;
@@ -346,9 +386,14 @@ void agent_handle_message(struct channel *ch, const char *text, void *ud) {
         return;
     }
     if (s->state != AGENT_IDLE) {
-        if (strcmp(msg, "/exit") == 0 || strcmp(msg, "/quit") == 0) {
-            s->exit_pending = 1;
-            channel_send(s->ch, "will exit after current task", 0);
+        if (strcmp(msg, "/stop") == 0) {
+            s->turn_id++;
+            channel_send(s->ch, "stopped", 0);
+            session_finish_turn(s);
+        } else if (strcmp(msg, "/exit") == 0) {
+            s->turn_id++;
+            session_reset_turn(s);
+            request_exit(s);
         } else {
             channel_send(s->ch, "busy: current task is still running", 1);
             channel_prompt(s->ch);
@@ -365,7 +410,7 @@ void agent_handle_message(struct channel *ch, const char *text, void *ud) {
     free(msg);
 }
 
-void agent_handle_eof(struct channel *ch, void *ud) {
+static void agent_handle_eof(struct channel *ch, void *ud) {
     (void)ch;
     struct agent_session *s = (struct agent_session *)ud;
     if (!s) return;

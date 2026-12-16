@@ -3,8 +3,6 @@
   "api_base": "https://api.openai.com/v1",
   "api_key": "",
   "workspace": "./workspace",
-  "session": "tui",
-  "tls_ca_file": "",
   "max_tool_iterations": 8,
   "max_history_messages": 40,
   "request_timeout_sec": 60,
@@ -13,5 +11,28 @@
     "timeout_sec": 15,
     "max_output_bytes": 65536,
     "cwd": ""
+  },
+  "tui": {
+    "enabled": true,
+    "session": "tui"
+  },
+  "mqtt": {
+    "enabled": false,
+    "url": "mqtt://127.0.0.1:1883",
+    "client_id": "iot-claw",
+    "username": "",
+    "password": "",
+    "req_topic": "iot-claw/request",
+    "resp_topic": "iot-claw/response",
+    "qos": 1,
+    "keepalive": 30,
+    "session": "mqtt"
+  },
+  "wechat": {
+    "enabled": false,
+    "base_url": "https://ilinkai.weixin.qq.com",
+    "token": "",
+    "poll_timeout_sec": 35,
+    "session": "wechat"
   }
 }

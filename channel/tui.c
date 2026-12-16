@@ -254,7 +254,8 @@ static const struct channel_ops s_tui_ops = {
     .prompt = tui_prompt_op,
 };
 
-struct channel *channel_create_tui(struct mg_mgr *mgr) {
+struct channel *channel_create_tui(struct mg_mgr *mgr, const struct claw_config *cfg) {
+    (void)cfg;
     if (!mgr) return NULL;
     struct tui_channel *t = (struct tui_channel *)calloc(1, sizeof(*t));
     if (!t) return NULL;

@@ -3,6 +3,6 @@
 
 #include "channel/channel.h"
 
-struct channel *channel_create_tui(struct mg_mgr *mgr);
+struct channel *channel_create_tui(struct mg_mgr *mgr, const struct claw_config *cfg);
 
 #endif

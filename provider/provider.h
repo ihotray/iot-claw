@@ -1,9 +1,13 @@
 #ifndef CLAW_PROVIDER_H
 #define CLAW_PROVIDER_H
 
+#include "config.h"
 #include "utils/cJSON.h"
+#include "utils/mongoose.h"
 
 struct provider;
+
+typedef struct provider *(*provider_create_fn)(struct mg_mgr *mgr, const struct claw_config *cfg);
 
 struct provider_result {
     cJSON *message;

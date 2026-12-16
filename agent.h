@@ -39,7 +39,4 @@ void agent_session_destroy(struct agent_session *session);
 enum agent_state agent_session_state(const struct agent_session *session);
 int agent_session_busy(const struct agent_session *session);
 
-void agent_handle_message(struct channel *ch, const char *text, void *ud);
-void agent_handle_eof(struct channel *ch, void *ud);
-
 #endif

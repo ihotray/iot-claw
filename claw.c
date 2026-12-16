@@ -7,7 +7,9 @@
 
 #include "agent.h"
 #include "channel/channel.h"
+#include "channel/mqtt.h"
 #include "channel/tui.h"
+#include "channel/wechat.h"
 #include "config.h"
 #include "extension/memory.h"
 #include "extension/skills.h"
@@ -94,7 +96,7 @@ static void claw_cleanup(struct claw_private *p) {
     }
     p->channel_count = 0;
     if (p->agent_core) agent_core_destroy(p->agent_core);
-    if (p->tools) tools_registry_destroy(p->tools);
+    if (p->tools) tools_destroy(p->tools);
     if (p->provider) provider_destroy(p->provider);
     if (p->skills) skills_destroy(p->skills);
 }
@@ -128,7 +130,7 @@ int claw_init(void **priv, void *opts) {
         snprintf(p->cfg.workspace, sizeof(p->cfg.workspace), "%s", o->workspace);
     }
     if (o->session && o->session[0]) {
-        snprintf(p->cfg.session, sizeof(p->cfg.session), "%s", o->session);
+        snprintf(p->cfg.tui.session, sizeof(p->cfg.tui.session), "%s", o->session);
     }
     if (p->cfg.shell.cwd[0] == '\0') {
         snprintf(p->cfg.shell.cwd, sizeof(p->cfg.shell.cwd), "%s", p->cfg.workspace);
@@ -141,7 +143,7 @@ int claw_init(void **priv, void *opts) {
         fprintf(stderr, "iot-claw: error: %s\n", err);
         goto fail;
     }
-    if (secret_resolve_api_key(&p->cfg, err, sizeof(err)) != 0) {
+    if (secret_resolve_all(&p->cfg, err, sizeof(err)) != 0) {
         fprintf(stderr, "iot-claw: error: %s\n", err);
         goto fail;
     }
@@ -188,18 +190,31 @@ int claw_init(void **priv, void *opts) {
         goto fail;
     }
 
-    struct channel *tui = channel_create_tui(&p->mgr);
-    if (!tui) {
-        fprintf(stderr, "iot-claw: error: cannot create TUI channel\n");
-        goto fail;
-    }
-    if (claw_attach_channel(p, tui, p->cfg.session) != 0) {
-        channel_destroy(tui);
-        goto fail;
+    const struct {
+        const char *name;
+        int enabled;
+        const char *session;
+        channel_create_fn create;
+    } channel_specs[] = {
+        {"tui",    p->cfg.tui.enabled,    p->cfg.tui.session,    channel_create_tui},
+        {"mqtt",   p->cfg.mqtt.enabled,   p->cfg.mqtt.session,   channel_create_mqtt},
+        {"wechat", p->cfg.wechat.enabled, p->cfg.wechat.session, channel_create_wechat},
+    };
+    for (size_t i = 0; i < sizeof(channel_specs) / sizeof(channel_specs[0]); i++) {
+        if (!channel_specs[i].enabled) continue;
+        struct channel *ch = channel_specs[i].create(&p->mgr, &p->cfg);
+        if (!ch) {
+            fprintf(stderr, "iot-claw: error: cannot create %s channel\n", channel_specs[i].name);
+            goto fail;
+        }
+        if (claw_attach_channel(p, ch, channel_specs[i].session) != 0) {
+            channel_destroy(ch);
+            goto fail;
+        }
     }
 
-    fprintf(stderr, "iot-claw: model=%s workspace=%s session=%s skills=%zu tools=%zu\n",
-            p->cfg.model, p->cfg.workspace, p->cfg.session,
+    fprintf(stderr, "iot-claw: model=%s workspace=%s channels=%zu skills=%zu tools=%zu\n",
+            p->cfg.model, p->cfg.workspace, p->channel_count,
             skills_count(p->skills), tools_count(p->tools));
     fflush(stderr);
 

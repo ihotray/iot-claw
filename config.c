@@ -22,13 +22,27 @@ void config_defaults(struct claw_config *cfg) {
     snprintf(cfg->model, sizeof(cfg->model), "%s", "gpt-4o-mini");
     snprintf(cfg->api_base, sizeof(cfg->api_base), "%s", "https://api.openai.com/v1");
     snprintf(cfg->workspace, sizeof(cfg->workspace), "%s", "./workspace");
-    snprintf(cfg->session, sizeof(cfg->session), "%s", "tui");
+    cfg->tui.enabled = 1;
+    snprintf(cfg->tui.session, sizeof(cfg->tui.session), "%s", "tui");
     cfg->max_tool_iterations = 8;
     cfg->max_history_messages = 40;
     cfg->request_timeout_sec = 60;
     cfg->shell.enabled = 1;
     cfg->shell.timeout_sec = 15;
     cfg->shell.max_output_bytes = 65536;
+
+    cfg->mqtt.enabled = 0;
+    snprintf(cfg->mqtt.client_id, sizeof(cfg->mqtt.client_id), "%s", "iot-claw");
+    snprintf(cfg->mqtt.req_topic, sizeof(cfg->mqtt.req_topic), "%s", "iot-claw/request");
+    snprintf(cfg->mqtt.resp_topic, sizeof(cfg->mqtt.resp_topic), "%s", "iot-claw/response");
+    cfg->mqtt.qos = 1;
+    cfg->mqtt.keepalive = 30;
+    snprintf(cfg->mqtt.session, sizeof(cfg->mqtt.session), "%s", "mqtt");
+
+    cfg->wechat.enabled = 0;
+    snprintf(cfg->wechat.base_url, sizeof(cfg->wechat.base_url), "%s", "https://ilinkai.weixin.qq.com");
+    cfg->wechat.poll_timeout_sec = 35;
+    snprintf(cfg->wechat.session, sizeof(cfg->wechat.session), "%s", "wechat");
 }
 
 static char *read_entire_file(const char *path, size_t *out_len, char *err, size_t errlen) {
@@ -128,6 +142,19 @@ static int parse_size_field(cJSON *root, const char *name, size_t *dst, char *er
     return 0;
 }
 
+static int parse_bool_field(cJSON *root, const char *name, int *dst, char *err, size_t errlen) {
+    cJSON *item = cJSON_GetObjectItemCaseSensitive(root, name);
+    if (!item) return 0;
+    if (!cJSON_IsBool(item)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "config field '%s' must be a boolean", name);
+        set_err(err, errlen, msg);
+        return -1;
+    }
+    *dst = cJSON_IsTrue(item) ? 1 : 0;
+    return 0;
+}
+
 static int parse_shell(cJSON *root, struct shell_config *shell, char *err, size_t errlen) {
     cJSON *sh = cJSON_GetObjectItemCaseSensitive(root, "shell");
     if (!sh) return 0;
@@ -135,17 +162,57 @@ static int parse_shell(cJSON *root, struct shell_config *shell, char *err, size_
         set_err(err, errlen, "config field 'shell' must be an object");
         return -1;
     }
-    cJSON *enabled = cJSON_GetObjectItemCaseSensitive(sh, "enabled");
-    if (enabled) {
-        if (!cJSON_IsBool(enabled)) {
-            set_err(err, errlen, "config field 'shell.enabled' must be a boolean");
-            return -1;
-        }
-        shell->enabled = cJSON_IsTrue(enabled) ? 1 : 0;
-    }
+    if (parse_bool_field(sh, "enabled", &shell->enabled, err, errlen) != 0) return -1;
     if (parse_int_field(sh, "timeout_sec", &shell->timeout_sec, err, errlen) != 0) return -1;
     if (parse_size_field(sh, "max_output_bytes", &shell->max_output_bytes, err, errlen) != 0) return -1;
     if (parse_string_field(sh, "cwd", shell->cwd, sizeof(shell->cwd), err, errlen) != 0) return -1;
+    return 0;
+}
+
+static int parse_tui(cJSON *root, struct tui_config *tui, char *err, size_t errlen) {
+    cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "tui");
+    if (!obj) return 0;
+    if (!cJSON_IsObject(obj)) {
+        set_err(err, errlen, "config field 'tui' must be an object");
+        return -1;
+    }
+    if (parse_bool_field(obj, "enabled", &tui->enabled, err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "session", tui->session, sizeof(tui->session), err, errlen) != 0) return -1;
+    return 0;
+}
+
+static int parse_mqtt(cJSON *root, struct mqtt_config *mqtt, char *err, size_t errlen) {
+    cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "mqtt");
+    if (!obj) return 0;
+    if (!cJSON_IsObject(obj)) {
+        set_err(err, errlen, "config field 'mqtt' must be an object");
+        return -1;
+    }
+    if (parse_bool_field(obj, "enabled", &mqtt->enabled, err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "url", mqtt->url, sizeof(mqtt->url), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "client_id", mqtt->client_id, sizeof(mqtt->client_id), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "username", mqtt->username, sizeof(mqtt->username), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "password", mqtt->password, sizeof(mqtt->password), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "req_topic", mqtt->req_topic, sizeof(mqtt->req_topic), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "resp_topic", mqtt->resp_topic, sizeof(mqtt->resp_topic), err, errlen) != 0) return -1;
+    if (parse_int_field(obj, "qos", &mqtt->qos, err, errlen) != 0) return -1;
+    if (parse_int_field(obj, "keepalive", &mqtt->keepalive, err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "session", mqtt->session, sizeof(mqtt->session), err, errlen) != 0) return -1;
+    return 0;
+}
+
+static int parse_wechat(cJSON *root, struct wechat_config *wechat, char *err, size_t errlen) {
+    cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "wechat");
+    if (!obj) return 0;
+    if (!cJSON_IsObject(obj)) {
+        set_err(err, errlen, "config field 'wechat' must be an object");
+        return -1;
+    }
+    if (parse_bool_field(obj, "enabled", &wechat->enabled, err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "base_url", wechat->base_url, sizeof(wechat->base_url), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "token", wechat->token, sizeof(wechat->token), err, errlen) != 0) return -1;
+    if (parse_int_field(obj, "poll_timeout_sec", &wechat->poll_timeout_sec, err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "session", wechat->session, sizeof(wechat->session), err, errlen) != 0) return -1;
     return 0;
 }
 
@@ -181,13 +248,16 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
     if (parse_string_field(root, "model", cfg->model, sizeof(cfg->model), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "api_base", cfg->api_base, sizeof(cfg->api_base), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "api_key", cfg->api_key, sizeof(cfg->api_key), err, errlen) != 0) rc = -1;
-    else if (parse_string_field(root, "tls_ca_file", cfg->tls_ca_file, sizeof(cfg->tls_ca_file), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "workspace", cfg->workspace, sizeof(cfg->workspace), err, errlen) != 0) rc = -1;
-    else if (parse_string_field(root, "session", cfg->session, sizeof(cfg->session), err, errlen) != 0) rc = -1;
+    else if (parse_string_field(root, "session", cfg->tui.session, sizeof(cfg->tui.session), err, errlen) != 0) rc = -1;
+    else if (parse_bool_field(root, "tui_enabled", &cfg->tui.enabled, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "max_tool_iterations", &cfg->max_tool_iterations, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "max_history_messages", &cfg->max_history_messages, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "request_timeout_sec", &cfg->request_timeout_sec, err, errlen) != 0) rc = -1;
     else if (parse_shell(root, &cfg->shell, err, errlen) != 0) rc = -1;
+    else if (parse_tui(root, &cfg->tui, err, errlen) != 0) rc = -1;
+    else if (parse_mqtt(root, &cfg->mqtt, err, errlen) != 0) rc = -1;
+    else if (parse_wechat(root, &cfg->wechat, err, errlen) != 0) rc = -1;
 
     cJSON_Delete(root);
     return rc;
@@ -211,8 +281,8 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "config 'workspace' must not be empty");
         return -1;
     }
-    if (cfg->session[0] == '\0') {
-        set_err(err, errlen, "config 'session' must not be empty");
+    if (cfg->tui.enabled && cfg->tui.session[0] == '\0') {
+        set_err(err, errlen, "config 'tui.session' must not be empty");
         return -1;
     }
     if (cfg->max_tool_iterations < 1) {
@@ -239,6 +309,46 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         struct stat st;
         if (stat(cfg->shell.cwd, &st) != 0 || !S_ISDIR(st.st_mode)) {
             set_err(err, errlen, "config 'shell.cwd' must be an existing directory");
+            return -1;
+        }
+    }
+    if (!cfg->tui.enabled && !cfg->mqtt.enabled && !cfg->wechat.enabled) {
+        set_err(err, errlen, "at least one channel (tui, mqtt, or wechat) must be enabled");
+        return -1;
+    }
+    if (cfg->mqtt.enabled) {
+        if (cfg->mqtt.url[0] == '\0') {
+            set_err(err, errlen, "config 'mqtt.url' must not be empty when mqtt is enabled");
+            return -1;
+        }
+        if (cfg->mqtt.req_topic[0] == '\0' || cfg->mqtt.resp_topic[0] == '\0') {
+            set_err(err, errlen, "config 'mqtt.req_topic' and 'mqtt.resp_topic' must not be empty");
+            return -1;
+        }
+        if (cfg->mqtt.qos < 0 || cfg->mqtt.qos > 1) {
+            set_err(err, errlen, "config 'mqtt.qos' must be 0 or 1");
+            return -1;
+        }
+        if (cfg->mqtt.keepalive < 0 || cfg->mqtt.keepalive > 3600) {
+            set_err(err, errlen, "config 'mqtt.keepalive' must be between 0 and 3600");
+            return -1;
+        }
+        if (cfg->mqtt.session[0] == '\0') {
+            set_err(err, errlen, "config 'mqtt.session' must not be empty");
+            return -1;
+        }
+    }
+    if (cfg->wechat.enabled) {
+        if (cfg->wechat.base_url[0] == '\0') {
+            set_err(err, errlen, "config 'wechat.base_url' must not be empty when wechat is enabled");
+            return -1;
+        }
+        if (cfg->wechat.poll_timeout_sec < 1 || cfg->wechat.poll_timeout_sec > 300) {
+            set_err(err, errlen, "config 'wechat.poll_timeout_sec' must be between 1 and 300");
+            return -1;
+        }
+        if (cfg->wechat.session[0] == '\0') {
+            set_err(err, errlen, "config 'wechat.session' must not be empty");
             return -1;
         }
     }

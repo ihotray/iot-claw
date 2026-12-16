@@ -1,9 +1,12 @@
 #ifndef CLAW_CHANNEL_H
 #define CLAW_CHANNEL_H
 
+#include "config.h"
 #include "utils/mongoose.h"
 
 struct channel;
+
+typedef struct channel *(*channel_create_fn)(struct mg_mgr *mgr, const struct claw_config *cfg);
 
 struct channel_callbacks {
     void (*on_message)(struct channel *ch, const char *text, void *ud);

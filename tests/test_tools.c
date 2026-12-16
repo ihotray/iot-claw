@@ -102,8 +102,8 @@ static void test_registry_and_schema(void) {
     TEST_ASSERT(strstr(res, "error") != NULL);
     free(res);
 
-    tools_registry_destroy(reg);
-    tools_registry_destroy(reg2);
+    tools_destroy(reg);
+    tools_destroy(reg2);
     test_remove_tree(ws);
 }
 
@@ -127,7 +127,7 @@ static void test_invalid_and_duplicate_lua_skipped(void) {
     TEST_ASSERT(tools_has(reg, "text_stats") == 1);
     TEST_ASSERT(tools_has(reg, "broken") == 0);
     TEST_ASSERT(tools_has(reg, "nohandler") == 0);
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     test_remove_tree(ws);
 }
 
@@ -202,7 +202,7 @@ static void test_text_stats_and_errors(void) {
     TEST_ASSERT(is_error == 1 && strstr(res, "error") != NULL);
     free(res);
 
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     test_remove_tree(ws);
 }
 
@@ -234,7 +234,7 @@ static void test_shell_blocking(void) {
     TEST_ASSERT(strstr(res, "error") != NULL);
     free(res);
 
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     test_remove_tree(ws);
 }
 
@@ -288,7 +288,7 @@ static void test_hostile_lua_limits(void) {
         TEST_ASSERT(elapsed < 2.0);
         free(res);
     }
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     test_remove_tree(ws);
 }
 
@@ -348,7 +348,7 @@ static void test_custom_c_tool_registration(void) {
     TEST_ASSERT(cJSON_IsArray(schema) && cJSON_GetArraySize(schema) == 1);
     cJSON_Delete(schema);
 
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     TEST_ASSERT(s_custom_ctx_destroyed == 1);
 }
 

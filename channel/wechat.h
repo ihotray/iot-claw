@@ -3,6 +3,6 @@
 
 #include "channel/channel.h"
 
-struct channel *channel_create_wechat(void);
+struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_config *cfg);
 
 #endif

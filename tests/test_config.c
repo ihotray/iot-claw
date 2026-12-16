@@ -8,8 +8,8 @@ static void test_defaults_then_overrides(void) {
     TEST_ASSERT(strcmp(cfg.model, "gpt-4o-mini") == 0);
     TEST_ASSERT(strcmp(cfg.api_base, "https://api.openai.com/v1") == 0);
     TEST_ASSERT(strcmp(cfg.workspace, "./workspace") == 0);
-    TEST_ASSERT(strcmp(cfg.session, "tui") == 0);
-    TEST_ASSERT(cfg.tls_ca_file[0] == '\0');
+    TEST_ASSERT(strcmp(cfg.tui.session, "tui") == 0);
+    TEST_ASSERT(cfg.tui.enabled == 1);
     TEST_ASSERT(cfg.api_key[0] == '\0');
     TEST_ASSERT(cfg.max_tool_iterations == 8 && cfg.max_history_messages == 40 &&
                 cfg.request_timeout_sec == 60);
@@ -41,7 +41,7 @@ static void test_defaults_then_overrides(void) {
     TEST_ASSERT(strcmp(cfg.api_base, "http://127.0.0.1:9999/v1") == 0);
     TEST_ASSERT(strcmp(cfg.api_key, "cfg-key") == 0);
     TEST_ASSERT(strcmp(cfg.workspace, "/data/ws") == 0);
-    TEST_ASSERT(strcmp(cfg.session, "s1") == 0);
+    TEST_ASSERT(strcmp(cfg.tui.session, "s1") == 0);
     TEST_ASSERT(cfg.max_tool_iterations == 3);
     TEST_ASSERT(cfg.max_history_messages == 12);
     TEST_ASSERT(cfg.request_timeout_sec == 7);
@@ -130,12 +130,81 @@ static void test_validate(void) {
     snprintf(cfg.shell.cwd, sizeof(cfg.shell.cwd), "%s", dir);
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
     test_remove_tree(dir);
+
+    /* At least one channel must be enabled */
+    config_defaults(&cfg);
+    cfg.tui.enabled = 0;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+
+    /* MQTT enabled requires url */
+    config_defaults(&cfg);
+    cfg.mqtt.enabled = 1;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    snprintf(cfg.mqtt.url, sizeof(cfg.mqtt.url), "mqtt://127.0.0.1:1883");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+
+    /* WeChat enabled validation */
+    config_defaults(&cfg);
+    cfg.tui.enabled = 0;
+    cfg.wechat.enabled = 1;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+    cfg.wechat.base_url[0] = '\0';
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+}
+
+static void test_mqtt_and_wechat_parsing(void) {
+    char dir[512];
+    test_make_tmpdir(dir, sizeof(dir));
+    char path[600];
+    snprintf(path, sizeof(path), "%s/channels.json", dir);
+    test_write_file(path,
+        "{\n"
+        "  \"tui\": { \"enabled\": false, \"session\": \"tui-custom\" },\n"
+        "  \"mqtt\": {\n"
+        "    \"enabled\": true,\n"
+        "    \"url\": \"mqtt://127.0.0.1:1883\",\n"
+        "    \"client_id\": \"dev-1\",\n"
+        "    \"req_topic\": \"dev/in\",\n"
+        "    \"resp_topic\": \"dev/out\",\n"
+        "    \"qos\": 0,\n"
+        "    \"keepalive\": 15,\n"
+        "    \"session\": \"mqtt-s1\"\n"
+        "  },\n"
+        "  \"wechat\": {\n"
+        "    \"enabled\": true,\n"
+        "    \"base_url\": \"http://127.0.0.1:8080\",\n"
+        "    \"token\": \"wx-tok\",\n"
+        "    \"poll_timeout_sec\": 10,\n"
+        "    \"session\": \"wx-s1\"\n"
+        "  }\n"
+        "}\n");
+    struct claw_config cfg;
+    char err[256];
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(cfg.tui.enabled == 0);
+    TEST_ASSERT(strcmp(cfg.tui.session, "tui-custom") == 0);
+    TEST_ASSERT(cfg.mqtt.enabled == 1);
+    TEST_ASSERT(strcmp(cfg.mqtt.url, "mqtt://127.0.0.1:1883") == 0);
+    TEST_ASSERT(strcmp(cfg.mqtt.client_id, "dev-1") == 0);
+    TEST_ASSERT(strcmp(cfg.mqtt.req_topic, "dev/in") == 0);
+    TEST_ASSERT(strcmp(cfg.mqtt.resp_topic, "dev/out") == 0);
+    TEST_ASSERT(cfg.mqtt.qos == 0 && cfg.mqtt.keepalive == 15);
+    TEST_ASSERT(strcmp(cfg.mqtt.session, "mqtt-s1") == 0);
+    TEST_ASSERT(cfg.wechat.enabled == 1);
+    TEST_ASSERT(strcmp(cfg.wechat.base_url, "http://127.0.0.1:8080") == 0);
+    TEST_ASSERT(strcmp(cfg.wechat.token, "wx-tok") == 0);
+    TEST_ASSERT(cfg.wechat.poll_timeout_sec == 10);
+    TEST_ASSERT(strcmp(cfg.wechat.session, "wx-s1") == 0);
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+    test_remove_tree(dir);
 }
 
 int main(void) {
     test_defaults_then_overrides();
     test_missing_file_and_errors();
     test_validate();
+    test_mqtt_and_wechat_parsing();
     printf("test_config: OK\n");
     return 0;
 }

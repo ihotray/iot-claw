@@ -20,12 +20,12 @@ provider/
   openai.c/.h          OpenAI 兼容 Chat Completions
 channel/
   channel.c/.h         channel 抽象
-  tui.c/.h             终端行式交互
-  wechat.c/.h          占位（未启用）
-  mqtt.c/.h            占位（未启用）
+  tui.c/.h             终端行式交互（事件驱动）
+  mqtt.c/.h            MQTT 客户端通道（重连、保活、订阅/发布）
+  wechat.c/.h          微信 iLink Bot 通道（getupdates 长轮询 + sendmessage）
 utils/
   cJSON.c/.h           JSON 库
-  mongoose.c/.h        网络/事件/TLS（OpenSSL 后端）
+  mongoose.c/.h        网络/事件/内置 TLS（MG_TLS_BUILTIN）
   http_client.c/.h     异步 HTTP(S) 客户端
   fs_util.c/.h         目录创建工具
 workspace/
@@ -39,9 +39,7 @@ workspace/
 
 - C 编译器（GCC，gnu11）与 `make`
 - Lua 开发头文件和库（`-llua`，参考 iot-rpcd）
-- OpenSSL 开发头文件和库（`-lssl -lcrypto`，用于 mongoose OpenSSL TLS 后端）
 - `curl`（天气 skill 执行查询用）
-- HTTPS 时需要可用的 CA 证书包（默认 `/etc/ssl/certs/ca-certificates.crt`）
 
 ```bash
 make
@@ -63,7 +61,6 @@ make test
   "api_key": "",
   "workspace": "./workspace",
   "session": "tui",
-  "tls_ca_file": "",
   "max_tool_iterations": 8,
   "max_history_messages": 40,
   "request_timeout_sec": 60,
@@ -78,10 +75,13 @@ make test
 
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）。
-- `tls_ca_file` 可留空：留空时按顺序使用 `SSL_CERT_FILE` 环境变量或自动探测系统 CA bundle（`/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt`、`/etc/ssl/ca-bundle.pem`、`/etc/ssl/cert.pem` 等）；显式配置时按指定路径读取，缺失或不可读会在请求时报清晰错误。仅使用 HTTP 配置时不需要该文件存在。HTTPS 使用 mongoose 的 OpenSSL 后端校验证书，可直接加载完整系统 CA bundle（包括 SHA-1/PSS/SHA-3 等根证书），不会出现内置 TLS 解析器对不支持 OID 的刷屏错误。
+- HTTPS 使用 mongoose 内置 TLS（`MG_TLS_BUILTIN`）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过证书校验（`skip_verification = true`），不依赖 OpenSSL 或系统 CA 文件。
 - `workspace` 下包含 `skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史）。
 - `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪；磁盘 JSONL 保持追加式，`/clear` 才会清空。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
+- `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON），回复发布到 `resp_topic` 或指定 `reply_topic`。
+- `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息，通过 `ilink/bot/sendmessage` 回复；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`。
+- 设置 `"tui_enabled": false` 时可无终端后台运行（仅启用 MQTT/微信通道）。
 
 ### 命令行
 
@@ -100,8 +100,9 @@ make test
 启动后显示 `you> ` 提示符，输入内容回车发送。命令：
 
 - `/help`：查看命令帮助
+- `/stop`：立即终止当前正在进行的对话轮次（丢弃本轮暂存与在途回调，不退出进程）
 - `/clear`：清空当前会话历史（内存与 JSONL）
-- `/exit`、`/quit`（或 Ctrl-D/EOF）：退出；任务进行中会等待当前任务完成后退出
+- `/exit`：立即退出程序（Ctrl-D/EOF 会在当前任务完成后退出）
 
 同一个 channel 同时只执行一个任务；任务进行中再输入普通提示会收到 `error> busy: current task is still running` 并忽略该行。失败/超时的轮次整体丢弃，不会污染历史。
 
@@ -168,7 +169,7 @@ return {
 
 ## 手动验证天气查询
 
-1. `cp config.example.json config.json`，设置 `model`、`api_base`（HTTPS 时确保 `tls_ca_file` 指向系统 CA 文件），不要写入真实 Key。
+1. `cp config.example.json config.json`，设置 `model`、`api_base`，不要写入真实 Key。
 2. `export IOT_CLAW_API_KEY=sk-...`
 3. 构建并启动：`make && ./iot-claw -c config.json -w ./workspace`
 4. 在 `you> ` 后输入：`成都今天天气怎么样`

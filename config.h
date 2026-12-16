@@ -3,6 +3,11 @@
 
 #include <stddef.h>
 
+struct tui_config {
+    int enabled;
+    char session[128];
+};
+
 struct shell_config {
     int enabled;
     int timeout_sec;
@@ -10,17 +15,39 @@ struct shell_config {
     char cwd[512];
 };
 
+struct mqtt_config {
+    int enabled;
+    char url[256];
+    char client_id[128];
+    char username[128];
+    char password[128];
+    char req_topic[256];
+    char resp_topic[256];
+    int qos;
+    int keepalive;
+    char session[128];
+};
+
+struct wechat_config {
+    int enabled;
+    char base_url[256];
+    char token[512];
+    int poll_timeout_sec;
+    char session[128];
+};
+
 struct claw_config {
     char model[128];
     char api_base[512];
     char api_key[512];
-    char tls_ca_file[512];
     char workspace[512];
-    char session[128];
     int max_tool_iterations;
     int max_history_messages;
     int request_timeout_sec;
     struct shell_config shell;
+    struct tui_config tui;
+    struct mqtt_config mqtt;
+    struct wechat_config wechat;
 };
 
 void config_defaults(struct claw_config *cfg);

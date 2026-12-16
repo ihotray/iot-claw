@@ -92,10 +92,10 @@ static void mock_finish(struct mock_server *s) {
 
 struct done_state {
     int done;
-    struct openai_result result;
+    struct provider_result result;
 };
 
-static void on_done(void *ud, struct openai_result result) {
+static void on_done(void *ud, struct provider_result result) {
     struct done_state *s = (struct done_state *)ud;
     s->done = 1;
     s->result = result;
@@ -162,7 +162,7 @@ static void test_url_and_build_request(void) {
 
 static void test_parse_response(void) {
     const char *body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"pong\"}}]}";
-    struct openai_result r = openai_parse_response(200, body, strlen(body));
+    struct provider_result r = openai_parse_response(200, body, strlen(body));
     TEST_ASSERT(r.error == NULL);
     TEST_ASSERT(r.message != NULL);
     TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(r.message, "role")), "assistant") == 0);
@@ -212,20 +212,19 @@ static void test_async_http_roundtrip(void) {
     config_defaults(&cfg);
     snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%d/v1", srv.port);
     snprintf(cfg.api_key, sizeof(cfg.api_key), "test-key");
-    snprintf(cfg.tls_ca_file, sizeof(cfg.tls_ca_file), "/nonexistent/ca.pem");
     snprintf(cfg.model, sizeof(cfg.model), "mock");
     cfg.request_timeout_sec = 5;
 
     mg_log_set(MG_LL_ERROR);
     struct mg_mgr mgr;
     mg_mgr_init(&mgr);
-    struct openai_provider *p = openai_create(&mgr, &cfg);
+    struct provider *p = provider_create_openai(&mgr, &cfg);
     TEST_ASSERT(p != NULL);
 
     cJSON *messages = make_messages();
     struct done_state st;
     memset(&st, 0, sizeof(st));
-    TEST_ASSERT(openai_chat_async(p, messages, NULL, on_done, &st) == 0);
+    TEST_ASSERT(provider_chat_async(p, messages, NULL, on_done, &st) == 0);
     TEST_ASSERT(wait_done(&mgr, &st, 3000) == 1);
     TEST_ASSERT(st.result.error == NULL);
     TEST_ASSERT(st.result.message != NULL);
@@ -236,7 +235,7 @@ static void test_async_http_roundtrip(void) {
     TEST_ASSERT(strstr(srv.request, "POST /v1/chat/completions HTTP/1.1") == srv.request);
     TEST_ASSERT(strstr(srv.request, "Authorization: Bearer test-key") != NULL);
 
-    openai_destroy(p);
+    provider_destroy(p);
     mg_mgr_free(&mgr);
 }
 
@@ -248,25 +247,24 @@ static void test_async_http_500_and_timeout(void) {
     config_defaults(&cfg);
     snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%d/v1", srv.port);
     snprintf(cfg.api_key, sizeof(cfg.api_key), "test-key");
-    snprintf(cfg.tls_ca_file, sizeof(cfg.tls_ca_file), "/nonexistent/ca.pem");
     snprintf(cfg.model, sizeof(cfg.model), "mock");
 
     mg_log_set(MG_LL_ERROR);
     struct mg_mgr mgr;
     mg_mgr_init(&mgr);
-    struct openai_provider *p = openai_create(&mgr, &cfg);
+    struct provider *p = provider_create_openai(&mgr, &cfg);
     TEST_ASSERT(p != NULL);
     cJSON *messages = make_messages();
     struct done_state st;
     memset(&st, 0, sizeof(st));
-    TEST_ASSERT(openai_chat_async(p, messages, NULL, on_done, &st) == 0);
+    TEST_ASSERT(provider_chat_async(p, messages, NULL, on_done, &st) == 0);
     TEST_ASSERT(wait_done(&mgr, &st, 3000) == 1);
     TEST_ASSERT(st.result.message == NULL);
     TEST_ASSERT(st.result.error != NULL && strstr(st.result.error, "HTTP 500") != NULL);
     free(st.result.error);
     mock_finish(&srv);
     cJSON_Delete(messages);
-    openai_destroy(p);
+    provider_destroy(p);
     mg_mgr_free(&mgr);
 
     /* Timeout: 1s timeout against a 2s delayed response. */
@@ -277,12 +275,12 @@ static void test_async_http_500_and_timeout(void) {
     snprintf(cfg.model, sizeof(cfg.model), "mock");
     cfg.request_timeout_sec = 1;
     mg_mgr_init(&mgr);
-    p = openai_create(&mgr, &cfg);
+    p = provider_create_openai(&mgr, &cfg);
     TEST_ASSERT(p != NULL);
     messages = make_messages();
     memset(&st, 0, sizeof(st));
     double start = now_ms();
-    TEST_ASSERT(openai_chat_async(p, messages, NULL, on_done, &st) == 0);
+    TEST_ASSERT(provider_chat_async(p, messages, NULL, on_done, &st) == 0);
     TEST_ASSERT(wait_done(&mgr, &st, 3500) == 1);
     double elapsed = now_ms() - start;
     TEST_ASSERT(elapsed < 3000.0);
@@ -292,7 +290,7 @@ static void test_async_http_500_and_timeout(void) {
     free(st.result.error);
     mock_finish(&srv);
     cJSON_Delete(messages);
-    openai_destroy(p);
+    provider_destroy(p);
     mg_mgr_free(&mgr);
 }
 
@@ -331,26 +329,6 @@ static void test_tls_time_init(void) {
     TEST_ASSERT(diff < 5000);
 }
 
-static void test_default_ca_resolution(void) {
-    char dir[512];
-    test_make_tmpdir(dir, sizeof(dir));
-    char pem[700];
-    snprintf(pem, sizeof(pem), "%s/test_ca.pem", dir);
-    test_write_file(pem, "dummy");
-
-    TEST_ASSERT(strcmp(http_client_resolve_ca_file("/explicit/ca.pem"), "/explicit/ca.pem") == 0);
-
-    TEST_ASSERT(setenv("SSL_CERT_FILE", pem, 1) == 0);
-    TEST_ASSERT(strcmp(http_client_resolve_ca_file(""), pem) == 0);
-    TEST_ASSERT(strcmp(http_client_resolve_ca_file(NULL), pem) == 0);
-    TEST_ASSERT(unsetenv("SSL_CERT_FILE") == 0);
-
-    const char *sys = http_client_resolve_ca_file("");
-    TEST_ASSERT(sys != NULL);
-    TEST_ASSERT(access(sys, R_OK) == 0);
-    test_remove_tree(dir);
-}
-
 static void test_max_recv_cap_and_truncation(void) {
     TEST_ASSERT(MG_MAX_RECV_SIZE > 4UL * 1024UL * 1024UL);
 
@@ -370,7 +348,6 @@ static void test_max_recv_cap_and_truncation(void) {
     req.headers = "";
     req.timeout_sec = 5;
     req.max_response_bytes = 16;
-    req.ca_file = "/nonexistent/ca.pem";
 
     struct raw_http_state st;
     memset(&st, 0, sizeof(st));
@@ -442,7 +419,6 @@ int main(void) {
     test_async_http_roundtrip();
     test_async_http_500_and_timeout();
     test_tls_time_init();
-    test_default_ca_resolution();
     test_max_recv_cap_and_truncation();
     test_generic_provider_vtable();
     printf("test_openai: OK\n");

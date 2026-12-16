@@ -23,7 +23,7 @@ struct tool_def {
 struct tool_registry *tools_registry_create(void);
 int tools_register(struct tool_registry *reg, struct tool_def *def);
 struct tool_registry *tools_load(const struct claw_config *cfg);
-void tools_registry_destroy(struct tool_registry *reg);
+void tools_destroy(struct tool_registry *reg);
 cJSON *tools_openai_schema(const struct tool_registry *reg);
 size_t tools_count(const struct tool_registry *reg);
 int tools_has(const struct tool_registry *reg, const char *name);

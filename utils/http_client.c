@@ -4,7 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 #define HTTP_DEFAULT_TIMEOUT 30
 #define HTTP_DEFAULT_MAX_RESPONSE (4 * 1024 * 1024)
@@ -17,9 +16,6 @@ struct http_ctx {
     size_t body_len;
     int timeout_sec;
     size_t max_response_bytes;
-    char *ca_file;
-    const char *external_ca_data; /* borrowed from caller (must outlive request) */
-    char *owned_ca_data;          /* loaded on demand if external_ca_data is NULL */
     http_done_fn done;
     void *userdata;
     uint64_t deadline;
@@ -34,8 +30,6 @@ static void ctx_free(struct http_ctx *ctx) {
     free(ctx->url);
     free(ctx->headers);
     free(ctx->body);
-    free(ctx->ca_file);
-    free(ctx->owned_ca_data);
     free(ctx->pending_error);
     free(ctx);
 }
@@ -55,72 +49,6 @@ static void complete_error(struct http_ctx *ctx, const char *msg) {
     resp.error = err;
     deliver(ctx, &resp);
     free(err);
-}
-
-const char *http_client_resolve_ca_file(const char *configured) {
-    if (configured && configured[0] != '\0') return configured;
-    const char *env = getenv("SSL_CERT_FILE");
-    if (env && env[0] != '\0') return env;
-    static const char *candidates[] = {
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/ssl/cert.pem",
-        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-        "/usr/local/etc/ssl/cert.pem",
-        NULL
-    };
-    for (size_t i = 0; candidates[i]; i++) {
-        if (access(candidates[i], R_OK) == 0) return candidates[i];
-    }
-    return NULL;
-}
-
-static char *read_ca_file(const char *path) {
-    if (!path || !path[0]) return NULL;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    long size = ftell(f);
-    if (size <= 0) {
-        fclose(f);
-        return NULL;
-    }
-    rewind(f);
-    char *buf = (char *)malloc((size_t)size + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-    size_t n = fread(buf, 1, (size_t)size, f);
-    fclose(f);
-    if (n != (size_t)size) {
-        free(buf);
-        return NULL;
-    }
-    buf[n] = '\0';
-    return buf;
-}
-
-char *http_client_load_ca_bundle(const char *configured, char *err, size_t errlen) {
-    const char *ca_path = http_client_resolve_ca_file(configured);
-    if (!ca_path) {
-        if (err && errlen > 0) {
-            snprintf(err, errlen, "no system CA bundle found; set tls_ca_file or SSL_CERT_FILE");
-        }
-        return NULL;
-    }
-    char *data = read_ca_file(ca_path);
-    if (!data) {
-        if (err && errlen > 0) {
-            snprintf(err, errlen, "failed to load TLS CA file");
-        }
-        return NULL;
-    }
-    return data;
 }
 
 static void format_host_header(const struct http_ctx *ctx, struct mg_connection *c,
@@ -167,21 +95,10 @@ static void http_ev_connect_cb(struct mg_connection *c, struct http_ctx *ctx) {
         send_request(c, ctx);
         return;
     }
-    const char *ca_pem = ctx->external_ca_data;
-    if (!ca_pem) {
-        char err[160];
-        err[0] = '\0';
-        ctx->owned_ca_data = http_client_load_ca_bundle(ctx->ca_file, err, sizeof(err));
-        if (!ctx->owned_ca_data) {
-            set_pending_error(c, ctx, err[0] ? err : "failed to load TLS CA file");
-            return;
-        }
-        ca_pem = ctx->owned_ca_data;
-    }
     struct mg_tls_opts opts;
     memset(&opts, 0, sizeof(opts));
-    opts.ca = mg_str(ca_pem);
     opts.name = mg_url_host(ctx->url);
+    opts.skip_verification = true;
     mg_tls_init(c, &opts);
 }
 
@@ -286,8 +203,6 @@ static struct http_ctx *http_ctx_create(const struct http_request *req, http_don
     ctx->method = strdup(req->method);
     ctx->url = strdup(req->url);
     ctx->headers = copy_str_or_empty(req->headers);
-    ctx->ca_file = copy_str_or_empty(req->ca_file);
-    ctx->external_ca_data = (req->ca_data && req->ca_data[0]) ? req->ca_data : NULL;
     ctx->body_len = req->body_len;
     if (req->body && req->body_len > 0) {
         ctx->body = (char *)malloc(req->body_len);
@@ -298,7 +213,7 @@ static struct http_ctx *http_ctx_create(const struct http_request *req, http_don
     ctx->done = done;
     ctx->userdata = userdata;
     ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
-    if (!ctx->method || !ctx->url || !ctx->headers || !ctx->ca_file ||
+    if (!ctx->method || !ctx->url || !ctx->headers ||
         (req->body && req->body_len > 0 && !ctx->body)) {
         ctx_free(ctx);
         return NULL;

@@ -244,7 +244,6 @@ class ClawSession:
             "model": "mock-model",
             "api_base": api_base,
             "api_key": "",
-            "tls_ca_file": "",
             "workspace": workspace,
             "session": session,
             "max_tool_iterations": 8,
@@ -702,7 +701,7 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
 
-    def test_https_tls_and_missing_ca(self):
+    def test_https_tls_without_ca_verification(self):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         cert = os.path.join(repo_root, "tests", "tls_cert.pem")
         key = os.path.join(repo_root, "tests", "tls_key.pem")
@@ -710,76 +709,307 @@ class IntegrationTests(unittest.TestCase):
         self.addCleanup(https.stop)
         https.script([text_response("tls-pong")])
         cw = self.start_session(
-            overrides={"tls_ca_file": cert},
             session="tlsok",
             api_base=https.api_base,
         )
         cw.send("hi")
         out = cw.read_prompt(timeout=6)
         self.assertIn("assistant> tls-pong", out)
+        self.assertNotIn("unsupported OID", out)
+        self.assertNotIn("failed to parse certificate", out)
         self.assertEqual(https.request_count(), 1)
         cw.send("/exit")
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
 
-        # Empty tls_ca_file resolves the system CA via SSL_CERT_FILE.
-        https.script([text_response("sys-ca-ok")])
-        cw_env = self.start_session(
-            env={"SSL_CERT_FILE": cert},
-            session="tlssysca",
-            api_base=https.api_base,
-        )
-        cw_env.send("hi")
-        out = cw_env.read_prompt(timeout=6)
-        self.assertIn("assistant> sys-ca-ok", out)
-        cw_env.send("/exit")
-        code, _ = cw_env.wait_and_read()
-        self.assertEqual(code, 0)
+    def test_mqtt_channel_roundtrip(self):
+        import socket
 
-        # Missing CA: client connects to a plain TCP listener but must fail before TLS handshake.
-        cw2 = self.start_session(
-            overrides={"tls_ca_file": "/nonexistent/ca.pem"},
-            session="tlsbad",
-            api_base=f"https://127.0.0.1:{self.server.port}/v1",
-        )
-        cw2.send("hi")
-        out = cw2.read_prompt(timeout=5)
-        self.assertIn("error>", out)
-        self.assertIn("CA", out)
-        self.assertEqual(self.server.request_count(), 0)
-        cw2.send("/exit")
-        code, _ = cw2.wait_and_read()
-        self.assertEqual(code, 0)
+        def encode_rem_len(n):
+            out = bytearray()
+            while True:
+                b = n % 128
+                n //= 128
+                if n > 0:
+                    b |= 0x80
+                out.append(b)
+                if n == 0:
+                    break
+            return bytes(out)
 
-    def test_https_mixed_ca_bundle_no_parse_logs(self):
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cert = os.path.join(repo_root, "tests", "tls_cert.pem")
-        key = os.path.join(repo_root, "tests", "tls_key.pem")
-        bundle_path = os.path.join(self.workspace, "ca_bundle.pem")
-        system_bundle = "/etc/ssl/certs/ca-certificates.crt"
-        with open(bundle_path, "wb") as out:
-            if os.path.exists(system_bundle):
-                with open(system_bundle, "rb") as src:
-                    out.write(src.read())
-            with open(cert, "rb") as src:
-                out.write(src.read())
+        def read_exact(sock, n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError()
+                buf.extend(chunk)
+            return bytes(buf)
 
-        https = MockOpenAIServer(tls=True, certfile=cert, keyfile=key).start()
-        self.addCleanup(https.stop)
-        https.script([text_response("bundle-ok")])
+        def read_packet(sock):
+            hdr = read_exact(sock, 1)[0]
+            mult = 1
+            rem = 0
+            while True:
+                b = read_exact(sock, 1)[0]
+                rem += (b & 0x7F) * mult
+                if (b & 0x80) == 0:
+                    break
+                mult *= 128
+            payload = read_exact(sock, rem) if rem > 0 else b""
+            return hdr, payload
+
+        def build_publish(topic, data):
+            tb = topic.encode("utf-8")
+            db = data.encode("utf-8")
+            # MQTT 5.0 PUBLISH (QoS 0): topic + property_length(0) + payload
+            body = len(tb).to_bytes(2, "big") + tb + bytes([0x00]) + db
+            return bytes([0x30]) + encode_rem_len(len(body)) + body
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+        srv.settimeout(6)
+        self.addCleanup(srv.close)
+
+        received = []
+        ping_count = [0]
+        broker_err = []
+
+        def broker_thread():
+            try:
+                conn, _ = srv.accept()
+                conn.settimeout(6)
+                with conn:
+                    hdr, _ = read_packet(conn)
+                    assert (hdr >> 4) == 1  # CONNECT
+                    # MQTT 5.0 CONNACK with Server Keep Alive (0x13) = 1 second
+                    connack_body = bytes([0x00, 0x00, 0x03, 0x13, 0x00, 0x01])
+                    conn.sendall(bytes([0x20, len(connack_body)]) + connack_body)
+
+                    hdr, payload = read_packet(conn)
+                    assert (hdr >> 4) == 8  # SUBSCRIBE
+                    pid = payload[:2]
+                    # MQTT 5.0 SUBACK: packet_id + prop_len(0) + reason_code(0)
+                    conn.sendall(bytes([0x90, 0x04]) + pid + bytes([0x00, 0x00]))
+
+                    # 1. Plain text prompt -> default resp_topic
+                    conn.sendall(build_publish("iot-claw/request", "hello mqtt"))
+                    # 2. Receive reply PUBLISHes and verify PINGREQ using server keepalive=1s
+                    while True:
+                        hdr, payload = read_packet(conn)
+                        ptype = hdr >> 4
+                        if ptype == 3:  # PUBLISH
+                            tlen = int.from_bytes(payload[:2], "big")
+                            topic = payload[2 : 2 + tlen].decode("utf-8")
+                            qos = (hdr >> 1) & 0x03
+                            off = 2 + tlen
+                            if qos == 1:
+                                pid = payload[off : off + 2]
+                                off += 2
+                                # MQTT 5.0 PUBACK: packet_id + reason_code(0) + prop_len(0)
+                                conn.sendall(bytes([0x40, 0x04]) + pid + bytes([0x00, 0x00]))
+                            # Skip MQTT 5.0 PUBLISH properties length (1-byte varint for len < 128)
+                            prop_len = payload[off]
+                            off += 1 + prop_len
+                            msg = payload[off:].decode("utf-8")
+                            received.append((topic, msg))
+                            if len(received) == 1:
+                                conn.sendall(
+                                    build_publish(
+                                        "iot-claw/request",
+                                        json.dumps({"prompt": "json prompt", "reply_topic": "custom/reply"}),
+                                    )
+                                )
+                        elif ptype == 12:  # PINGREQ
+                            ping_count[0] += 1
+                            conn.sendall(bytes([0xD0, 0x00]))  # PINGRESP
+                        if len(received) >= 2 and ping_count[0] >= 1:
+                            break
+            except Exception as e:
+                broker_err.append(e)
+
+        t = threading.Thread(target=broker_thread, daemon=True)
+        t.start()
+
+        self.server.script([text_response("mqtt-reply-1"), text_response("mqtt-reply-2")])
         cw = self.start_session(
-            overrides={"tls_ca_file": bundle_path},
-            session="cabundle",
-            api_base=https.api_base,
+            overrides={
+                "mqtt": {
+                    "enabled": True,
+                    "url": f"mqtt://127.0.0.1:{port}",
+                    "req_topic": "iot-claw/request",
+                    "resp_topic": "iot-claw/response",
+                    "qos": 1,
+                    "keepalive": 60,
+                    "session": "mqtt-test",
+                }
+            },
+            session="tui-with-mqtt",
         )
-        cw.send("hi")
-        out = cw.read_prompt(timeout=6)
-        self.assertIn("assistant> bundle-ok", out)
-        self.assertNotIn("unsupported OID", out)
-        self.assertNotIn("failed to parse certificate", out)
+        t.join(timeout=8)
         cw.send("/exit")
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
+        self.assertEqual(broker_err, [])
+        self.assertGreaterEqual(ping_count[0], 1)
+        self.assertEqual(
+            received,
+            [("iot-claw/response", "mqtt-reply-1"), ("custom/reply", "mqtt-reply-2")],
+        )
+
+    def test_wechat_channel_roundtrip(self):
+        wx_sent = []
+        wx_headers = []
+        wx_sent_event = threading.Event()
+        poll_count = [0]
+
+        class WechatHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8"))
+                if self.path.endswith("/ilink/bot/getupdates"):
+                    poll_count[0] += 1
+                    if poll_count[0] == 1:
+                        resp = {
+                            "ret": 0,
+                            "errcode": 0,
+                            "get_updates_buf": "cursor-v2",
+                            "longpolling_timeout_ms": 5000,
+                            "msgs": [
+                                {
+                                    "from_user_id": "wx-user-1",
+                                    "context_token": "ctx-tok-abc",
+                                    "item_list": [
+                                        {"type": 1, "text_item": {"text": "hello wechat"}}
+                                    ],
+                                }
+                            ],
+                        }
+                    else:
+                        time.sleep(0.1)
+                        resp = {"ret": 0, "errcode": 0, "get_updates_buf": "cursor-v2", "msgs": []}
+                    data = json.dumps(resp).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif self.path.endswith("/ilink/bot/sendmessage"):
+                    wx_headers.append(dict(self.headers))
+                    wx_sent.append(body)
+                    wx_sent_event.set()
+                    data = json.dumps({"ret": 0, "errcode": 0}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), WechatHandler)
+        wx_port = wx_srv.server_address[1]
+        wx_thread = threading.Thread(target=wx_srv.serve_forever, daemon=True)
+        wx_thread.start()
+        self.addCleanup(wx_srv.shutdown)
+        self.addCleanup(wx_srv.server_close)
+
+        self.server.script([text_response("wechat-reply-ok")])
+        cw = self.start_session(
+            overrides={
+                "wechat": {
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 5,
+                    "session": "wechat-test",
+                }
+            },
+            env={"IOT_CLAW_WECHAT_TOKEN": "wx-secret-token"},
+            session="tui-with-wx",
+        )
+        self.assertTrue(wx_sent_event.wait(timeout=6))
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+        self.assertEqual(len(wx_sent), 1)
+        msg = wx_sent[0]["msg"]
+        self.assertEqual(msg["to_user_id"], "wx-user-1")
+        self.assertEqual(msg["context_token"], "ctx-tok-abc")
+        self.assertEqual(msg["message_type"], 2)
+        self.assertEqual(msg["item_list"][0]["text_item"]["text"], "wechat-reply-ok")
+        hdrs = {k.lower(): v for k, v in wx_headers[0].items()}
+        self.assertEqual(hdrs.get("authorization"), "Bearer wx-secret-token")
+        self.assertEqual(hdrs.get("ilink-app-id"), "bot")
+        self.assertTrue(hdrs.get("x-wechat-uin"))
+        sync_file = os.path.join(self.workspace, "wechat_sync_buf.txt")
+        self.assertTrue(os.path.exists(sync_file))
+        with open(sync_file, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "cursor-v2")
+
+    def test_stop_cancels_active_turn(self):
+        # 1. /stop when idle -> "no active task"
+        # 2. /stop during slow LLM request -> "stopped", stale reply discarded, next turn succeeds
+        # 3. /stop during slow shell tool -> "stopped", stale tool result discarded, next turn succeeds
+        self.server.script(
+            [
+                {"delay": 1.2, **text_response("stale-llm-reply")},
+                text_response("fresh-after-llm-stop"),
+                tool_call_response("shell", {"command": "sleep 1; printf stale-tool"}, "call_slow"),
+                text_response("fresh-after-tool-stop"),
+            ]
+        )
+        cw = self.start_session(session="stoptst")
+
+        cw.send("/stop")
+        out = cw.read_prompt()
+        self.assertIn("assistant> no active task", out)
+
+        # Cancel during LLM wait
+        cw.send("slow llm")
+        time.sleep(0.15)
+        cw.send("/stop")
+        out = cw.read_prompt(timeout=2)
+        self.assertIn("assistant> stopped", out)
+
+        cw.send("fresh 1")
+        out = cw.read_prompt(timeout=4)
+        self.assertIn("assistant> fresh-after-llm-stop", out)
+        self.assertNotIn("stale-llm-reply", out)
+
+        # Cancel during shell tool wait
+        cw.send("slow tool")
+        time.sleep(0.25)
+        cw.send("/stop")
+        out = cw.read_prompt(timeout=2)
+        self.assertIn("assistant> stopped", out)
+
+        cw.send("fresh 2")
+        out = cw.read_prompt(timeout=4)
+        self.assertIn("assistant> fresh-after-tool-stop", out)
+
+        cw.send("/exit")
+        code, tail = cw.wait_and_read()
+        self.assertEqual(code, 0)
+        self.assertNotIn("stale-llm-reply", tail)
+
+        # Verify cancelled turns were not persisted to JSONL history
+        hist_path = os.path.join(self.workspace, "sessions", "stoptst.jsonl")
+        with open(hist_path, "r", encoding="utf-8") as f:
+            hist = f.read()
+        self.assertIn("fresh-after-llm-stop", hist)
+        self.assertIn("fresh-after-tool-stop", hist)
+        self.assertNotIn("stale-llm-reply", hist)
+        self.assertNotIn("slow llm", hist)
+        self.assertNotIn("slow tool", hist)
 
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)

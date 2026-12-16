@@ -1,8 +1,278 @@
 #include "channel/mqtt.h"
 
-#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-struct channel *channel_create_mqtt(void) {
-    /* Placeholder for the first release; not enabled. */
-    return NULL;
+#include "utils/cJSON.h"
+
+struct mqtt_channel {
+    struct channel ch;
+    struct mg_mgr *mgr;
+    struct mqtt_config cfg;
+    struct mg_connection *conn;
+    struct mg_timer *timer;
+    int active_keepalive;
+    uint64_t ping_active;
+    uint64_t pong_active;
+    char reply_topic[256];
+    int connected;
+    int started;
+    int stopped;
+};
+
+static void mqtt_ev_open_cb(struct mg_connection *c, struct mqtt_channel *m) {
+    (void)c;
+    (void)m;
+    MG_INFO(("mqtt client connection created"));
+}
+
+static void mqtt_ev_connect_cb(struct mg_connection *c, struct mqtt_channel *m) {
+    if (!c->is_tls) return;
+    struct mg_tls_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.name = mg_url_host(m->cfg.url);
+    opts.skip_verification = true;
+    mg_tls_init(c, &opts);
+}
+
+static void mqtt_ev_error_cb(struct mg_connection *c, void *ev_data) {
+    MG_ERROR(("%lu %s", c->id, ev_data ? (const char *)ev_data : "mqtt error"));
+    c->is_closing = 1;
+}
+
+static void mqtt_ev_poll_cb(struct mg_connection *c, struct mqtt_channel *m) {
+    if (m->active_keepalive <= 0 || !m->connected) return;
+    uint64_t now = mg_millis();
+    uint64_t limit_ms = (uint64_t)(m->active_keepalive + 3) * 1000ULL;
+    if (m->pong_active && now > m->pong_active && now - m->pong_active > limit_ms) {
+        MG_INFO(("mqtt client connection timeout"));
+        c->is_closing = 1;
+    }
+}
+
+static void mqtt_ev_close_cb(struct mqtt_channel *m) {
+    MG_INFO(("mqtt client connection closed"));
+    m->conn = NULL;
+    m->connected = 0;
+}
+
+static void mqtt_ev_mqtt_open_cb(struct mg_connection *c, struct mqtt_channel *m, void *ev_data) {
+    uint8_t ack = ev_data ? *(uint8_t *)ev_data : 1;
+    if (ack != 0) return;
+
+    m->connected = 1;
+    uint64_t now = mg_millis();
+    m->ping_active = now;
+    m->pong_active = now;
+    MG_INFO(("connected to mqtt server: %s", m->cfg.url));
+
+    struct mg_mqtt_opts sub_opts;
+    memset(&sub_opts, 0, sizeof(sub_opts));
+    sub_opts.topic = mg_str(m->cfg.req_topic);
+    sub_opts.qos = (uint8_t)m->cfg.qos;
+    mg_mqtt_sub(c, &sub_opts);
+    MG_INFO(("subscribed to %s", m->cfg.req_topic));
+}
+
+static void mqtt_apply_server_keepalive(struct mqtt_channel *m, struct mg_mqtt_message *mm) {
+    struct mg_mqtt_prop prop;
+    size_t ofs = 0;
+    while ((ofs = mg_mqtt_next_prop(mm, &prop, ofs)) > 0) {
+        if (prop.id == MQTT_PROP_SERVER_KEEP_ALIVE) {
+            m->active_keepalive = (int)prop.iv;
+            uint64_t now = mg_millis();
+            m->ping_active = now;
+            m->pong_active = now;
+            MG_INFO(("mqtt server keepalive: %d s", m->active_keepalive));
+            break;
+        }
+    }
+}
+
+static void mqtt_ev_mqtt_cmd_cb(struct mqtt_channel *m, void *ev_data) {
+    struct mg_mqtt_message *mm = (struct mg_mqtt_message *)ev_data;
+    if (!mm) return;
+    if (mm->cmd == MQTT_CMD_CONNACK && mm->ack == 0) {
+        mqtt_apply_server_keepalive(m, mm);
+    } else if (mm->cmd == MQTT_CMD_PINGRESP) {
+        m->pong_active = mg_millis();
+    }
+}
+
+static void mqtt_ev_mqtt_msg_cb(struct mqtt_channel *m, void *ev_data) {
+    struct mg_mqtt_message *mm = (struct mg_mqtt_message *)ev_data;
+    if (!mm || mm->data.len == 0 || m->stopped) return;
+
+    MG_DEBUG(("received %.*s <- %.*s",
+              (int)mm->data.len, mm->data.buf,
+              (int)mm->topic.len, mm->topic.buf));
+
+    char *payload = (char *)malloc(mm->data.len + 1);
+    if (!payload) return;
+    memcpy(payload, mm->data.buf, mm->data.len);
+    payload[mm->data.len] = '\0';
+
+    snprintf(m->reply_topic, sizeof(m->reply_topic), "%s", m->cfg.resp_topic);
+    const char *text = payload;
+
+    cJSON *root = cJSON_ParseWithLength(payload, mm->data.len);
+    if (cJSON_IsObject(root)) {
+        cJSON *rt = cJSON_GetObjectItemCaseSensitive(root, "reply_topic");
+        if (cJSON_IsString(rt) && rt->valuestring && rt->valuestring[0]) {
+            snprintf(m->reply_topic, sizeof(m->reply_topic), "%s", rt->valuestring);
+        }
+        cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "prompt");
+        if (!cJSON_IsString(msg)) msg = cJSON_GetObjectItemCaseSensitive(root, "text");
+        if (cJSON_IsString(msg) && msg->valuestring) {
+            text = msg->valuestring;
+        }
+    }
+
+    if (text[0] != '\0' && m->ch.cb.on_message) {
+        m->ch.cb.on_message(&m->ch, text, m->ch.cb.ud);
+    }
+    cJSON_Delete(root);
+    free(payload);
+}
+
+static void mqtt_cb(struct mg_connection *c, int ev, void *ev_data) {
+    struct mqtt_channel *m = (struct mqtt_channel *)c->fn_data;
+    if (!m) return;
+
+    switch (ev) {
+        case MG_EV_OPEN:
+            mqtt_ev_open_cb(c, m);
+            break;
+        case MG_EV_CONNECT:
+            mqtt_ev_connect_cb(c, m);
+            break;
+        case MG_EV_ERROR:
+            mqtt_ev_error_cb(c, ev_data);
+            break;
+        case MG_EV_MQTT_OPEN:
+            mqtt_ev_mqtt_open_cb(c, m, ev_data);
+            break;
+        case MG_EV_MQTT_CMD:
+            mqtt_ev_mqtt_cmd_cb(m, ev_data);
+            break;
+        case MG_EV_MQTT_MSG:
+            mqtt_ev_mqtt_msg_cb(m, ev_data);
+            break;
+        case MG_EV_POLL:
+            mqtt_ev_poll_cb(c, m);
+            break;
+        case MG_EV_CLOSE:
+            mqtt_ev_close_cb(m);
+            break;
+        default:
+            break;
+    }
+}
+
+static void timer_mqtt_fn(void *arg) {
+    struct mqtt_channel *m = (struct mqtt_channel *)arg;
+    if (!m || m->stopped) return;
+    uint64_t now = mg_millis();
+
+    if (m->conn == NULL) {
+        struct mg_mqtt_opts opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.clean = true;
+        opts.version = 5;
+        opts.qos = (uint8_t)m->cfg.qos;
+        opts.keepalive = (uint16_t)m->cfg.keepalive;
+        if (m->cfg.client_id[0]) opts.client_id = mg_str(m->cfg.client_id);
+        if (m->cfg.username[0]) opts.user = mg_str(m->cfg.username);
+        if (m->cfg.password[0]) opts.pass = mg_str(m->cfg.password);
+
+        m->active_keepalive = m->cfg.keepalive;
+        m->conn = mg_mqtt_connect(m->mgr, m->cfg.url, &opts, mqtt_cb, m);
+        m->ping_active = now;
+        m->pong_active = now;
+    } else if (m->connected && m->active_keepalive > 0) {
+        if (now < m->ping_active) {
+            MG_INFO(("system time loopback"));
+            m->ping_active = now;
+            m->pong_active = now;
+        }
+        if (now - m->ping_active >= (uint64_t)m->active_keepalive * 1000ULL) {
+            mg_mqtt_ping(m->conn);
+            m->ping_active = now;
+        }
+    }
+}
+
+static int mqtt_start(struct channel *ch) {
+    struct mqtt_channel *m = (struct mqtt_channel *)ch->ctx;
+    if (!m || m->started) return 0;
+    m->stopped = 0;
+    m->started = 1;
+    m->timer = mg_timer_add(m->mgr, 1000, MG_TIMER_REPEAT | MG_TIMER_RUN_NOW, timer_mqtt_fn, m);
+    if (!m->timer) {
+        m->started = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static void mqtt_stop(struct channel *ch) {
+    struct mqtt_channel *m = (struct mqtt_channel *)ch->ctx;
+    if (!m) return;
+    m->stopped = 1;
+    m->connected = 0;
+    if (m->timer) {
+        mg_timer_free(&m->mgr->timers, m->timer);
+        m->timer = NULL;
+    }
+    if (m->conn) {
+        m->conn->fn_data = NULL;
+        m->conn->is_closing = 1;
+        m->conn = NULL;
+    }
+    m->started = 0;
+}
+
+static void mqtt_destroy(struct channel *ch) {
+    struct mqtt_channel *m = (struct mqtt_channel *)ch->ctx;
+    if (!m) return;
+    mqtt_stop(ch);
+    free(m);
+}
+
+static int mqtt_send(struct channel *ch, const char *text, int is_error) {
+    (void)is_error;
+    struct mqtt_channel *m = (struct mqtt_channel *)ch->ctx;
+    if (!m || m->stopped || !m->conn || !m->connected) return -1;
+
+    const char *topic = m->reply_topic[0] ? m->reply_topic : m->cfg.resp_topic;
+    struct mg_mqtt_opts pub_opts;
+    memset(&pub_opts, 0, sizeof(pub_opts));
+    pub_opts.topic = mg_str(topic);
+    pub_opts.message = mg_str(text ? text : "");
+    pub_opts.qos = (uint8_t)m->cfg.qos;
+    mg_mqtt_pub(m->conn, &pub_opts);
+    return 0;
+}
+
+static const struct channel_ops s_mqtt_ops = {
+    .name = "mqtt",
+    .start = mqtt_start,
+    .stop = mqtt_stop,
+    .destroy = mqtt_destroy,
+    .send = mqtt_send,
+    .prompt = NULL,
+};
+
+struct channel *channel_create_mqtt(struct mg_mgr *mgr, const struct claw_config *cfg) {
+    if (!mgr || !cfg || !cfg->mqtt.url[0]) return NULL;
+    struct mqtt_channel *m = (struct mqtt_channel *)calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    m->mgr = mgr;
+    m->cfg = cfg->mqtt;
+    m->active_keepalive = cfg->mqtt.keepalive;
+    snprintf(m->reply_topic, sizeof(m->reply_topic), "%s", cfg->mqtt.resp_topic);
+    m->ch.ops = &s_mqtt_ops;
+    m->ch.ctx = m;
+    return &m->ch;
 }

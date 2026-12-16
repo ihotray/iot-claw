@@ -9,25 +9,39 @@ static void test_env_override_and_fallback(void) {
     snprintf(cfg.api_key, sizeof(cfg.api_key), "config-key");
 
     TEST_ASSERT(setenv("IOT_CLAW_API_KEY", "env-key", 1) == 0);
-    TEST_ASSERT(secret_resolve_api_key(&cfg, err, sizeof(err)) == 0);
+    TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == 0);
     TEST_ASSERT(strcmp(cfg.api_key, "env-key") == 0);
 
     TEST_ASSERT(unsetenv("IOT_CLAW_API_KEY") == 0);
     snprintf(cfg.api_key, sizeof(cfg.api_key), "config-key");
-    TEST_ASSERT(secret_resolve_api_key(&cfg, err, sizeof(err)) == 0);
+    TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == 0);
     TEST_ASSERT(strcmp(cfg.api_key, "config-key") == 0);
 
     TEST_ASSERT(setenv("IOT_CLAW_API_KEY", "", 1) == 0);
     snprintf(cfg.api_key, sizeof(cfg.api_key), "config-key");
-    TEST_ASSERT(secret_resolve_api_key(&cfg, err, sizeof(err)) == 0);
+    TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == 0);
     TEST_ASSERT(strcmp(cfg.api_key, "config-key") == 0);
 
     TEST_ASSERT(unsetenv("IOT_CLAW_API_KEY") == 0);
     cfg.api_key[0] = '\0';
     snprintf(err, sizeof(err), "old");
-    TEST_ASSERT(secret_resolve_api_key(&cfg, err, sizeof(err)) == -1);
+    TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == -1);
     TEST_ASSERT(err[0] != '\0');
     TEST_ASSERT(cfg.api_key[0] == '\0');
+
+    /* WeChat token and MQTT password resolution */
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "k");
+    cfg.wechat.enabled = 1;
+    TEST_ASSERT(unsetenv("IOT_CLAW_WECHAT_TOKEN") == 0);
+    TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == -1);
+    TEST_ASSERT(setenv("IOT_CLAW_WECHAT_TOKEN", "wx-env", 1) == 0);
+    cfg.mqtt.enabled = 1;
+    TEST_ASSERT(setenv("IOT_CLAW_MQTT_PASSWORD", "mqtt-env-pw", 1) == 0);
+    TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == 0);
+    TEST_ASSERT(strcmp(cfg.wechat.token, "wx-env") == 0);
+    TEST_ASSERT(strcmp(cfg.mqtt.password, "mqtt-env-pw") == 0);
+    TEST_ASSERT(unsetenv("IOT_CLAW_WECHAT_TOKEN") == 0);
+    TEST_ASSERT(unsetenv("IOT_CLAW_MQTT_PASSWORD") == 0);
 }
 
 static void test_redaction(void) {

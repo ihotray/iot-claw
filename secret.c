@@ -8,23 +8,46 @@ static void set_err(char *err, size_t errlen, const char *msg) {
     if (err && errlen > 0) snprintf(err, errlen, "%s", msg);
 }
 
-int secret_resolve_api_key(struct claw_config *cfg, char *err, size_t errlen) {
+static int resolve_env_field(const char *env_name, char *dst, size_t dstlen, int required,
+                             const char *missing_msg, char *err, size_t errlen) {
+    const char *env = getenv(env_name);
+    if (env && env[0] != '\0') {
+        if (strlen(env) >= dstlen) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "%s is too long", env_name);
+            set_err(err, errlen, msg);
+            return -1;
+        }
+        snprintf(dst, dstlen, "%s", env);
+        return 0;
+    }
+    if (required && dst[0] == '\0') {
+        set_err(err, errlen, missing_msg);
+        return -1;
+    }
+    return 0;
+}
+
+int secret_resolve_all(struct claw_config *cfg, char *err, size_t errlen) {
     if (err && errlen > 0) err[0] = '\0';
     if (!cfg) {
         set_err(err, errlen, "null config");
         return -1;
     }
-    const char *env = getenv("IOT_CLAW_API_KEY");
-    if (env && env[0] != '\0') {
-        if (strlen(env) >= sizeof(cfg->api_key)) {
-            set_err(err, errlen, "IOT_CLAW_API_KEY is too long");
-            return -1;
-        }
-        snprintf(cfg->api_key, sizeof(cfg->api_key), "%s", env);
-        return 0;
+    if (resolve_env_field("IOT_CLAW_API_KEY", cfg->api_key, sizeof(cfg->api_key), 1,
+                          "missing API key: set IOT_CLAW_API_KEY or config api_key",
+                          err, errlen) != 0) {
+        return -1;
     }
-    if (cfg->api_key[0] == '\0') {
-        set_err(err, errlen, "missing API key: set IOT_CLAW_API_KEY or config api_key");
+    if (cfg->wechat.enabled &&
+        resolve_env_field("IOT_CLAW_WECHAT_TOKEN", cfg->wechat.token, sizeof(cfg->wechat.token), 1,
+                          "missing WeChat token: set IOT_CLAW_WECHAT_TOKEN or config wechat.token",
+                          err, errlen) != 0) {
+        return -1;
+    }
+    if (cfg->mqtt.enabled &&
+        resolve_env_field("IOT_CLAW_MQTT_PASSWORD", cfg->mqtt.password, sizeof(cfg->mqtt.password), 0,
+                          "", err, errlen) != 0) {
         return -1;
     }
     return 0;

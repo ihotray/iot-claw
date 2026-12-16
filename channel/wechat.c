@@ -1,8 +1,417 @@
 #include "channel/wechat.h"
 
-#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-struct channel *channel_create_wechat(void) {
-    /* Placeholder for the first release; not enabled. */
-    return NULL;
+#include "utils/cJSON.h"
+#include "utils/http_client.h"
+
+#define WECHAT_CHANNEL_VERSION "2.1.1"
+#define WECHAT_ILINK_APP_ID "bot"
+#define WECHAT_CLIENT_VERSION 131329
+#define WECHAT_MAX_RESPONSE_BYTES (2 * 1024 * 1024)
+#define WECHAT_RETRY_DELAY_MS 2000
+#define WECHAT_BACKOFF_DELAY_MS 30000
+#define WECHAT_MAX_CONSECUTIVE_FAILS 3
+
+#define WECHAT_MSG_TYPE_BOT 2
+#define WECHAT_MSG_STATE_FINISH 2
+#define WECHAT_ITEM_TYPE_TEXT 1
+#define WECHAT_ITEM_TYPE_VOICE 3
+
+struct wechat_channel {
+    struct channel ch;
+    struct mg_mgr *mgr;
+    struct wechat_config cfg;
+    char sync_buf_path[640];
+    char *get_updates_buf;
+    char active_user_id[256];
+    char active_context_token[512];
+    struct mg_timer *poll_timer;
+    int poll_timeout_sec;
+    int poll_in_flight;
+    int consecutive_fails;
+    unsigned long client_seq;
+    int started;
+    int stopped;
+};
+
+static void start_getupdates(struct wechat_channel *w);
+
+static void build_endpoint_url(const char *base_url, const char *endpoint, char *dst, size_t dstlen) {
+    size_t blen = strlen(base_url);
+    while (blen > 0 && base_url[blen - 1] == '/') blen--;
+    snprintf(dst, dstlen, "%.*s/%s", (int)blen, base_url, endpoint);
+}
+
+static void build_headers(const struct wechat_channel *w, char *dst, size_t dstlen) {
+    uint32_t rnd = 0;
+    mg_random(&rnd, sizeof(rnd));
+    char num[16];
+    int nlen = snprintf(num, sizeof(num), "%u", rnd);
+    char uin_b64[32];
+    size_t blen = mg_base64_encode((const unsigned char *)num, (size_t)nlen, uin_b64, sizeof(uin_b64));
+    if (blen < sizeof(uin_b64)) uin_b64[blen] = '\0';
+    else uin_b64[sizeof(uin_b64) - 1] = '\0';
+
+    snprintf(dst, dstlen,
+             "Content-Type: application/json\r\n"
+             "iLink-App-Id: %s\r\n"
+             "iLink-App-ClientVersion: %d\r\n"
+             "AuthorizationType: ilink_bot_token\r\n"
+             "X-WECHAT-UIN: %s\r\n"
+             "Authorization: Bearer %s\r\n",
+             WECHAT_ILINK_APP_ID, WECHAT_CLIENT_VERSION, uin_b64, w->cfg.token);
+}
+
+static void load_sync_buf(struct wechat_channel *w) {
+    if (!w->sync_buf_path[0]) return;
+    FILE *f = fopen(w->sync_buf_path, "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz > 0 && sz < 1024 * 1024) {
+            rewind(f);
+            char *buf = (char *)malloc((size_t)sz + 1);
+            if (buf) {
+                size_t n = fread(buf, 1, (size_t)sz, f);
+                buf[n] = '\0';
+                free(w->get_updates_buf);
+                w->get_updates_buf = buf;
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void save_sync_buf(const struct wechat_channel *w) {
+    if (!w->sync_buf_path[0] || !w->get_updates_buf) return;
+    FILE *f = fopen(w->sync_buf_path, "wb");
+    if (!f) return;
+    size_t len = strlen(w->get_updates_buf);
+    if (len > 0) (void)fwrite(w->get_updates_buf, 1, len, f);
+    fclose(f);
+}
+
+static void poll_timer_cb(void *arg) {
+    struct wechat_channel *w = (struct wechat_channel *)arg;
+    if (!w) return;
+    w->poll_timer = NULL;
+    if (!w->stopped) start_getupdates(w);
+}
+
+static void schedule_poll(struct wechat_channel *w, uint64_t delay_ms) {
+    if (w->stopped) return;
+    if (w->poll_timer) {
+        mg_timer_free(&w->mgr->timers, w->poll_timer);
+        w->poll_timer = NULL;
+    }
+    w->poll_timer = mg_timer_add(w->mgr, delay_ms, MG_TIMER_ONCE, poll_timer_cb, w);
+}
+
+static void schedule_poll_retry(struct wechat_channel *w) {
+    w->consecutive_fails++;
+    uint64_t delay = WECHAT_RETRY_DELAY_MS;
+    if (w->consecutive_fails >= WECHAT_MAX_CONSECUTIVE_FAILS) {
+        w->consecutive_fails = 0;
+        delay = WECHAT_BACKOFF_DELAY_MS;
+    }
+    schedule_poll(w, delay);
+}
+
+static char *extract_message_text(const cJSON *msg) {
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(msg, "item_list");
+    if (!cJSON_IsArray(items)) return NULL;
+
+    size_t cap = 256;
+    size_t len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    out[0] = '\0';
+
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, items) {
+        if (!cJSON_IsObject(item)) continue;
+        const cJSON *type_j = cJSON_GetObjectItemCaseSensitive(item, "type");
+        if (!cJSON_IsNumber(type_j)) continue;
+        int type = (int)cJSON_GetNumberValue(type_j);
+        const char *piece = NULL;
+        if (type == WECHAT_ITEM_TYPE_TEXT) {
+            const cJSON *ti = cJSON_GetObjectItemCaseSensitive(item, "text_item");
+            const cJSON *t = ti ? cJSON_GetObjectItemCaseSensitive(ti, "text") : NULL;
+            if (cJSON_IsString(t) && t->valuestring && t->valuestring[0]) piece = t->valuestring;
+        } else if (type == WECHAT_ITEM_TYPE_VOICE) {
+            const cJSON *vi = cJSON_GetObjectItemCaseSensitive(item, "voice_item");
+            const cJSON *t = vi ? cJSON_GetObjectItemCaseSensitive(vi, "text") : NULL;
+            if (cJSON_IsString(t) && t->valuestring && t->valuestring[0]) piece = t->valuestring;
+        }
+        if (!piece) continue;
+
+        size_t plen = strlen(piece);
+        size_t need = len + (len > 0 ? 1 : 0) + plen + 1;
+        if (need > cap) {
+            size_t new_cap = cap * 2;
+            while (new_cap < need) new_cap *= 2;
+            char *grown = (char *)realloc(out, new_cap);
+            if (!grown) {
+                free(out);
+                return NULL;
+            }
+            out = grown;
+            cap = new_cap;
+        }
+        if (len > 0) out[len++] = '\n';
+        memcpy(out + len, piece, plen);
+        len += plen;
+        out[len] = '\0';
+    }
+
+    if (len == 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static void handle_inbound_msg(struct wechat_channel *w, const cJSON *msg) {
+    if (!cJSON_IsObject(msg) || w->stopped) return;
+    const cJSON *from = cJSON_GetObjectItemCaseSensitive(msg, "from_user_id");
+    if (!cJSON_IsString(from) || !from->valuestring || !from->valuestring[0]) return;
+
+    char *text = extract_message_text(msg);
+    if (!text) return;
+
+    snprintf(w->active_user_id, sizeof(w->active_user_id), "%s", from->valuestring);
+    const cJSON *ct = cJSON_GetObjectItemCaseSensitive(msg, "context_token");
+    if (cJSON_IsString(ct) && ct->valuestring && ct->valuestring[0]) {
+        snprintf(w->active_context_token, sizeof(w->active_context_token), "%s", ct->valuestring);
+    }
+
+    if (w->ch.cb.on_message) {
+        w->ch.cb.on_message(&w->ch, text, w->ch.cb.ud);
+    }
+    free(text);
+}
+
+static void on_getupdates_done(void *userdata, const struct http_response *resp) {
+    struct wechat_channel *w = (struct wechat_channel *)userdata;
+    if (!w) return;
+    w->poll_in_flight = 0;
+    if (w->stopped) return;
+
+    if (!resp || resp->error || resp->status < 200 || resp->status >= 300 || !resp->body) {
+        MG_ERROR(("wechat: getupdates failed: %s (status=%d)",
+                  resp && resp->error ? resp->error : "http error",
+                  resp ? resp->status : 0));
+        schedule_poll_retry(w);
+        return;
+    }
+
+    cJSON *root = cJSON_ParseWithLength(resp->body, resp->body_len);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        MG_ERROR(("wechat: invalid getupdates JSON"));
+        schedule_poll_retry(w);
+        return;
+    }
+
+    cJSON *ret_j = cJSON_GetObjectItemCaseSensitive(root, "ret");
+    cJSON *err_j = cJSON_GetObjectItemCaseSensitive(root, "errcode");
+    int ret = cJSON_IsNumber(ret_j) ? (int)cJSON_GetNumberValue(ret_j) : 0;
+    int errcode = cJSON_IsNumber(err_j) ? (int)cJSON_GetNumberValue(err_j) : 0;
+    if (ret != 0 || errcode != 0) {
+        cJSON *errmsg = cJSON_GetObjectItemCaseSensitive(root, "errmsg");
+        MG_ERROR(("wechat: getupdates API error ret=%d errcode=%d errmsg=%s",
+                  ret, errcode,
+                  cJSON_IsString(errmsg) && errmsg->valuestring ? errmsg->valuestring : ""));
+        cJSON_Delete(root);
+        schedule_poll_retry(w);
+        return;
+    }
+
+    w->consecutive_fails = 0;
+
+    cJSON *timeout_j = cJSON_GetObjectItemCaseSensitive(root, "longpolling_timeout_ms");
+    if (cJSON_IsNumber(timeout_j)) {
+        int ms = (int)cJSON_GetNumberValue(timeout_j);
+        if (ms >= 1000 && ms <= 300000) w->poll_timeout_sec = ms / 1000;
+    }
+
+    cJSON *buf_j = cJSON_GetObjectItemCaseSensitive(root, "get_updates_buf");
+    if (cJSON_IsString(buf_j) && buf_j->valuestring && buf_j->valuestring[0]) {
+        char *dup = strdup(buf_j->valuestring);
+        if (dup) {
+            free(w->get_updates_buf);
+            w->get_updates_buf = dup;
+            save_sync_buf(w);
+        }
+    }
+
+    cJSON *msgs = cJSON_GetObjectItemCaseSensitive(root, "msgs");
+    if (cJSON_IsArray(msgs)) {
+        const cJSON *msg = NULL;
+        cJSON_ArrayForEach(msg, msgs) {
+            handle_inbound_msg(w, msg);
+            if (w->stopped) break;
+        }
+    }
+
+    cJSON_Delete(root);
+    if (!w->stopped) schedule_poll(w, 10);
+}
+
+static void start_getupdates(struct wechat_channel *w) {
+    if (!w || w->stopped || w->poll_in_flight) return;
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    if (w->get_updates_buf && w->get_updates_buf[0]) {
+        cJSON_AddStringToObject(root, "get_updates_buf", w->get_updates_buf);
+    }
+    cJSON *bi = cJSON_AddObjectToObject(root, "base_info");
+    cJSON_AddStringToObject(bi, "channel_version", WECHAT_CHANNEL_VERSION);
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) return;
+
+    char url[512];
+    char headers[1024];
+    build_endpoint_url(w->cfg.base_url, "ilink/bot/getupdates", url, sizeof(url));
+    build_headers(w, headers, sizeof(headers));
+
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "POST";
+    req.url = url;
+    req.headers = headers;
+    req.body = body;
+    req.body_len = strlen(body);
+    req.timeout_sec = w->poll_timeout_sec + 5;
+    req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
+
+    w->poll_in_flight = 1;
+    int rc = http_request_async(w->mgr, &req, on_getupdates_done, w);
+    free(body);
+    if (rc != 0) {
+        w->poll_in_flight = 0;
+        schedule_poll_retry(w);
+    }
+}
+
+static void on_send_done(void *userdata, const struct http_response *resp) {
+    struct wechat_channel *w = (struct wechat_channel *)userdata;
+    if (!w || w->stopped) return;
+    if (!resp || resp->error || resp->status < 200 || resp->status >= 300) {
+        MG_ERROR(("wechat: sendmessage failed: %s (status=%d)",
+                  resp && resp->error ? resp->error : "http error",
+                  resp ? resp->status : 0));
+    }
+}
+
+static int wechat_start(struct channel *ch) {
+    struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
+    if (!w || w->started) return 0;
+    w->stopped = 0;
+    w->started = 1;
+    load_sync_buf(w);
+    start_getupdates(w);
+    return 0;
+}
+
+static void wechat_stop(struct channel *ch) {
+    struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
+    if (!w) return;
+    w->stopped = 1;
+    if (w->poll_timer) {
+        mg_timer_free(&w->mgr->timers, w->poll_timer);
+        w->poll_timer = NULL;
+    }
+    w->started = 0;
+}
+
+static void wechat_destroy(struct channel *ch) {
+    struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
+    if (!w) return;
+    wechat_stop(ch);
+    free(w->get_updates_buf);
+    free(w);
+}
+
+static int wechat_send(struct channel *ch, const char *text, int is_error) {
+    (void)is_error;
+    struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
+    if (!w || w->stopped || !text || !text[0]) return -1;
+    if (!w->active_user_id[0] || !w->active_context_token[0]) {
+        MG_ERROR(("wechat: missing active user_id or context_token"));
+        return -1;
+    }
+
+    char client_id[64];
+    snprintf(client_id, sizeof(client_id), "iot-claw-%lu-%llu",
+             ++w->client_seq, (unsigned long long)mg_millis());
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return -1;
+    cJSON *msg = cJSON_AddObjectToObject(root, "msg");
+    cJSON_AddStringToObject(msg, "to_user_id", w->active_user_id);
+    cJSON_AddStringToObject(msg, "client_id", client_id);
+    cJSON_AddNumberToObject(msg, "message_type", WECHAT_MSG_TYPE_BOT);
+    cJSON_AddNumberToObject(msg, "message_state", WECHAT_MSG_STATE_FINISH);
+    cJSON_AddStringToObject(msg, "context_token", w->active_context_token);
+    cJSON *items = cJSON_AddArrayToObject(msg, "item_list");
+    cJSON *item = cJSON_CreateObject();
+    cJSON_AddNumberToObject(item, "type", WECHAT_ITEM_TYPE_TEXT);
+    cJSON *ti = cJSON_AddObjectToObject(item, "text_item");
+    cJSON_AddStringToObject(ti, "text", text);
+    cJSON_AddItemToArray(items, item);
+    cJSON *bi = cJSON_AddObjectToObject(root, "base_info");
+    cJSON_AddStringToObject(bi, "channel_version", WECHAT_CHANNEL_VERSION);
+
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) return -1;
+
+    char url[512];
+    char headers[1024];
+    build_endpoint_url(w->cfg.base_url, "ilink/bot/sendmessage", url, sizeof(url));
+    build_headers(w, headers, sizeof(headers));
+
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "POST";
+    req.url = url;
+    req.headers = headers;
+    req.body = body;
+    req.body_len = strlen(body);
+    req.timeout_sec = 30;
+    req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
+
+    int rc = http_request_async(w->mgr, &req, on_send_done, w);
+    free(body);
+    return rc;
+}
+
+static const struct channel_ops s_wechat_ops = {
+    .name = "wechat",
+    .start = wechat_start,
+    .stop = wechat_stop,
+    .destroy = wechat_destroy,
+    .send = wechat_send,
+    .prompt = NULL,
+};
+
+struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_config *cfg) {
+    if (!mgr || !cfg || !cfg->wechat.base_url[0] || !cfg->wechat.token[0]) return NULL;
+    struct wechat_channel *w = (struct wechat_channel *)calloc(1, sizeof(*w));
+    if (!w) return NULL;
+    w->mgr = mgr;
+    w->cfg = cfg->wechat;
+    w->poll_timeout_sec = cfg->wechat.poll_timeout_sec > 0 ? cfg->wechat.poll_timeout_sec : 35;
+    if (cfg->workspace[0]) {
+        snprintf(w->sync_buf_path, sizeof(w->sync_buf_path), "%s/wechat_sync_buf.txt", cfg->workspace);
+    }
+    w->ch.ops = &s_wechat_ops;
+    w->ch.ctx = w;
+    return &w->ch;
 }

@@ -118,7 +118,7 @@ static void test_text_stats_and_shell(void) {
     free_state(&st);
 
     tool_executor_destroy(ex);
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     mg_mgr_free(&mgr);
     test_remove_tree(ws);
 }
@@ -170,7 +170,7 @@ static void test_large_result_and_concurrent_jobs(void) {
     free_state(&s2);
 
     tool_executor_destroy(ex);
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     mg_mgr_free(&mgr);
     test_remove_tree(ws);
 }
@@ -203,7 +203,7 @@ static void test_unknown_tool_and_destroy_waits(void) {
     TEST_ASSERT(elapsed >= 500.0);
     free_state(&st);
 
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     mg_mgr_free(&mgr);
     test_remove_tree(ws);
 }
@@ -237,7 +237,7 @@ static void test_bounded_pool_queuing(void) {
     free_state(&s2);
 
     tool_executor_destroy(ex);
-    tools_registry_destroy(reg);
+    tools_destroy(reg);
     mg_mgr_free(&mgr);
     test_remove_tree(ws);
 }

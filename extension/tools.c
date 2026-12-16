@@ -193,7 +193,7 @@ struct tool_registry *tools_load(const struct claw_config *cfg) {
     if (!reg) return NULL;
     if (cfg->shell.enabled) {
         if (register_builtin_shell(reg, cfg) != 0) {
-            tools_registry_destroy(reg);
+            tools_destroy(reg);
             return NULL;
         }
     }
@@ -203,7 +203,7 @@ struct tool_registry *tools_load(const struct claw_config *cfg) {
     return reg;
 }
 
-void tools_registry_destroy(struct tool_registry *reg) {
+void tools_destroy(struct tool_registry *reg) {
     if (!reg) return;
     for (size_t i = 0; i < reg->count; i++) {
         free(reg->entries[i].name);
