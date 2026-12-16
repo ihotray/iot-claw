@@ -193,18 +193,19 @@ make test
 - MQTT 自定义 `reply_topic` 与微信 `from_user_id` 会作为独立 peer 会话隔离历史（`<sessions_dir>/<session>_<percent-encoded-peer>.jsonl`；超长 peer 名使用 `~<hash>` 独立标记与普通转义隔离，避免跨 peer 碰撞），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线；peer 会话表有界 LRU，空闲只读命令（`/help`、`/skills`、`/tools`、`/stop`）不占用 peer 槽位（`/clear` 会按需打开当前 peer 会话以清空历史）。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON，非 JSON 或缺少 `prompt`/`text` 的纯文本按原样作为提示词），回复发布到 `resp_topic` 或指定 `reply_topic`；`client_id` 配置为空字符串时启动时生成随机 `iot-claw-...` 客户端 ID。
-- `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息，通过 `ilink/bot/sendmessage` 回复；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`。
+- `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息，通过 `ilink/bot/sendmessage` 回复；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`，可通过 `./iot-claw --wechat-login` 交互式扫码获取。
 - 运行模式由命令行决定：默认 daemon 模式不启动 TUI，只运行配置中启用的 MQTT/微信通道（若两者都未启用，会提示需启用后台通道或使用 `-t`）；传 `-t` 时只启动 TUI，自动关闭 MQTT/微信通道。配置中的 `tui.session`、`mqtt.session`、`wechat.session` 分别对应各通道会话文件。
 
 ### 命令行
 
 ```bash
-./iot-claw [-c config.json] [-w workspace] [-t] [-v level] [-h]
+./iot-claw [-c config.json] [-w workspace] [-t] [--wechat-login] [-v level] [-h]
 ```
 
 - `-c PATH`：配置文件路径，默认 `./config.json`（不存在时使用默认值并从环境变量读取 Key）
 - `-w DIR`：覆盖 workspace 目录
 - `-t`：进入交互式 TUI 模式（仅启动 TUI，不启动 MQTT/微信等后台通道）；不加 `-t` 时默认为 daemon 模式，不启动 TUI，仅运行配置中启用的后台通道
+- `--wechat-login`：执行微信 iLink Bot 扫码绑定流程并打印 `bot_token` 与 `base_url`（无需配置模型 API Key）
 - `-v LEVEL`：mongoose 日志级别（0..4）
 - `-h`：显示帮助
 

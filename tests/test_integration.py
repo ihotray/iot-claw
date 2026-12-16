@@ -2114,10 +2114,89 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("busy", by_user.get("peerB", ""))
         self.assertEqual(by_user.get("peerA"), "peerA-finished")
 
+    def test_wechat_login_qr_flow(self):
+        poll_count = [0]
+        seen = {"post_auth": None, "get_auth": None, "qr_query": None}
+
+        class WechatLoginHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, obj):
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                _ = self.rfile.read(length)
+                if self.path == "/ilink/bot/get_bot_qrcode?bot_type=3":
+                    seen["post_auth"] = self.headers.get("Authorization")
+                    self._send_json({
+                        "qrcode": "qr+token/1",
+                        "qrcode_img_content": "https://weixin.qq.com/qr/mock123",
+                    })
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_GET(self):
+                if self.path.startswith("/ilink/bot/get_qrcode_status?"):
+                    seen["get_auth"] = self.headers.get("Authorization")
+                    seen["qr_query"] = self.path
+                    poll_count[0] += 1
+                    if poll_count[0] == 1:
+                        self._send_json({"status": "wait"})
+                    elif poll_count[0] == 2:
+                        self._send_json({"status": "scaned"})
+                    else:
+                        self._send_json({
+                            "status": "confirmed",
+                            "bot_token": "wx-fresh-bot-token",
+                            "baseurl": "https://ilinkai.weixin.qq.com",
+                            "ilink_bot_id": "bot-42",
+                            "ilink_user_id": "user-99",
+                        })
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), WechatLoginHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        cfg_path = os.path.join(self.workspace, "wx-login.json")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump({"wechat": {"base_url": f"http://127.0.0.1:{port}"}}, f)
+
+        # Must work without IOT_CLAW_API_KEY set.
+        env = {k: v for k, v in os.environ.items() if k != "IOT_CLAW_API_KEY"}
+        res = subprocess.run(
+            [CLAW_BIN, "-c", cfg_path, "--wechat-login"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIsNone(seen["post_auth"])
+        self.assertIsNone(seen["get_auth"])
+        self.assertIn("qrcode=qr%2Btoken%2F1", seen["qr_query"])
+        self.assertIn("https://weixin.qq.com/qr/mock123", res.stdout)
+        self.assertIn("QR code scanned", res.stdout)
+        self.assertIn("wx-fresh-bot-token", res.stdout)
+        self.assertIn("IOT_CLAW_WECHAT_TOKEN='wx-fresh-bot-token'", res.stdout)
+        self.assertIn("bot-42", res.stdout)
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)
-        for flag in ("-c", "-w", "-t", "-v"):
+        for flag in ("-c", "-w", "-t", "--wechat-login", "-v"):
             self.assertIn(flag, res.stdout + res.stderr)
         self.assertNotIn("-s ", res.stdout + res.stderr)
 

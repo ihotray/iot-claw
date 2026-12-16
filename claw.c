@@ -270,7 +270,39 @@ static void claw_exit(struct claw_private *p) {
     free(p);
 }
 
+static int claw_wechat_login(const struct claw_option *opts) {
+    struct claw_option defaults;
+    memset(&defaults, 0, sizeof(defaults));
+    defaults.config_path = "./config.json";
+    defaults.debug_level = MG_LL_ERROR;
+    const struct claw_option *o = opts ? opts : &defaults;
+    const char *config_path = o->config_path ? o->config_path : "./config.json";
+
+    s_signo = 0;
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+    mg_log_set(o->debug_level);
+
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    char err[512];
+    if (config_load_file(&cfg, config_path, err, sizeof(err)) != 0) {
+        fprintf(stderr, "iot-claw: error: %s\n", err);
+        return -1;
+    }
+    if (strncmp(cfg.wechat.base_url, "http://", 7) != 0 &&
+        strncmp(cfg.wechat.base_url, "https://", 8) != 0) {
+        fprintf(stderr, "iot-claw: error: config 'wechat.base_url' must start with http:// or https://\n");
+        return -1;
+    }
+    return wechat_qr_login(cfg.wechat.base_url, &s_signo);
+}
+
 int claw_main(const struct claw_option *opts) {
+    if (opts && opts->wechat_login) {
+        if (claw_wechat_login(opts) != 0) exit(EXIT_FAILURE);
+        return 0;
+    }
     struct claw_private *handle = NULL;
     int ret = claw_init(&handle, opts);
     if (ret) exit(EXIT_FAILURE);

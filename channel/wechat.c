@@ -1,5 +1,6 @@
 #include "channel/wechat.h"
 
+#include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,15 +73,19 @@ static void build_endpoint_url(const char *base_url, const char *endpoint, char 
     snprintf(dst, dstlen, "%.*s/%s", (int)blen, base_url, endpoint);
 }
 
-static void build_headers(const struct wechat_channel *w, char *dst, size_t dstlen) {
+static void encode_random_uin(char *dst, size_t dstlen) {
     uint32_t rnd = 0;
     mg_random(&rnd, sizeof(rnd));
     char num[16];
     int nlen = snprintf(num, sizeof(num), "%u", rnd);
+    size_t blen = mg_base64_encode((const unsigned char *)num, (size_t)nlen, dst, dstlen);
+    if (blen < dstlen) dst[blen] = '\0';
+    else dst[dstlen - 1] = '\0';
+}
+
+static void build_headers(const struct wechat_channel *w, char *dst, size_t dstlen) {
     char uin_b64[32];
-    size_t blen = mg_base64_encode((const unsigned char *)num, (size_t)nlen, uin_b64, sizeof(uin_b64));
-    if (blen < sizeof(uin_b64)) uin_b64[blen] = '\0';
-    else uin_b64[sizeof(uin_b64) - 1] = '\0';
+    encode_random_uin(uin_b64, sizeof(uin_b64));
 
     snprintf(dst, dstlen,
              "Content-Type: application/json\r\n"
@@ -624,4 +629,340 @@ struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_conf
     w->ch.ops = &s_wechat_ops;
     w->ch.ctx = w;
     return &w->ch;
+}
+
+#define WECHAT_LOGIN_BOT_TYPE "3"
+#define WECHAT_LOGIN_POLL_TIMEOUT_SEC 40
+#define WECHAT_LOGIN_MAX_REFRESHES 3
+#define WECHAT_LOGIN_TOTAL_TIMEOUT_MS 300000ULL
+
+struct login_http_state {
+    int done;
+    int status;
+    char *body;
+    size_t body_len;
+    char *error;
+};
+
+static void on_login_http_done(void *ud, const struct http_response *resp) {
+    struct login_http_state *st = (struct login_http_state *)ud;
+    if (!st) return;
+    st->done = 1;
+    if (!resp) {
+        st->error = strdup("http request failed");
+        return;
+    }
+    st->status = resp->status;
+    if (resp->error) {
+        st->error = strdup(resp->error);
+    } else if (resp->truncated) {
+        st->error = strdup("response truncated");
+    } else if (resp->body && resp->body_len > 0) {
+        st->body = (char *)malloc(resp->body_len + 1);
+        if (st->body) {
+            memcpy(st->body, resp->body, resp->body_len);
+            st->body[resp->body_len] = '\0';
+            st->body_len = resp->body_len;
+        }
+    }
+}
+
+static void login_http_state_free(struct login_http_state *st) {
+    free(st->body);
+    free(st->error);
+    memset(st, 0, sizeof(*st));
+}
+
+static int login_http_sync(struct mg_mgr *mgr, const struct http_request *req,
+                           struct login_http_state *st, volatile sig_atomic_t *stop_flag) {
+    memset(st, 0, sizeof(*st));
+    struct mg_connection *conn = NULL;
+    if (http_request_async_conn(mgr, req, on_login_http_done, st, &conn) != 0) {
+        st->error = strdup("failed to start HTTP request");
+        return -1;
+    }
+    int cancelled = 0;
+    while (!st->done) {
+        if (!cancelled && stop_flag && *stop_flag) {
+            cancelled = 1;
+            if (conn) conn->is_closing = 1;
+        }
+        mg_mgr_poll(mgr, cancelled ? 10 : 100);
+    }
+    if (cancelled) return -1;
+    return (st->error || st->status < 200 || st->status >= 300) ? -1 : 0;
+}
+
+static void login_sleep_ms(struct mg_mgr *mgr, uint64_t ms, volatile sig_atomic_t *stop_flag) {
+    uint64_t until = mg_millis() + ms;
+    while (!(stop_flag && *stop_flag) && mg_millis() < until) {
+        mg_mgr_poll(mgr, 100);
+    }
+}
+
+static void build_login_post_headers(char *dst, size_t dstlen) {
+    char uin_b64[32];
+    encode_random_uin(uin_b64, sizeof(uin_b64));
+
+    snprintf(dst, dstlen,
+             "Content-Type: application/json\r\n"
+             "iLink-App-Id: %s\r\n"
+             "iLink-App-ClientVersion: %d\r\n"
+             "AuthorizationType: ilink_bot_token\r\n"
+             "X-WECHAT-UIN: %s\r\n",
+             WECHAT_ILINK_APP_ID, WECHAT_CLIENT_VERSION, uin_b64);
+}
+
+static void build_login_poll_headers(char *dst, size_t dstlen) {
+    snprintf(dst, dstlen,
+             "iLink-App-Id: %s\r\n"
+             "iLink-App-ClientVersion: %d\r\n",
+             WECHAT_ILINK_APP_ID, WECHAT_CLIENT_VERSION);
+}
+
+static int url_encode(const char *src, char *dst, size_t dstlen) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t pos = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        unsigned char c = *p;
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            if (pos + 1 >= dstlen) return -1;
+            dst[pos++] = (char)c;
+        } else {
+            if (pos + 3 >= dstlen) return -1;
+            dst[pos++] = '%';
+            dst[pos++] = hex[c >> 4];
+            dst[pos++] = hex[c & 0x0F];
+        }
+    }
+    dst[pos] = '\0';
+    return 0;
+}
+
+static int valid_redirect_host(const char *host) {
+    if (!host || !host[0] || strlen(host) >= 200) return 0;
+    for (const unsigned char *p = (const unsigned char *)host; *p; p++) {
+        if (!(isalnum(*p) || *p == '.' || *p == '-' || *p == ':')) return 0;
+    }
+    return 1;
+}
+
+static int fetch_login_qrcode(struct mg_mgr *mgr, const char *base_url,
+                              char *qrcode, size_t qlen,
+                              char *qr_img, size_t ilen,
+                              volatile sig_atomic_t *stop_flag) {
+    char url[512];
+    char headers[512];
+    build_endpoint_url(base_url, "ilink/bot/get_bot_qrcode?bot_type=" WECHAT_LOGIN_BOT_TYPE,
+                       url, sizeof(url));
+    build_login_post_headers(headers, sizeof(headers));
+
+    static const char body[] = "{\"local_token_list\":[]}";
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "POST";
+    req.url = url;
+    req.headers = headers;
+    req.body = body;
+    req.body_len = sizeof(body) - 1;
+    req.timeout_sec = 30;
+    req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
+
+    struct login_http_state st;
+    if (login_http_sync(mgr, &req, &st, stop_flag) != 0) {
+        fprintf(stderr, "iot-claw: wechat login: failed to fetch QR code: %s (status=%d)\n",
+                st.error ? st.error : "http error", st.status);
+        login_http_state_free(&st);
+        return -1;
+    }
+    cJSON *root = st.body ? cJSON_ParseWithLength(st.body, st.body_len) : NULL;
+    login_http_state_free(&st);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        fprintf(stderr, "iot-claw: wechat login: invalid QR code JSON response\n");
+        return -1;
+    }
+    cJSON *qr_j = cJSON_GetObjectItemCaseSensitive(root, "qrcode");
+    cJSON *img_j = cJSON_GetObjectItemCaseSensitive(root, "qrcode_img_content");
+    if (!cJSON_IsString(qr_j) || !valid_wechat_field(qr_j->valuestring, qlen) ||
+        !cJSON_IsString(img_j) || !valid_wechat_field(img_j->valuestring, ilen)) {
+        cJSON_Delete(root);
+        fprintf(stderr, "iot-claw: wechat login: missing or invalid qrcode fields in response\n");
+        return -1;
+    }
+    snprintf(qrcode, qlen, "%s", qr_j->valuestring);
+    snprintf(qr_img, ilen, "%s", img_j->valuestring);
+    cJSON_Delete(root);
+    return 0;
+}
+
+int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag) {
+    const char *orig_base = (base_url && base_url[0]) ? base_url : "https://ilinkai.weixin.qq.com";
+    const char *scheme = (strncmp(orig_base, "http://", 7) == 0) ? "http://" : "https://";
+
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+
+    char poll_base[256];
+    snprintf(poll_base, sizeof(poll_base), "%s", orig_base);
+    char qrcode[512];
+    char qr_img[1024];
+    char verify_code[64];
+    verify_code[0] = '\0';
+
+    int refreshes = 0;
+    int need_qr = 1;
+    int rc = -1;
+    char last_status[64] = "";
+    uint64_t deadline = mg_millis() + WECHAT_LOGIN_TOTAL_TIMEOUT_MS;
+
+    while (!(stop_flag && *stop_flag) && mg_millis() < deadline) {
+        if (need_qr) {
+            if (refreshes > WECHAT_LOGIN_MAX_REFRESHES) {
+                fprintf(stderr, "iot-claw: wechat login: exceeded max QR code refreshes\n");
+                break;
+            }
+            if (fetch_login_qrcode(&mgr, orig_base, qrcode, sizeof(qrcode),
+                                   qr_img, sizeof(qr_img), stop_flag) != 0) {
+                break;
+            }
+            snprintf(poll_base, sizeof(poll_base), "%s", orig_base);
+            verify_code[0] = '\0';
+            last_status[0] = '\0';
+            need_qr = 0;
+            refreshes++;
+
+            printf("Scan the QR code with WeChat to bind the bot:\n");
+            printf("QR content: %s\n", qr_img);
+            if (!strchr(qr_img, '\'')) {
+                printf("Tip: render in terminal with: qrencode -t ANSIUTF8 '%s'\n", qr_img);
+            }
+            printf("Waiting for scan...\n");
+            fflush(stdout);
+        }
+
+        char enc_qr[1536];
+        if (url_encode(qrcode, enc_qr, sizeof(enc_qr)) != 0) {
+            fprintf(stderr, "iot-claw: wechat login: qrcode too long to encode\n");
+            break;
+        }
+        char endpoint[2048];
+        if (verify_code[0]) {
+            char enc_vc[256];
+            if (url_encode(verify_code, enc_vc, sizeof(enc_vc)) != 0) {
+                verify_code[0] = '\0';
+                continue;
+            }
+            snprintf(endpoint, sizeof(endpoint),
+                     "ilink/bot/get_qrcode_status?qrcode=%s&verify_code=%s", enc_qr, enc_vc);
+        } else {
+            snprintf(endpoint, sizeof(endpoint), "ilink/bot/get_qrcode_status?qrcode=%s", enc_qr);
+        }
+
+        char url[2560];
+        char headers[256];
+        build_endpoint_url(poll_base, endpoint, url, sizeof(url));
+        build_login_poll_headers(headers, sizeof(headers));
+
+        struct http_request req;
+        memset(&req, 0, sizeof(req));
+        req.method = "GET";
+        req.url = url;
+        req.headers = headers;
+        req.timeout_sec = WECHAT_LOGIN_POLL_TIMEOUT_SEC;
+        req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
+
+        struct login_http_state st;
+        if (login_http_sync(&mgr, &req, &st, stop_flag) != 0) {
+            login_http_state_free(&st);
+            login_sleep_ms(&mgr, 1500, stop_flag);
+            continue;
+        }
+
+        cJSON *root = st.body ? cJSON_ParseWithLength(st.body, st.body_len) : NULL;
+        login_http_state_free(&st);
+        if (!cJSON_IsObject(root)) {
+            cJSON_Delete(root);
+            login_sleep_ms(&mgr, 1500, stop_flag);
+            continue;
+        }
+
+        cJSON *status_j = cJSON_GetObjectItemCaseSensitive(root, "status");
+        const char *status = (cJSON_IsString(status_j) && status_j->valuestring)
+                                 ? status_j->valuestring
+                                 : "wait";
+
+        if (strcmp(status, "confirmed") == 0) {
+            cJSON *tok = cJSON_GetObjectItemCaseSensitive(root, "bot_token");
+            cJSON *bu = cJSON_GetObjectItemCaseSensitive(root, "baseurl");
+            cJSON *bid = cJSON_GetObjectItemCaseSensitive(root, "ilink_bot_id");
+            cJSON *uid = cJSON_GetObjectItemCaseSensitive(root, "ilink_user_id");
+            if (!cJSON_IsString(tok) || !valid_wechat_field(tok->valuestring, 512)) {
+                fprintf(stderr, "iot-claw: wechat login: confirmed with missing/invalid bot_token\n");
+                cJSON_Delete(root);
+                break;
+            }
+            const char *res_base = (cJSON_IsString(bu) && valid_wechat_field(bu->valuestring, 256))
+                                       ? bu->valuestring
+                                       : orig_base;
+            printf("\nWeChat login confirmed!\n");
+            printf("bot_token: %s\n", tok->valuestring);
+            printf("base_url: %s\n", res_base);
+            if (cJSON_IsString(bid) && valid_wechat_field(bid->valuestring, 256)) {
+                printf("ilink_bot_id: %s\n", bid->valuestring);
+            }
+            if (cJSON_IsString(uid) && valid_wechat_field(uid->valuestring, 256)) {
+                printf("ilink_user_id: %s\n", uid->valuestring);
+            }
+            if (!strchr(tok->valuestring, '\'')) {
+                printf("\nExport the token and enable wechat in config.json:\n");
+                printf("  export IOT_CLAW_WECHAT_TOKEN='%s'\n", tok->valuestring);
+            }
+            fflush(stdout);
+            cJSON_Delete(root);
+            rc = 0;
+            break;
+        } else if (strcmp(status, "scaned_but_redirect") == 0) {
+            cJSON *rh = cJSON_GetObjectItemCaseSensitive(root, "redirect_host");
+            if (cJSON_IsString(rh) && valid_redirect_host(rh->valuestring)) {
+                snprintf(poll_base, sizeof(poll_base), "%s%s", scheme, rh->valuestring);
+            }
+        } else if (strstr(status, "need_verifycode") != NULL) {
+            printf("Enter verification code shown on phone: ");
+            fflush(stdout);
+            if (!fgets(verify_code, sizeof(verify_code), stdin)) {
+                cJSON_Delete(root);
+                break;
+            }
+            if (!strchr(verify_code, '\n')) {
+                int ch;
+                while ((ch = fgetc(stdin)) != '\n' && ch != EOF) {
+                }
+            }
+            size_t vlen = strlen(verify_code);
+            while (vlen > 0 && isspace((unsigned char)verify_code[vlen - 1])) {
+                verify_code[--vlen] = '\0';
+            }
+        } else if (strcmp(status, "scaned") == 0) {
+            verify_code[0] = '\0';
+            if (strcmp(last_status, "scaned") != 0) {
+                printf("QR code scanned; please confirm on your phone...\n");
+                fflush(stdout);
+            }
+        } else if (strcmp(status, "verify_code_blocked") == 0) {
+            printf("Too many wrong verification codes; refreshing QR code...\n");
+            fflush(stdout);
+            need_qr = 1;
+        } else if (strcmp(status, "expired") == 0) {
+            printf("QR code expired; refreshing...\n");
+            fflush(stdout);
+            need_qr = 1;
+        }
+
+        snprintf(last_status, sizeof(last_status), "%s", status);
+        cJSON_Delete(root);
+    }
+
+    mg_mgr_free(&mgr);
+    return rc;
 }
