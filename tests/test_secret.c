@@ -71,9 +71,13 @@ static void test_env_scrub(void) {
     char err[256];
     config_defaults(&cfg);
     TEST_ASSERT(setenv("IOT_CLAW_API_KEY", "scrub-secret-xyz", 1) == 0);
+    TEST_ASSERT(setenv("IOT_CLAW_UNRELATED_TEST_ENV", "banana", 1) == 0);
     TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == 0);
     secret_scrub_env(&cfg);
     TEST_ASSERT(getenv("IOT_CLAW_API_KEY") == NULL);
+    const char *unrelated = getenv("IOT_CLAW_UNRELATED_TEST_ENV");
+    TEST_ASSERT(unrelated != NULL && strcmp(unrelated, "banana") == 0);
+    TEST_ASSERT(unsetenv("IOT_CLAW_UNRELATED_TEST_ENV") == 0);
 
     FILE *f = fopen("/proc/self/environ", "rb");
     TEST_ASSERT(f != NULL);
@@ -82,6 +86,15 @@ static void test_env_scrub(void) {
     fclose(f);
     TEST_ASSERT(n > 0 && n < sizeof(buf));
     TEST_ASSERT(memmem(buf, n, "scrub-secret-xyz", strlen("scrub-secret-xyz")) == NULL);
+
+    /* A short secret must not wipe unrelated environment values. */
+    config_defaults(&cfg);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "a");
+    TEST_ASSERT(setenv("IOT_CLAW_UNRELATED_TEST_ENV", "banana", 1) == 0);
+    secret_scrub_env(&cfg);
+    unrelated = getenv("IOT_CLAW_UNRELATED_TEST_ENV");
+    TEST_ASSERT(unrelated != NULL && strcmp(unrelated, "banana") == 0);
+    TEST_ASSERT(unsetenv("IOT_CLAW_UNRELATED_TEST_ENV") == 0);
 }
 
 int main(void) {

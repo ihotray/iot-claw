@@ -462,6 +462,25 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
 
+    def test_sessions_dir_override(self):
+        custom_dir = os.path.join(self.workspace, "custom_sessions")
+        self.server.script([text_response("custom-ok")])
+        cw = self.start_session(
+            overrides={"sessions_dir": custom_dir},
+            session="customsess",
+        )
+        cw.send("hi")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> custom-ok", out)
+        custom_file = os.path.join(custom_dir, "customsess.jsonl")
+        self.assertTrue(os.path.exists(custom_file))
+        lines = read_jsonl(custom_file)
+        self.assertEqual([m["role"] for m in lines], ["user", "assistant"])
+        self.assertFalse(os.path.exists(os.path.join(self.workspace, "sessions", "customsess.jsonl")))
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
     def test_skills_and_tools_commands(self):
         copy_repo_path("workspace/skills/weather/SKILL.md", self.workspace)
         copy_repo_path("workspace/tools/text_stats.lua", self.workspace)
@@ -842,15 +861,39 @@ class IntegrationTests(unittest.TestCase):
 
         received = []
         ping_count = [0]
+        connect_client_id = [""]
         broker_err = []
+
+        def parse_connect_client_id(payload):
+            # MQTT 5.0 CONNECT: protocol name, level, flags, keepalive, properties, client id.
+            off = 0
+            nlen = int.from_bytes(payload[off : off + 2], "big")
+            off += 2 + nlen
+            off += 1  # protocol level
+            off += 1  # connect flags
+            off += 2  # keepalive
+            prop_len = 0
+            mult = 1
+            while True:
+                b = payload[off]
+                off += 1
+                prop_len += (b & 0x7F) * mult
+                if not (b & 0x80):
+                    break
+                mult *= 128
+            off += prop_len
+            cid_len = int.from_bytes(payload[off : off + 2], "big")
+            off += 2
+            return payload[off : off + cid_len].decode("utf-8")
 
         def broker_thread():
             try:
                 conn, _ = srv.accept()
                 conn.settimeout(6)
                 with conn:
-                    hdr, _ = read_packet(conn)
+                    hdr, connect_payload = read_packet(conn)
                     assert (hdr >> 4) == 1  # CONNECT
+                    connect_client_id[0] = parse_connect_client_id(connect_payload)
                     # MQTT 5.0 CONNACK with Server Keep Alive (0x13) = 1 second
                     connack_body = bytes([0x00, 0x00, 0x03, 0x13, 0x00, 0x01])
                     conn.sendall(bytes([0x20, len(connack_body)]) + connack_body)
@@ -897,10 +940,14 @@ class IntegrationTests(unittest.TestCase):
                                 conn.sendall(build_publish("iot-claw/request", "/tools"))
                             elif len(received) == 5:
                                 conn.sendall(build_publish("iot-claw/request", "/clear"))
+                            elif len(received) == 6:
+                                conn.sendall(build_publish("iot-claw/request", "{hello"))
+                            elif len(received) == 7:
+                                conn.sendall(build_publish("iot-claw/request", '{"x":1}'))
                         elif ptype == 12:  # PINGREQ
                             ping_count[0] += 1
                             conn.sendall(bytes([0xD0, 0x00]))  # PINGRESP
-                        if len(received) >= 6 and ping_count[0] >= 1:
+                        if len(received) >= 8 and ping_count[0] >= 1:
                             break
             except Exception as e:
                 broker_err.append(e)
@@ -908,12 +955,18 @@ class IntegrationTests(unittest.TestCase):
         t = threading.Thread(target=broker_thread, daemon=True)
         t.start()
 
-        self.server.script([text_response("mqtt-reply-1"), text_response("mqtt-reply-2")])
+        self.server.script([
+            text_response("mqtt-reply-1"),
+            text_response("mqtt-reply-2"),
+            text_response("brace-plain"),
+            text_response("json-raw"),
+        ])
         cw = self.start_session(
             overrides={
                 "mqtt": {
                     "enabled": True,
                     "url": f"mqtt://127.0.0.1:{port}",
+                    "client_id": "",
                     "req_topic": "iot-claw/request",
                     "resp_topic": "iot-claw/response",
                     "qos": 1,
@@ -930,6 +983,8 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("you> ", out)
         self.assertEqual(broker_err, [])
         self.assertGreaterEqual(ping_count[0], 1)
+        self.assertTrue(connect_client_id[0].startswith("iot-claw-"))
+        self.assertGreater(len(connect_client_id[0]), len("iot-claw-"))
         self.assertEqual(received[:2], [("iot-claw/response", "mqtt-reply-1"), ("custom/reply", "mqtt-reply-2")])
         self.assertEqual(received[2][0], "iot-claw/response")
         self.assertIn("/help", received[2][1])
@@ -944,6 +999,11 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("Tools (1):", received[4][1])
         self.assertIn("- shell:", received[4][1])
         self.assertEqual(received[5], ("iot-claw/response", "history cleared"))
+        self.assertEqual(received[6], ("iot-claw/response", "brace-plain"))
+        self.assertEqual(received[7], ("iot-claw/response", "json-raw"))
+        reqs = self.server.get_requests()
+        self.assertEqual(reqs[2]["json"]["messages"][-1]["content"], "{hello")
+        self.assertEqual(reqs[3]["json"]["messages"][-1]["content"], '{"x":1}')
 
     def test_wechat_channel_roundtrip(self):
         wx_sent = []
@@ -1040,6 +1100,185 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(os.path.exists(sync_file))
         with open(sync_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "cursor-v2")
+
+    def test_wechat_send_retries_on_failure(self):
+        sent = []
+        attempts = [0]
+        done_event = threading.Event()
+        poll_count = [0]
+
+        class RetryHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8") or "{}")
+                if self.path.endswith("/ilink/bot/getupdates"):
+                    poll_count[0] += 1
+                    msgs = []
+                    if poll_count[0] == 1:
+                        msgs = [{
+                            "from_user_id": "retry-user",
+                            "context_token": "tok-retry",
+                            "item_list": [{"type": 1, "text_item": {"text": "hello retry"}}],
+                        }]
+                    data = json.dumps({"ret": 0, "errcode": 0, "msgs": msgs}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif self.path.endswith("/ilink/bot/sendmessage"):
+                    attempts[0] += 1
+                    if attempts[0] == 1:
+                        data = b'{"error":"temporary"}'
+                        self.send_response(500)
+                    else:
+                        sent.append(body)
+                        data = b'{"ret":0,"errcode":0}'
+                        self.send_response(200)
+                        done_event.set()
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), RetryHandler)
+        wx_port = wx_srv.server_address[1]
+        threading.Thread(target=wx_srv.serve_forever, daemon=True).start()
+        self.addCleanup(wx_srv.shutdown)
+        self.addCleanup(wx_srv.server_close)
+
+        self.server.script([text_response("wechat-retry-ok")])
+        cw = self.start_session(
+            overrides={
+                "wechat": {
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 5,
+                    "session": "wechat-retry",
+                }
+            },
+            env={"IOT_CLAW_WECHAT_TOKEN": "wx-secret-token"},
+            session="ignored-retry",
+            tui_mode=False,
+        )
+        self.assertTrue(done_event.wait(timeout=6))
+        self.assertGreaterEqual(attempts[0], 2)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["msg"]["to_user_id"], "retry-user")
+        self.assertEqual(sent[0]["msg"]["context_token"], "tok-retry")
+        self.assertEqual(sent[0]["msg"]["item_list"][0]["text_item"]["text"], "wechat-retry-ok")
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
+    def test_wechat_idle_commands_do_not_consume_peer_slots_and_peer_lru_evicts(self):
+        lock = threading.Lock()
+        idle_users = [f"idle-{i}" for i in range(1, 18)]
+        task_peers = [f"peer{i}" for i in range(1, 18)] + ["peer1"]
+        sent = []
+        idle_batch_sent = [False]
+        idle_done = threading.Event()
+        start_tasks = threading.Event()
+        all_tasks_done = threading.Event()
+        task_index = [0]
+        task_in_flight = [False]
+
+        class PeerLruHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, status, obj):
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                body = json.loads(raw.decode("utf-8") or "{}")
+                if self.path.endswith("/ilink/bot/getupdates"):
+                    with lock:
+                        if not idle_batch_sent[0]:
+                            idle_batch_sent[0] = True
+                            msgs = [{
+                                "from_user_id": u,
+                                "context_token": f"tok-{u}",
+                                "item_list": [{"type": 1, "text_item": {"text": "/help"}}],
+                            } for u in idle_users]
+                        elif start_tasks.is_set() and not task_in_flight[0] and task_index[0] < len(task_peers):
+                            peer = task_peers[task_index[0]]
+                            task_in_flight[0] = True
+                            msgs = [{
+                                "from_user_id": peer,
+                                "context_token": f"tok-{peer}",
+                                "item_list": [{"type": 1, "text_item": {"text": f"hi-{peer}"}}],
+                            }]
+                        else:
+                            msgs = []
+                    self._send_json(200, {"ret": 0, "errcode": 0, "msgs": msgs})
+                elif self.path.endswith("/ilink/bot/sendmessage"):
+                    msg = body["msg"]
+                    with lock:
+                        sent.append(msg)
+                        target = msg["to_user_id"]
+                        if target.startswith("idle-"):
+                            if len([m for m in sent if m["to_user_id"].startswith("idle-")]) == len(idle_users):
+                                idle_done.set()
+                        else:
+                            task_in_flight[0] = False
+                            task_index[0] += 1
+                            if task_index[0] >= len(task_peers):
+                                all_tasks_done.set()
+                    self._send_json(200, {"ret": 0, "errcode": 0})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), PeerLruHandler)
+        wx_port = wx_srv.server_address[1]
+        threading.Thread(target=wx_srv.serve_forever, daemon=True).start()
+        self.addCleanup(wx_srv.shutdown)
+        self.addCleanup(wx_srv.server_close)
+
+        cw = self.start_session(
+            overrides={
+                "wechat": {
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 5,
+                    "session": "wechat-lru",
+                }
+            },
+            env={"IOT_CLAW_WECHAT_TOKEN": "wx-secret-token"},
+            session="ignored-lru",
+            tui_mode=False,
+        )
+        self.assertTrue(idle_done.wait(timeout=6))
+        sessions_dir = os.path.join(self.workspace, "sessions")
+        files_after_idle = sorted(os.listdir(sessions_dir))
+        self.assertEqual(files_after_idle, ["wechat-lru.jsonl"])
+        start_tasks.set()
+        self.assertTrue(all_tasks_done.wait(timeout=15))
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
+        task_msgs = [m for m in sent if not m["to_user_id"].startswith("idle-")]
+        self.assertEqual(len(task_msgs), len(task_peers))
+        self.assertTrue(all(m["item_list"][0]["text_item"]["text"] == "ok" for m in task_msgs))
+        files_after = sorted(os.listdir(sessions_dir))
+        for peer in task_peers:
+            self.assertIn(f"wechat-lru_{peer}.jsonl", files_after)
+        peer1_lines = read_jsonl(os.path.join(sessions_dir, "wechat-lru_peer1.jsonl"))
+        self.assertEqual([m["role"] for m in peer1_lines], ["user", "assistant", "user", "assistant"])
 
     def test_stop_cancels_active_turn(self):
         # 1. /stop when idle -> "no active task"
@@ -1563,6 +1802,7 @@ class IntegrationTests(unittest.TestCase):
             tui_mode=False,
         )
         self.assertTrue(busy_event.wait(timeout=5))
+        self.server.wait_for_requests(1)
         self.assertEqual(self.server.request_count(), 1)
         gate.set()
         self.assertTrue(done_event.wait(timeout=5))
@@ -1576,7 +1816,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(by_topic.get("topic/B"), "busy: current task is still running")
         self.assertEqual(by_topic.get("topic/A"), "answer-A")
         sessions_dir = os.path.join(self.workspace, "sessions")
-        hist = read_jsonl(os.path.join(sessions_dir, "mqtt-peers_topic_A.jsonl"))
+        hist = read_jsonl(os.path.join(sessions_dir, "mqtt-peers_topic%2FA.jsonl"))
         text = json.dumps(hist)
         self.assertIn("secret-A", text)
         self.assertIn("answer-A", text)

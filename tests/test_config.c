@@ -8,6 +8,7 @@ static void test_defaults_then_overrides(void) {
     TEST_ASSERT(strcmp(cfg.model, "gpt-4o-mini") == 0);
     TEST_ASSERT(strcmp(cfg.api_base, "https://api.openai.com/v1") == 0);
     TEST_ASSERT(strcmp(cfg.workspace, "./workspace") == 0);
+    TEST_ASSERT(cfg.sessions_dir[0] == '\0');
     TEST_ASSERT(strcmp(cfg.tui.session, "tui") == 0);
     TEST_ASSERT(cfg.tui.enabled == 1);
     TEST_ASSERT(cfg.api_key[0] == '\0');
@@ -27,6 +28,7 @@ static void test_defaults_then_overrides(void) {
         "  \"api_base\": \"http://127.0.0.1:9999/v1\",\n"
         "  \"api_key\": \"cfg-key\",\n"
         "  \"workspace\": \"/data/ws\",\n"
+        "  \"sessions_dir\": \"/data/ws-sessions\",\n"
         "  \"session\": \"s1\",\n"
         "  \"max_tool_iterations\": 3,\n"
         "  \"max_history_messages\": 12,\n"
@@ -41,6 +43,7 @@ static void test_defaults_then_overrides(void) {
     TEST_ASSERT(strcmp(cfg.api_base, "http://127.0.0.1:9999/v1") == 0);
     TEST_ASSERT(strcmp(cfg.api_key, "cfg-key") == 0);
     TEST_ASSERT(strcmp(cfg.workspace, "/data/ws") == 0);
+    TEST_ASSERT(strcmp(cfg.sessions_dir, "/data/ws-sessions") == 0);
     TEST_ASSERT(strcmp(cfg.tui.session, "s1") == 0);
     TEST_ASSERT(cfg.max_tool_iterations == 3);
     TEST_ASSERT(cfg.max_history_messages == 12);
@@ -126,6 +129,17 @@ static void test_validate(void) {
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
 
     config_defaults(&cfg);
+    cfg.shell.max_output_bytes = 512 * 1024 + 1;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    cfg.shell.max_output_bytes = 512 * 1024;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+
+    config_defaults(&cfg);
+    snprintf(cfg.sessions_dir, sizeof(cfg.sessions_dir), "bad\npath");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    cfg.sessions_dir[0] = '\0';
+
+    config_defaults(&cfg);
     cfg.max_tool_iterations = 1000;
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
 
@@ -162,6 +176,13 @@ static void test_validate(void) {
     cfg.mqtt.enabled = 1;
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
     snprintf(cfg.mqtt.url, sizeof(cfg.mqtt.url), "mqtt://127.0.0.1:1883");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+
+    /* Empty MQTT client_id is accepted; channel generates a random id. */
+    config_defaults(&cfg);
+    cfg.mqtt.enabled = 1;
+    snprintf(cfg.mqtt.url, sizeof(cfg.mqtt.url), "mqtt://127.0.0.1:1883");
+    cfg.mqtt.client_id[0] = '\0';
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
 
     /* WeChat enabled validation */

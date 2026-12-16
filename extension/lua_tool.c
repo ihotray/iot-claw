@@ -1,6 +1,7 @@
 #include "extension/lua_tool.h"
 
 #include <dirent.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,14 +16,17 @@
 #define LUA_MEMORY_LIMIT (8UL * 1024UL * 1024UL)
 #define LUA_RESULT_MAX_BYTES (1024UL * 1024UL)
 
+struct lua_ctx;
 struct lua_alloc_state {
     size_t used;
     size_t limit;
+    struct lua_ctx *owner;
 };
 
 struct lua_ctx {
-    lua_State *L;
     struct lua_alloc_state alloc;
+    lua_State *L;
+    const _Atomic int *cancel;
 };
 
 struct lua_tool_ctx {
@@ -59,8 +63,18 @@ static void *lua_limited_alloc(void *ud, void *ptr, size_t osize, size_t nsize) 
     return np;
 }
 
+static int lua_cancel_requested(const _Atomic int *cancel) {
+    return cancel && atomic_load_explicit(cancel, memory_order_relaxed) != 0;
+}
+
 static void lua_hook(lua_State *L, lua_Debug *ar) {
     (void)ar;
+    void *ud = NULL;
+    (void)lua_getallocf(L, &ud);
+    const struct lua_alloc_state *st = (const struct lua_alloc_state *)ud;
+    if (st && st->owner && lua_cancel_requested(st->owner->cancel)) {
+        luaL_error(L, "lua tool cancelled");
+    }
     luaL_error(L, "lua tool instruction limit exceeded");
 }
 
@@ -80,6 +94,7 @@ static struct lua_ctx *lua_ctx_create(void) {
     struct lua_ctx *ctx = (struct lua_ctx *)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     ctx->alloc.limit = LUA_MEMORY_LIMIT;
+    ctx->alloc.owner = ctx;
     ctx->L = lua_newstate(lua_limited_alloc, &ctx->alloc, 0);
     if (!ctx->L) {
         free(ctx);
@@ -223,9 +238,12 @@ static void lua_tool_ctx_destroy(void *ctx) {
 }
 
 static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error,
-                              const volatile int *cancel) {
-    (void)cancel;
+                              const _Atomic int *cancel) {
     const struct lua_tool_ctx *tool = (const struct lua_tool_ctx *)ctx;
+    if (lua_cancel_requested(cancel)) {
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("lua tool cancelled");
+    }
     cJSON *args = NULL;
     if (!args_json || args_json[0] == '\0') {
         args = cJSON_CreateObject();
@@ -243,6 +261,7 @@ static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error,
         set_error_flag(is_error, 1);
         return tools_make_error_json("cannot create Lua state");
     }
+    lctx->cancel = cancel;
     lua_State *L = lctx->L;
     char *result = NULL;
 

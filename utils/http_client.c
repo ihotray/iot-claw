@@ -1,6 +1,7 @@
 #include "utils/http_client.h"
 
 #include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +9,7 @@
 
 #define HTTP_DEFAULT_TIMEOUT 30
 #define HTTP_DEFAULT_MAX_RESPONSE (4 * 1024 * 1024)
+#define HTTP_STREAM_HARD_TIMEOUT_MULT 10
 
 struct http_ctx {
     char *method;
@@ -21,6 +23,7 @@ struct http_ctx {
     http_done_fn done;
     void *userdata;
     uint64_t deadline;
+    uint64_t hard_deadline;
     int request_sent;
     int streaming;
     int stream_status;
@@ -134,7 +137,6 @@ static void emit_stream_bytes(struct mg_connection *c, struct http_ctx *ctx,
         return;
     }
     ctx->stream_bytes += len;
-    ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
     if (ctx->on_chunk) ctx->on_chunk(ctx->userdata, data, len);
     if (!ctx->completed && ctx->stream_has_length &&
         ctx->stream_bytes >= ctx->stream_expected_len) {
@@ -231,6 +233,7 @@ static void http_ev_http_hdrs_cb(struct mg_connection *c, struct http_ctx *ctx, 
     ctx->stream_status = status;
     ctx->is_chunked = (te && str_contains_ci(*te, "chunked")) ? 1 : 0;
     ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
+    if (ctx->deadline > ctx->hard_deadline) ctx->deadline = ctx->hard_deadline;
     struct mg_str *cl = mg_http_get_header(hm, "Content-Length");
     if (cl && cl->len > 0 && cl->len < 32) {
         char num[32];
@@ -293,7 +296,9 @@ static void http_ev_error_cb(struct mg_connection *c, struct http_ctx *ctx, void
 }
 
 static void http_ev_poll_cb(struct mg_connection *c, struct http_ctx *ctx) {
-    if (!ctx->completed && !c->is_closing && mg_millis() >= ctx->deadline) {
+    uint64_t now = mg_millis();
+    if (!ctx->completed && !c->is_closing &&
+        (now >= ctx->deadline || now >= ctx->hard_deadline)) {
         complete_error(ctx, "request timed out");
         c->is_closing = 1;
     }
@@ -386,7 +391,10 @@ static struct http_ctx *http_ctx_create(const struct http_request *req, http_don
     ctx->on_chunk = req->on_chunk;
     ctx->done = done;
     ctx->userdata = userdata;
-    ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
+    uint64_t now = mg_millis();
+    uint64_t timeout_ms = (uint64_t)ctx->timeout_sec * 1000ULL;
+    ctx->deadline = now + timeout_ms;
+    ctx->hard_deadline = now + timeout_ms * HTTP_STREAM_HARD_TIMEOUT_MULT;
     if (!ctx->method || !ctx->url || !ctx->headers ||
         (req->body && req->body_len > 0 && !ctx->body)) {
         ctx_free(ctx);
@@ -417,4 +425,14 @@ int http_request_async_conn(struct mg_mgr *mgr, const struct http_request *req,
 int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
                        http_done_fn done, void *userdata) {
     return http_request_async_conn(mgr, req, done, userdata, NULL);
+}
+
+void http_client_extend_timeout(struct mg_connection *c, int timeout_sec) {
+    if (!c || !c->fn_data) return;
+    struct http_ctx *ctx = (struct http_ctx *)c->fn_data;
+    if (!ctx->streaming || ctx->completed) return;
+    int sec = timeout_sec > 0 ? timeout_sec : ctx->timeout_sec;
+    uint64_t next = mg_millis() + (uint64_t)sec * 1000ULL;
+    if (next > ctx->hard_deadline) next = ctx->hard_deadline;
+    if (next > ctx->deadline) ctx->deadline = next;
 }

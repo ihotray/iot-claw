@@ -1,6 +1,7 @@
 #include "extension/tool_worker.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,7 +15,7 @@ struct job {
     void *userdata;
     int is_error;
     char *result;
-    int cancel_requested;
+    _Atomic int cancel_requested;
     struct job *next;
     struct job *active_next;
 };
@@ -41,11 +42,11 @@ struct tool_executor {
 };
 
 static int job_cancelled(const struct job *job) {
-    return __atomic_load_n(&job->cancel_requested, __ATOMIC_RELAXED);
+    return atomic_load_explicit(&job->cancel_requested, memory_order_relaxed) != 0;
 }
 
 static void job_mark_cancelled(struct job *job) {
-    __atomic_store_n(&job->cancel_requested, 1, __ATOMIC_RELAXED);
+    atomic_store_explicit(&job->cancel_requested, 1, memory_order_relaxed);
 }
 
 static void job_finish_for_shutdown(struct job *job) {

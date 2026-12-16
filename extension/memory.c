@@ -1,5 +1,6 @@
 #include "extension/memory.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,7 +10,9 @@
 
 #define MEMORY_MAX_FILE_BYTES (4 * 1024 * 1024)
 #define MEMORY_LOAD_TAIL_BYTES (4 * 1024 * 1024)
-#define MEMORY_MAX_MESSAGE_BYTES (1024 * 1024)
+#define MEMORY_MAX_MESSAGE_BYTES (8UL * 1024UL * 1024UL)
+#define MEMORY_MAX_HISTORY_BYTES (8UL * 1024UL * 1024UL)
+#define MEMORY_NAME_MAX 200
 
 struct memory {
     char *path;
@@ -21,7 +24,10 @@ struct memory {
 static int valid_message(const cJSON *item) {
     if (!cJSON_IsObject(item)) return 0;
     const cJSON *role = cJSON_GetObjectItemCaseSensitive(item, "role");
-    return cJSON_IsString(role) && role->valuestring && role->valuestring[0] != '\0';
+    if (!cJSON_IsString(role) || !role->valuestring) return 0;
+    return strcmp(role->valuestring, "user") == 0 ||
+           strcmp(role->valuestring, "assistant") == 0 ||
+           strcmp(role->valuestring, "tool") == 0;
 }
 
 static int role_is(const cJSON *msg, const char *role) {
@@ -29,49 +35,125 @@ static int role_is(const cJSON *msg, const char *role) {
     return cJSON_IsString(r) && strcmp(r->valuestring, role) == 0;
 }
 
-static void truncate_to(cJSON *history, int keep) {
-    while (cJSON_GetArraySize(history) > keep) {
-        cJSON_DeleteItemFromArray(history, keep);
+struct pending_group {
+    int msg_index;
+    char **ids;
+    int *matched;
+    int count;
+};
+
+static void pending_clear(struct pending_group *pg) {
+    if (pg->ids) {
+        for (int i = 0; i < pg->count; i++) free(pg->ids[i]);
+        free(pg->ids);
     }
+    free(pg->matched);
+    memset(pg, 0, sizeof(*pg));
+    pg->msg_index = -1;
 }
 
-/* Drop trailing assistant tool_calls groups that lack matching tool results. */
-static void drop_incomplete_trailing_tool_group(cJSON *history) {
-    for (;;) {
-        int n = cJSON_GetArraySize(history);
-        int last_call_idx = -1;
-        for (int i = 0; i < n; i++) {
-            cJSON *msg = cJSON_GetArrayItem(history, i);
-            cJSON *calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
-            if (role_is(msg, "assistant") && cJSON_IsArray(calls) && cJSON_GetArraySize(calls) > 0) {
-                last_call_idx = i;
-            }
+static void pending_rollback(cJSON *out, struct pending_group *pg) {
+    if (pg->msg_index >= 0) {
+        while (cJSON_GetArraySize(out) > pg->msg_index) {
+            cJSON_DeleteItemFromArray(out, pg->msg_index);
         }
-        if (last_call_idx < 0) return;
-
-        cJSON *assistant = cJSON_GetArrayItem(history, last_call_idx);
-        cJSON *calls = cJSON_GetObjectItemCaseSensitive(assistant, "tool_calls");
-        int call_count = cJSON_GetArraySize(calls);
-        int matched = 0;
-        for (int c = 0; c < call_count; c++) {
-            cJSON *call = cJSON_GetArrayItem(calls, c);
-            cJSON *id = cJSON_GetObjectItemCaseSensitive(call, "id");
-            if (!cJSON_IsString(id)) continue;
-            int found = 0;
-            for (int i = last_call_idx + 1; i < n; i++) {
-                cJSON *msg = cJSON_GetArrayItem(history, i);
-                if (!role_is(msg, "tool")) continue;
-                cJSON *tid = cJSON_GetObjectItemCaseSensitive(msg, "tool_call_id");
-                if (cJSON_IsString(tid) && strcmp(tid->valuestring, id->valuestring) == 0) {
-                    found = 1;
-                    break;
-                }
-            }
-            if (found) matched++;
-        }
-        if (matched == call_count) return;
-        truncate_to(history, last_call_idx);
     }
+    pending_clear(pg);
+}
+
+/* Rebuild a valid conversation prefix: starts with user, drops orphan tools/bad tool groups. */
+static cJSON *normalize_history(cJSON *old) {
+    cJSON *out = cJSON_CreateArray();
+    if (!out) return NULL;
+    struct pending_group pg;
+    memset(&pg, 0, sizeof(pg));
+    pg.msg_index = -1;
+
+    while (cJSON_GetArraySize(old) > 0) {
+        cJSON *msg = cJSON_DetachItemFromArray(old, 0);
+        if (!valid_message(msg)) {
+            cJSON_Delete(msg);
+            continue;
+        }
+        int is_user = role_is(msg, "user");
+        int is_asst = role_is(msg, "assistant");
+        int is_tool = role_is(msg, "tool");
+
+        if (pg.msg_index >= 0) {
+            if (is_tool) {
+                const cJSON *tid = cJSON_GetObjectItemCaseSensitive(msg, "tool_call_id");
+                int found = -1;
+                if (cJSON_IsString(tid) && tid->valuestring) {
+                    for (int i = 0; i < pg.count; i++) {
+                        if (!pg.matched[i] && strcmp(pg.ids[i], tid->valuestring) == 0) {
+                            found = i;
+                            break;
+                        }
+                    }
+                }
+                if (found < 0) {
+                    cJSON_Delete(msg);
+                    continue;
+                }
+                pg.matched[found] = 1;
+                cJSON_AddItemToArray(out, msg);
+                int all = 1;
+                for (int i = 0; i < pg.count; i++) {
+                    if (!pg.matched[i]) all = 0;
+                }
+                if (all) pending_clear(&pg);
+                continue;
+            }
+            pending_rollback(out, &pg);
+        }
+
+        if (cJSON_GetArraySize(out) == 0 && !is_user) {
+            cJSON_Delete(msg);
+            continue;
+        }
+        if (is_tool) {
+            cJSON_Delete(msg);
+            continue;
+        }
+        if (is_asst) {
+            cJSON *calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
+            if (cJSON_IsArray(calls) && cJSON_GetArraySize(calls) > 0) {
+                int cc = cJSON_GetArraySize(calls);
+                char **ids = (char **)calloc((size_t)cc, sizeof(char *));
+                int *matched = (int *)calloc((size_t)cc, sizeof(int));
+                int ok = ids && matched;
+                for (int i = 0; ok && i < cc; i++) {
+                    cJSON *call = cJSON_GetArrayItem(calls, i);
+                    cJSON *id = cJSON_IsObject(call) ? cJSON_GetObjectItemCaseSensitive(call, "id") : NULL;
+                    if (!cJSON_IsString(id) || !id->valuestring || !id->valuestring[0]) {
+                        ok = 0;
+                        break;
+                    }
+                    ids[i] = strdup(id->valuestring);
+                    if (!ids[i]) ok = 0;
+                }
+                if (!ok) {
+                    if (ids) {
+                        for (int i = 0; i < cc; i++) free(ids[i]);
+                    }
+                    free(ids);
+                    free(matched);
+                    cJSON_Delete(msg);
+                    continue;
+                }
+                pg.msg_index = cJSON_GetArraySize(out);
+                pg.ids = ids;
+                pg.matched = matched;
+                pg.count = cc;
+                cJSON_AddItemToArray(out, msg);
+                continue;
+            }
+        }
+        cJSON_AddItemToArray(out, msg);
+    }
+    if (pg.msg_index >= 0) pending_rollback(out, &pg);
+    cJSON_Delete(old);
+    return out;
 }
 
 static void trim_history(cJSON *history, int max_messages) {
@@ -94,7 +176,6 @@ static void trim_history(cJSON *history, int max_messages) {
     if (drop_idx < 0) drop_idx = last_user_idx;
     if (drop_idx <= 0) {
         if (drop_idx == 0) return;
-        /* No user message found: drop down to limit as a defensive fallback. */
         drop_idx = n - max_messages;
     }
     for (int i = 0; i < drop_idx; i++) {
@@ -102,39 +183,101 @@ static void trim_history(cJSON *history, int max_messages) {
     }
 }
 
-static char *build_path(const char *workspace, const char *session_key) {
-    size_t wlen = strlen(workspace);
-    size_t slen = strlen(session_key);
-    char *dir = (char *)malloc(wlen + 10);
-    if (!dir) return NULL;
-    snprintf(dir, wlen + 10, "%s/sessions", workspace);
-    if (fs_mkdir_p(dir) != 0) {
-        free(dir);
+static void trim_history_bytes(cJSON *history) {
+    int n = cJSON_GetArraySize(history);
+    if (n <= 1) return;
+    size_t *sizes = (size_t *)calloc((size_t)n, sizeof(size_t));
+    if (!sizes) return;
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
+        char *printed = cJSON_PrintUnformatted(cJSON_GetArrayItem(history, i));
+        if (printed) {
+            sizes[i] = strlen(printed) + 1;
+            total += sizes[i];
+            cJSON_free(printed);
+        }
+    }
+    while (total > MEMORY_MAX_HISTORY_BYTES && cJSON_GetArraySize(history) > 1) {
+        int cur = cJSON_GetArraySize(history);
+        int next_user = -1;
+        for (int i = 1; i < cur; i++) {
+            if (role_is(cJSON_GetArrayItem(history, i), "user")) {
+                next_user = i;
+                break;
+            }
+        }
+        if (next_user < 0) break;
+        for (int i = 0; i < next_user; i++) {
+            if (total >= sizes[i]) total -= sizes[i];
+            else total = 0;
+            cJSON_DeleteItemFromArray(history, 0);
+        }
+        memmove(sizes, sizes + next_user, (size_t)(cur - next_user) * sizeof(size_t));
+    }
+    free(sizes);
+}
+
+static int key_char_safe(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+static char *encode_component(const char *key) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = strlen(key);
+    char *out = (char *)malloc(n * 3 + 1);
+    if (!out) return NULL;
+    size_t pos = 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)key[i];
+        if (key_char_safe(c)) {
+            out[pos++] = (char)c;
+        } else {
+            out[pos++] = '%';
+            out[pos++] = hex[c >> 4];
+            out[pos++] = hex[c & 0x0F];
+        }
+    }
+    out[pos] = '\0';
+    if (pos <= MEMORY_NAME_MAX) return out;
+
+    uint64_t hash = 1469598103934665603ULL;
+    for (size_t i = 0; i < n; i++) {
+        hash ^= (unsigned char)key[i];
+        hash *= 1099511628211ULL;
+    }
+    char suffix[32];
+    snprintf(suffix, sizeof(suffix), "-%016llx", (unsigned long long)hash);
+    size_t suffix_len = strlen(suffix);
+    size_t keep = MEMORY_NAME_MAX - suffix_len;
+    char *bounded = (char *)malloc(keep + suffix_len + 1);
+    if (!bounded) {
+        free(out);
         return NULL;
     }
-    free(dir);
+    memcpy(bounded, out, keep);
+    memcpy(bounded + keep, suffix, suffix_len + 1);
+    free(out);
+    return bounded;
+}
 
-    char *safe = (char *)malloc(slen + 1);
+static char *build_path(const char *sessions_dir, const char *session_key) {
+    if (fs_mkdir_p(sessions_dir) != 0) return NULL;
+    char *safe = encode_component(session_key);
     if (!safe) return NULL;
-    for (size_t i = 0; i < slen; i++) {
-        char ch = session_key[i];
-        safe[i] = (ch == ':' || ch == '/' || ch == '\\') ? '_' : ch;
-    }
-    safe[slen] = '\0';
-
-    size_t total = wlen + 11 + slen + 6 + 1;
+    size_t total = strlen(sessions_dir) + 1 + strlen(safe) + 6 + 1;
     char *path = (char *)malloc(total);
-    if (path) snprintf(path, total, "%s/sessions/%s.jsonl", workspace, safe);
+    if (path) snprintf(path, total, "%s/%s.jsonl", sessions_dir, safe);
     free(safe);
     return path;
 }
 
-struct memory *memory_create(const char *workspace, const char *session_key, int max_history_messages) {
-    if (!workspace || !workspace[0] || !session_key || !session_key[0]) return NULL;
+struct memory *memory_create(const char *sessions_dir, const char *session_key, int max_history_messages) {
+    if (!sessions_dir || !sessions_dir[0] || !session_key || !session_key[0]) return NULL;
     struct memory *mem = (struct memory *)calloc(1, sizeof(*mem));
     if (!mem) return NULL;
     mem->max_history_messages = max_history_messages > 0 ? max_history_messages : 1;
-    mem->path = build_path(workspace, session_key);
+    mem->path = build_path(sessions_dir, session_key);
     mem->history = cJSON_CreateArray();
     if (!mem->path || !mem->history) {
         memory_destroy(mem);
@@ -156,12 +299,19 @@ struct memory *memory_create(const char *workspace, const char *session_key, int
     struct stat st;
     int skip_partial = 0;
     if (fstat(fileno(f), &st) == 0 && st.st_size > (off_t)MEMORY_LOAD_TAIL_BYTES) {
-        if (fseek(f, st.st_size - (off_t)MEMORY_LOAD_TAIL_BYTES, SEEK_SET) != 0) {
+        off_t offset = st.st_size - (off_t)MEMORY_LOAD_TAIL_BYTES;
+        if (fseek(f, offset - 1, SEEK_SET) != 0) {
             fclose(f);
             memory_destroy(mem);
             return NULL;
         }
-        skip_partial = 1;
+        int prev = fgetc(f);
+        if (fseek(f, offset, SEEK_SET) != 0) {
+            fclose(f);
+            memory_destroy(mem);
+            return NULL;
+        }
+        skip_partial = (prev != '\n');
     }
     char *line = NULL;
     size_t cap = 0;
@@ -187,8 +337,14 @@ struct memory *memory_create(const char *workspace, const char *session_key, int
     free(line);
     fclose(f);
 
-    drop_incomplete_trailing_tool_group(mem->history);
+    cJSON *normalized = normalize_history(mem->history);
+    if (!normalized) {
+        memory_destroy(mem);
+        return NULL;
+    }
+    mem->history = normalized;
     trim_history(mem->history, mem->max_history_messages);
+    trim_history_bytes(mem->history);
     return mem;
 }
 
@@ -299,6 +455,10 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
         buf[buflen] = '\0';
         cJSON_free(printed);
     }
+    if (buflen > MEMORY_MAX_HISTORY_BYTES) {
+        free(buf);
+        return -1;
+    }
 
     FILE *f = fopen(mem->path, "ab");
     if (!f) {
@@ -318,6 +478,7 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
         cJSON_AddItemToArray(mem->history, copy);
     }
     trim_history(mem->history, mem->max_history_messages);
+    trim_history_bytes(mem->history);
     maybe_compact(mem);
     return 0;
 }

@@ -115,7 +115,7 @@ static cJSON *build_shell_parameters(void) {
 }
 
 static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
-                                const volatile int *cancel) {
+                                const _Atomic int *cancel) {
     const struct shell_tool_ctx *sctx = (const struct shell_tool_ctx *)ctx;
     cJSON *args = NULL;
     if (!args_json || args_json[0] == '\0') {
@@ -267,7 +267,7 @@ int tools_has(const struct tool_registry *reg, const char *name) {
 
 char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char *name,
                                     const char *args_json, int *is_error,
-                                    const volatile int *cancel) {
+                                    const _Atomic int *cancel) {
     set_error_flag(is_error, 0);
     if (!reg || !name) {
         set_error_flag(is_error, 1);

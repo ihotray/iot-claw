@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,17 +27,25 @@ struct tui_channel {
     int eof_notified;
     int streaming;
     int started;
-    int stopped;
+    _Atomic int stopped;
 };
 
+static int tui_is_stopped(const struct tui_channel *t) {
+    return t && atomic_load_explicit(&t->stopped, memory_order_relaxed) != 0;
+}
+
+static void tui_set_stopped(struct tui_channel *t, int stopped) {
+    if (t) atomic_store_explicit(&t->stopped, stopped ? 1 : 0, memory_order_relaxed);
+}
+
 static void tui_prompt(struct tui_channel *t) {
-    if (t->stopped) return;
+    if (tui_is_stopped(t)) return;
     fputs("you> ", stdout);
     fflush(stdout);
 }
 
 static void tui_feed_bytes(struct tui_channel *t, const char *buf, size_t len) {
-    for (size_t i = 0; i < len && !t->stopped; i++) {
+    for (size_t i = 0; i < len && !tui_is_stopped(t); i++) {
         char c = buf[i];
         if (c == '\n') {
             if (t->discarding) {
@@ -87,7 +96,7 @@ static void tui_sock_cb(struct mg_connection *c, int ev, void *ev_data) {
                 mg_iobuf_del(&c->recv, 0, c->recv.len);
             }
             t->conn = NULL;
-            if (!t->stopped && !t->eof_notified) {
+            if (!tui_is_stopped(t) && !t->eof_notified) {
                 t->eof_notified = 1;
                 if (t->ch.cb.on_eof) t->ch.cb.on_eof(&t->ch, t->ch.cb.ud);
             }
@@ -99,7 +108,7 @@ static void tui_sock_cb(struct mg_connection *c, int ev, void *ev_data) {
 
 static int write_all(struct tui_channel *t, const char *buf, size_t len) {
     size_t off = 0;
-    while (off < len && !t->stopped) {
+    while (off < len && !tui_is_stopped(t)) {
         ssize_t w = send(t->sock_write_fd, buf + off, len - off, MSG_NOSIGNAL);
         if (w > 0) {
             off += (size_t)w;
@@ -134,7 +143,7 @@ static void *tui_reader_main(void *arg) {
 
     char buf[512];
     for (;;) {
-        if (t->stopped) break;
+        if (tui_is_stopped(t)) break;
         pfds[0].revents = 0;
         pfds[1].revents = 0;
         int pr = poll(pfds, 2, -1);
@@ -189,7 +198,7 @@ static int tui_start(struct channel *ch) {
         return -1;
     }
 
-    t->stopped = 0;
+    tui_set_stopped(t, 0);
     if (pthread_create(&t->reader_tid, NULL, tui_reader_main, t) != 0) {
         t->conn->fn_data = NULL;
         t->conn->is_closing = 1;
@@ -213,7 +222,7 @@ static int tui_start(struct channel *ch) {
 static void tui_stop(struct channel *ch) {
     struct tui_channel *t = (struct tui_channel *)ch->ctx;
     if (!t) return;
-    t->stopped = 1;
+    tui_set_stopped(t, 1);
     if (t->conn) {
         t->conn->fn_data = NULL;
         t->conn->is_closing = 1;
@@ -252,7 +261,7 @@ static void tui_destroy(struct channel *ch) {
 
 static int tui_send(struct channel *ch, const char *text, int is_error) {
     struct tui_channel *t = (struct tui_channel *)ch->ctx;
-    if (!t || t->stopped) return -1;
+    if (!t || tui_is_stopped(t)) return -1;
     if (t->streaming) {
         fputc('\n', stdout);
         t->streaming = 0;
@@ -264,7 +273,7 @@ static int tui_send(struct channel *ch, const char *text, int is_error) {
 
 static int tui_send_delta(struct channel *ch, const char *delta, size_t len) {
     struct tui_channel *t = (struct tui_channel *)ch->ctx;
-    if (!t || t->stopped) return -1;
+    if (!t || tui_is_stopped(t)) return -1;
     if (!delta || len == 0) return 0;
     if (!t->streaming) {
         fputs("assistant> ", stdout);
@@ -277,7 +286,7 @@ static int tui_send_delta(struct channel *ch, const char *delta, size_t len) {
 
 static void tui_send_end(struct channel *ch) {
     struct tui_channel *t = (struct tui_channel *)ch->ctx;
-    if (!t || t->stopped || !t->streaming) return;
+    if (!t || tui_is_stopped(t) || !t->streaming) return;
     fputc('\n', stdout);
     fflush(stdout);
     t->streaming = 0;

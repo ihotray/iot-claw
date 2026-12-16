@@ -110,16 +110,16 @@ static void test_continuous_output_timeout(void) {
     shell_result_free(&res);
 }
 
-static int s_cancel_flag;
+static _Atomic int s_cancel_flag;
 static void *cancel_after_delay(void *arg) {
     (void)arg;
     usleep(100 * 1000);
-    __atomic_store_n(&s_cancel_flag, 1, __ATOMIC_RELAXED);
+    atomic_store_explicit(&s_cancel_flag, 1, memory_order_relaxed);
     return NULL;
 }
 
 static void test_cancellation(void) {
-    __atomic_store_n(&s_cancel_flag, 0, __ATOMIC_RELAXED);
+    atomic_store_explicit(&s_cancel_flag, 0, memory_order_relaxed);
     pthread_t tid;
     TEST_ASSERT(pthread_create(&tid, NULL, cancel_after_delay, NULL) == 0);
     struct shell_options opts = {"/tmp", 5, 65536, &s_cancel_flag};

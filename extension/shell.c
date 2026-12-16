@@ -170,7 +170,7 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
     int canceled = 0;
     size_t total = 0;
     char chunk[4096];
-    const volatile int *cancel = opts ? opts->cancel : NULL;
+    const _Atomic int *cancel = opts ? opts->cancel : NULL;
 
     while (!child_done || out_open || err_open) {
         if (!child_done) {
@@ -184,7 +184,7 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
         if (child_done && !out_open && !err_open) break;
 
         double now = now_sec();
-        if (cancel && *cancel) {
+        if (cancel && atomic_load_explicit(cancel, memory_order_relaxed)) {
             canceled = 1;
             break;
         }
@@ -235,7 +235,7 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
                     res->timed_out = 1;
                     break;
                 }
-                if (cancel && *cancel) {
+                if (cancel && atomic_load_explicit(cancel, memory_order_relaxed)) {
                     canceled = 1;
                     break;
                 }

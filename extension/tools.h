@@ -1,6 +1,7 @@
 #ifndef CLAW_TOOLS_H
 #define CLAW_TOOLS_H
 
+#include <stdatomic.h>
 #include <stddef.h>
 
 #include "config.h"
@@ -9,7 +10,7 @@
 struct tool_registry;
 
 typedef char *(*tool_execute_fn)(void *ctx, const char *args_json, int *is_error,
-                                  const volatile int *cancel);
+                                  const _Atomic int *cancel);
 typedef void (*tool_ctx_destroy_fn)(void *ctx);
 
 struct tool_def {
@@ -33,7 +34,7 @@ char *tools_execute_blocking(const struct tool_registry *reg, const char *name,
                              const char *args_json, int *is_error);
 char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char *name,
                                     const char *args_json, int *is_error,
-                                    const volatile int *cancel);
+                                    const _Atomic int *cancel);
 
 int tools_valid_name(const char *name);
 char *tools_make_error_json(const char *fmt, ...);

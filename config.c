@@ -255,6 +255,7 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
     else if (parse_string_field(root, "api_base", cfg->api_base, sizeof(cfg->api_base), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "api_key", cfg->api_key, sizeof(cfg->api_key), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "workspace", cfg->workspace, sizeof(cfg->workspace), err, errlen) != 0) rc = -1;
+    else if (parse_string_field(root, "sessions_dir", cfg->sessions_dir, sizeof(cfg->sessions_dir), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "session", cfg->tui.session, sizeof(cfg->tui.session), err, errlen) != 0) rc = -1;
     else if (parse_bool_field(root, "tui_enabled", &cfg->tui.enabled, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "max_tool_iterations", &cfg->max_tool_iterations, err, errlen) != 0) rc = -1;
@@ -297,6 +298,11 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "config 'workspace' must not be empty");
         return -1;
     }
+    if (strchr(cfg->workspace, '\r') || strchr(cfg->workspace, '\n') ||
+        strchr(cfg->sessions_dir, '\r') || strchr(cfg->sessions_dir, '\n')) {
+        set_err(err, errlen, "config paths contain invalid control characters");
+        return -1;
+    }
     if (cfg->tui.enabled && cfg->tui.session[0] == '\0') {
         set_err(err, errlen, "config 'tui.session' must not be empty");
         return -1;
@@ -317,8 +323,8 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "config 'shell.timeout_sec' must be between 1 and 60");
         return -1;
     }
-    if (cfg->shell.max_output_bytes < 1 || cfg->shell.max_output_bytes > 10 * 1024 * 1024) {
-        set_err(err, errlen, "config 'shell.max_output_bytes' must be between 1 and 10485760");
+    if (cfg->shell.max_output_bytes < 1 || cfg->shell.max_output_bytes > 512 * 1024) {
+        set_err(err, errlen, "config 'shell.max_output_bytes' must be between 1 and 524288");
         return -1;
     }
     if (cfg->shell.cwd[0] != '\0') {

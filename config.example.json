@@ -3,6 +3,7 @@
   "api_base": "https://api.openai.com/v1",
   "api_key": "",
   "workspace": "./workspace",
+  "sessions_dir": "",
   "max_tool_iterations": 8,
   "max_history_messages": 40,
   "request_timeout_sec": 60,

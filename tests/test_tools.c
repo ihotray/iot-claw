@@ -228,6 +228,15 @@ static void test_text_stats_and_errors(void) {
     TEST_ASSERT(elapsed < 2.0);
     free(res);
 
+    /* Cancellation is observed by Lua tools before they start. */
+    _Atomic int cancel_flag = 1;
+    is_error = 0;
+    res = tools_execute_blocking_cancel(reg, "lua_loop", "{}", &is_error, &cancel_flag);
+    TEST_ASSERT(res != NULL);
+    TEST_ASSERT(is_error == 1);
+    TEST_ASSERT(strstr(res, "cancelled") != NULL);
+    free(res);
+
     /* Unknown tool and bad args. */
     is_error = 0;
     res = tools_execute_blocking(reg, "nope", "{}", &is_error);
@@ -337,7 +346,7 @@ static void custom_ctx_destroy(void *ctx) {
 }
 
 static char *custom_echo_execute(void *ctx, const char *args_json, int *is_error,
-                                 const volatile int *cancel) {
+                                 const _Atomic int *cancel) {
     (void)cancel;
     const char *prefix = (const char *)ctx;
     if (is_error) *is_error = 0;

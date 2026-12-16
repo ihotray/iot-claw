@@ -55,14 +55,20 @@ static long file_lines(const char *path) {
     return lines;
 }
 
+static struct memory *create_mem(const char *ws, const char *key, int max) {
+    char dir[700];
+    snprintf(dir, sizeof(dir), "%s/sessions", ws);
+    return memory_create(dir, key, max);
+}
+
 static void test_create_sanitize_append_reload(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
-    struct memory *m = memory_create(ws, "a:b/c", 10);
+    struct memory *m = create_mem(ws, "a:b/c", 10);
     TEST_ASSERT(m != NULL);
     TEST_ASSERT(memory_history_count(m) == 0);
     char path[700];
-    snprintf(path, sizeof(path), "%s/sessions/a_b_c.jsonl", ws);
+    snprintf(path, sizeof(path), "%s/sessions/a%%3Ab%%2Fc.jsonl", ws);
     struct stat st;
     TEST_ASSERT(stat(path, &st) == 0);
 
@@ -73,7 +79,7 @@ static void test_create_sanitize_append_reload(void) {
     TEST_ASSERT(file_lines(path) == 2);
     memory_destroy(m);
 
-    m = memory_create(ws, "a:b/c", 10);
+    m = create_mem(ws, "a:b/c", 10);
     TEST_ASSERT(m != NULL);
     const cJSON *h = memory_history(m);
     TEST_ASSERT(cJSON_IsArray(h));
@@ -86,12 +92,73 @@ static void test_create_sanitize_append_reload(void) {
     test_remove_tree(ws);
 }
 
+static void test_peer_filenames_collision_free_and_bounded(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    const char *keys[] = {"mqtt_topic/A", "mqtt_topic:A", "mqtt_topic_A", "mqtt_topic%2FA"};
+    const char *expected[] = {"mqtt_topic%2FA.jsonl", "mqtt_topic%3AA.jsonl",
+                              "mqtt_topic_A.jsonl", "mqtt_topic%252FA.jsonl"};
+    for (size_t i = 0; i < 4; i++) {
+        struct memory *m = create_mem(ws, keys[i], 10);
+        TEST_ASSERT(m != NULL);
+        char marker[32];
+        snprintf(marker, sizeof(marker), "marker-%zu", i);
+        cJSON *turn = make_pair(marker, "resp");
+        TEST_ASSERT(memory_append_turn(m, turn) == 0);
+        cJSON_Delete(turn);
+        memory_destroy(m);
+        char path[700];
+        snprintf(path, sizeof(path), "%s/sessions/%s", ws, expected[i]);
+        struct stat st;
+        TEST_ASSERT(stat(path, &st) == 0);
+        TEST_ASSERT(file_lines(path) == 2);
+    }
+    for (size_t i = 0; i < 4; i++) {
+        struct memory *m = create_mem(ws, keys[i], 10);
+        TEST_ASSERT(m != NULL);
+        TEST_ASSERT(memory_history_count(m) == 2);
+        char marker[32];
+        snprintf(marker, sizeof(marker), "marker-%zu", i);
+        const cJSON *h = memory_history(m);
+        TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 0), "content")),
+                           marker) == 0);
+        memory_destroy(m);
+    }
+
+    /* Long peer keys must stay within NAME_MAX and remain distinct. */
+    char long_a[300], long_b[300];
+    memset(long_a, 'a', sizeof(long_a));
+    memset(long_b, 'a', sizeof(long_b));
+    long_a[0] = 'k';
+    long_b[0] = 'k';
+    long_a[sizeof(long_a) - 1] = '\0';
+    long_b[sizeof(long_b) - 1] = '\0';
+    long_b[sizeof(long_b) - 2] = 'b';
+    struct memory *ma = create_mem(ws, long_a, 10);
+    struct memory *mb = create_mem(ws, long_b, 10);
+    TEST_ASSERT(ma != NULL && mb != NULL);
+    cJSON *ta = make_pair("only-a", "ra");
+    cJSON *tb = make_pair("only-b", "rb");
+    TEST_ASSERT(memory_append_turn(ma, ta) == 0);
+    TEST_ASSERT(memory_append_turn(mb, tb) == 0);
+    cJSON_Delete(ta);
+    cJSON_Delete(tb);
+    memory_destroy(ma);
+    memory_destroy(mb);
+    ma = create_mem(ws, long_a, 10);
+    TEST_ASSERT(ma != NULL && memory_history_count(ma) == 2);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(memory_history(ma), 0), "content")),
+                       "only-a") == 0);
+    memory_destroy(ma);
+    test_remove_tree(ws);
+}
+
 static void test_trim_by_complete_turns(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
     char path[700];
     snprintf(path, sizeof(path), "%s/sessions/s.jsonl", ws);
-    struct memory *m = memory_create(ws, "s", 4);
+    struct memory *m = create_mem(ws, "s", 4);
     TEST_ASSERT(m != NULL);
 
     cJSON *t1 = make_pair("u1", "a1");
@@ -118,7 +185,7 @@ static void test_trim_by_complete_turns(void) {
 static void test_tool_group_trim_preserves_turn(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
-    struct memory *m = memory_create(ws, "s", 5);
+    struct memory *m = create_mem(ws, "s", 5);
     TEST_ASSERT(m != NULL);
 
     cJSON *t1 = make_pair("old", "old-a");
@@ -144,7 +211,7 @@ static void test_tool_group_trim_preserves_turn(void) {
     memory_destroy(m);
 
     /* Newest single turn larger than max is kept whole. */
-    m = memory_create(ws, "small", 2);
+    m = create_mem(ws, "small", 2);
     TEST_ASSERT(m != NULL);
     cJSON *big = cJSON_CreateArray();
     cJSON_AddItemToArray(big, make_msg("user", "q2"));
@@ -172,7 +239,7 @@ static void test_load_incomplete_group_and_corrupt_lines(void) {
         "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}},"
         "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}\n"
         "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"r1\"}\n");
-    struct memory *m = memory_create(ws, "inc", 10);
+    struct memory *m = create_mem(ws, "inc", 10);
     TEST_ASSERT(m != NULL);
     TEST_ASSERT(memory_history_count(m) == 1);
     TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(memory_history(m), 0), "content")), "hi") == 0);
@@ -187,7 +254,7 @@ static void test_load_incomplete_group_and_corrupt_lines(void) {
         "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}\n"
         "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"r1\"}\n"
         "{\"role\":\"assistant\",\"content\":\"final\"}\n");
-    m = memory_create(ws, "ok", 10);
+    m = create_mem(ws, "ok", 10);
     TEST_ASSERT(m != NULL);
     TEST_ASSERT(memory_history_count(m) == 4);
     memory_destroy(m);
@@ -198,7 +265,7 @@ static void test_load_incomplete_group_and_corrupt_lines(void) {
         "{\"role\":\"user\",\"content\":\"one\"}\n"
         "{broken json\n"
         "{\"role\":\"assistant\",\"content\":\"two\"}\n");
-    m = memory_create(ws, "corrupt", 10);
+    m = create_mem(ws, "corrupt", 10);
     TEST_ASSERT(m != NULL);
     TEST_ASSERT(memory_history_count(m) == 2);
     TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(memory_history(m), 0), "content")), "one") == 0);
@@ -212,7 +279,7 @@ static void test_clear_and_invalid_inputs(void) {
     test_make_tmpdir(ws, sizeof(ws));
     char path[700];
     snprintf(path, sizeof(path), "%s/sessions/c.jsonl", ws);
-    struct memory *m = memory_create(ws, "c", 10);
+    struct memory *m = create_mem(ws, "c", 10);
     TEST_ASSERT(m != NULL);
     cJSON *turn = make_pair("u", "a");
     TEST_ASSERT(memory_append_turn(m, turn) == 0);
@@ -247,12 +314,94 @@ static void test_clear_and_invalid_inputs(void) {
     test_remove_tree(ws);
 }
 
+static void test_load_normalizes_orphans(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char dir[600], path[700];
+    snprintf(dir, sizeof(dir), "%s/sessions", ws);
+    TEST_ASSERT(fs_mkdir_p(dir) == 0);
+    snprintf(path, sizeof(path), "%s/orphan.jsonl", dir);
+    test_write_file(path,
+        "{\"role\":\"assistant\",\"content\":\"leading\"}\n"
+        "{\"role\":\"tool\",\"tool_call_id\":\"x\",\"content\":\"orphan\"}\n"
+        "{\"role\":\"user\",\"content\":\"u1\"}\n"
+        "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+        "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}\n"
+        "{\"role\":\"tool\",\"tool_call_id\":\"bad\",\"content\":\"unmatched\"}\n"
+        "{\"role\":\"user\",\"content\":\"u2\"}\n"
+        "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+        "{\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}\n"
+        "{\"role\":\"tool\",\"tool_call_id\":\"\",\"content\":\"orphan2\"}\n"
+        "{\"role\":\"assistant\",\"content\":\"final\"}\n");
+    struct memory *m = create_mem(ws, "orphan", 10);
+    TEST_ASSERT(m != NULL);
+    const cJSON *h = memory_history(m);
+    TEST_ASSERT(memory_history_count(m) == 3);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 0), "role")), "user") == 0);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 0), "content")), "u1") == 0);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 1), "content")), "u2") == 0);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 2), "content")), "final") == 0);
+    memory_destroy(m);
+    test_remove_tree(ws);
+}
+
+static void test_large_messages_and_history_byte_budget(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct memory *m = create_mem(ws, "big", 10);
+    TEST_ASSERT(m != NULL);
+
+    size_t huge_len = 8UL * 1024UL * 1024UL + 16;
+    char *huge = (char *)malloc(huge_len + 1);
+    TEST_ASSERT(huge != NULL);
+    memset(huge, 'a', huge_len);
+    huge[huge_len] = '\0';
+    cJSON *bad = cJSON_CreateArray();
+    cJSON *bad_msg = cJSON_CreateObject();
+    cJSON_AddStringToObject(bad_msg, "role", "user");
+    cJSON_AddStringToObject(bad_msg, "content", huge);
+    cJSON_AddItemToArray(bad, bad_msg);
+    TEST_ASSERT(memory_append_turn(m, bad) == -1);
+    cJSON_Delete(bad);
+    TEST_ASSERT(memory_history_count(m) == 0);
+    free(huge);
+
+    size_t content_len = 4300UL * 1024UL;
+    char *c1 = (char *)malloc(content_len + 1);
+    char *c2 = (char *)malloc(content_len + 1);
+    TEST_ASSERT(c1 != NULL && c2 != NULL);
+    memset(c1, 'x', content_len);
+    memset(c2, 'y', content_len);
+    c1[content_len] = '\0';
+    c2[content_len] = '\0';
+
+    cJSON *t1 = cJSON_CreateArray();
+    cJSON_AddItemToArray(t1, make_msg("user", "first"));
+    cJSON_AddItemToArray(t1, make_msg("assistant", c1));
+    TEST_ASSERT(memory_append_turn(m, t1) == 0);
+    cJSON_Delete(t1);
+    TEST_ASSERT(memory_history_count(m) == 2);
+
+    cJSON *t2 = cJSON_CreateArray();
+    cJSON_AddItemToArray(t2, make_msg("user", "second"));
+    cJSON_AddItemToArray(t2, make_msg("assistant", c2));
+    TEST_ASSERT(memory_append_turn(m, t2) == 0);
+    cJSON_Delete(t2);
+    TEST_ASSERT(memory_history_count(m) == 2);
+    const cJSON *h = memory_history(m);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 0), "content")), "second") == 0);
+    free(c1);
+    free(c2);
+    memory_destroy(m);
+    test_remove_tree(ws);
+}
+
 static void test_compaction_bounds_disk_growth(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
     char path[700];
     snprintf(path, sizeof(path), "%s/sessions/s.jsonl", ws);
-    struct memory *m = memory_create(ws, "s", 2);
+    struct memory *m = create_mem(ws, "s", 2);
     TEST_ASSERT(m != NULL);
     for (int i = 0; i < 40; i++) {
         cJSON *turn = make_pair("u", "a");
@@ -263,7 +412,7 @@ static void test_compaction_bounds_disk_growth(void) {
     long lines = file_lines(path);
     TEST_ASSERT(lines > 0 && lines < 40);
     memory_destroy(m);
-    m = memory_create(ws, "s", 2);
+    m = create_mem(ws, "s", 2);
     TEST_ASSERT(m != NULL);
     TEST_ASSERT(memory_history_count(m) == 2);
     memory_destroy(m);
@@ -272,10 +421,13 @@ static void test_compaction_bounds_disk_growth(void) {
 
 int main(void) {
     test_create_sanitize_append_reload();
+    test_peer_filenames_collision_free_and_bounded();
     test_trim_by_complete_turns();
     test_tool_group_trim_preserves_turn();
     test_load_incomplete_group_and_corrupt_lines();
+    test_load_normalizes_orphans();
     test_clear_and_invalid_inputs();
+    test_large_messages_and_history_byte_budget();
     test_compaction_bounds_disk_growth();
     printf("test_memory: OK\n");
     return 0;

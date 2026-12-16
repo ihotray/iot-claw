@@ -7,7 +7,7 @@
 
 struct memory;
 
-struct memory *memory_create(const char *workspace, const char *session_key, int max_history_messages);
+struct memory *memory_create(const char *sessions_dir, const char *session_key, int max_history_messages);
 void memory_destroy(struct memory *mem);
 const cJSON *memory_history(const struct memory *mem);
 size_t memory_history_count(const struct memory *mem);

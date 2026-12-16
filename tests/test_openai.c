@@ -545,6 +545,152 @@ static void test_sse_streaming_text_and_tool_calls(void) {
     mg_mgr_free(&mgr);
 }
 
+struct keepalive_server {
+    int listen_fd;
+    int port;
+    pthread_t thread;
+    int send_tokens;
+    int failed;
+};
+
+static void send_all_bytes(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(fd, data + off, len - off, MSG_NOSIGNAL);
+        if (n <= 0) return;
+        off += (size_t)n;
+    }
+}
+
+static void *keepalive_server_main(void *arg) {
+    struct keepalive_server *s = (struct keepalive_server *)arg;
+    int client = accept(s->listen_fd, NULL, NULL);
+    if (client < 0) {
+        s->failed = 1;
+        return NULL;
+    }
+    struct timeval tv = {2, 0};
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char req[4096];
+    size_t used = 0;
+    while (used < sizeof(req) - 1) {
+        ssize_t n = recv(client, req + used, sizeof(req) - 1 - used, 0);
+        if (n <= 0) break;
+        used += (size_t)n;
+        req[used] = '\0';
+        if (strstr(req, "\r\n\r\n")) break;
+    }
+    const char *headers =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Connection: close\r\n\r\n";
+    send_all_bytes(client, headers, strlen(headers));
+    const char *comments = ": keepalive\n\n";
+    const char *tokens[] = {
+        "data: {\"choices\":[{\"delta\":{\"content\":\"A\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"B\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"C\"}}]}\n\n",
+        "data: [DONE]\n\n",
+    };
+    for (int i = 0; i < 8; i++) {
+        usleep(250 * 1000);
+        const char *payload = s->send_tokens ? tokens[i < 4 ? i : 3] : comments;
+        if (s->send_tokens && i >= 4) break;
+        char chunk[512];
+        int n = snprintf(chunk, sizeof(chunk), "%zx\r\n%s\r\n", strlen(payload), payload);
+        if (n > 0 && (size_t)n < sizeof(chunk)) send_all_bytes(client, chunk, (size_t)n);
+    }
+    if (s->send_tokens) {
+        const char *last = tokens[3];
+        char chunk[512];
+        int n = snprintf(chunk, sizeof(chunk), "%zx\r\n%s\r\n", strlen(last), last);
+        if (n > 0 && (size_t)n < sizeof(chunk)) send_all_bytes(client, chunk, (size_t)n);
+    }
+    send_all_bytes(client, "0\r\n\r\n", 5);
+    close(client);
+    return NULL;
+}
+
+static void keepalive_server_start(struct keepalive_server *s, int send_tokens) {
+    memset(s, 0, sizeof(*s));
+    s->send_tokens = send_tokens;
+    s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(s->listen_fd >= 0);
+    int one = 1;
+    setsockopt(s->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    TEST_ASSERT(bind(s->listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    TEST_ASSERT(getsockname(s->listen_fd, (struct sockaddr *)&addr, &alen) == 0);
+    s->port = ntohs(addr.sin_port);
+    TEST_ASSERT(listen(s->listen_fd, 1) == 0);
+    TEST_ASSERT(pthread_create(&s->thread, NULL, keepalive_server_main, s) == 0);
+}
+
+static void keepalive_server_finish(struct keepalive_server *s) {
+    TEST_ASSERT(pthread_join(s->thread, NULL) == 0);
+    close(s->listen_fd);
+}
+
+static void test_sse_keepalive_timeout_and_activity_extension(void) {
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "test-key");
+    snprintf(cfg.model, sizeof(cfg.model), "mock");
+    cfg.request_timeout_sec = 1;
+
+    /* Keepalive comments alone must not keep a stalled stream alive forever. */
+    struct keepalive_server srv;
+    keepalive_server_start(&srv, 0);
+    struct mg_mgr mgr;
+    mg_log_set(MG_LL_ERROR);
+    mg_mgr_init(&mgr);
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%d/v1", srv.port);
+    struct provider *p = provider_create_openai(&mgr, &cfg);
+    TEST_ASSERT(p != NULL);
+    cJSON *messages = make_messages();
+    struct stream_state st;
+    memset(&st, 0, sizeof(st));
+    double start = now_ms();
+    TEST_ASSERT(provider_chat_stream_async(p, messages, NULL, on_stream_delta, on_stream_done, &st) == 0);
+    double end = now_ms() + 1800;
+    while (!st.done && now_ms() < end) mg_mgr_poll(&mgr, 10);
+    double elapsed = now_ms() - start;
+    TEST_ASSERT(st.done == 1);
+    TEST_ASSERT(st.result.error != NULL);
+    TEST_ASSERT(strstr(st.result.error, "timed out") != NULL);
+    TEST_ASSERT(elapsed < 1700.0);
+    free(st.result.error);
+    cJSON_Delete(st.result.message);
+    keepalive_server_finish(&srv);
+    provider_destroy(p);
+    mg_mgr_free(&mgr);
+
+    /* Real model delta tokens extend the idle timeout (up to the hard cap). */
+    keepalive_server_start(&srv, 1);
+    mg_mgr_init(&mgr);
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%d/v1", srv.port);
+    p = provider_create_openai(&mgr, &cfg);
+    TEST_ASSERT(p != NULL);
+    memset(&st, 0, sizeof(st));
+    TEST_ASSERT(provider_chat_stream_async(p, messages, NULL, on_stream_delta, on_stream_done, &st) == 0);
+    end = now_ms() + 4000;
+    while (!st.done && now_ms() < end) mg_mgr_poll(&mgr, 10);
+    TEST_ASSERT(st.done == 1);
+    TEST_ASSERT(st.result.error == NULL);
+    TEST_ASSERT(strcmp(st.acc, "ABC") == 0);
+    cJSON_Delete(st.result.message);
+    cJSON_Delete(messages);
+    keepalive_server_finish(&srv);
+    provider_destroy(p);
+    mg_mgr_free(&mgr);
+}
+
 int main(void) {
     test_url_and_build_request();
     test_parse_response();
@@ -554,6 +700,7 @@ int main(void) {
     test_max_recv_cap_and_truncation();
     test_generic_provider_vtable();
     test_sse_streaming_text_and_tool_calls();
+    test_sse_keepalive_timeout_and_activity_extension();
     printf("test_openai: OK\n");
     return 0;
 }

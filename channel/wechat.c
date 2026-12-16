@@ -14,11 +14,15 @@
 #define WECHAT_RETRY_DELAY_MS 2000
 #define WECHAT_BACKOFF_DELAY_MS 30000
 #define WECHAT_MAX_CONSECUTIVE_FAILS 3
+#define WECHAT_SEND_MAX_ATTEMPTS 3
+#define WECHAT_SEND_RETRY_DELAY_MS 2000
 
 #define WECHAT_MSG_TYPE_BOT 2
 #define WECHAT_MSG_STATE_FINISH 2
 #define WECHAT_ITEM_TYPE_TEXT 1
 #define WECHAT_ITEM_TYPE_VOICE 3
+
+struct wechat_send_job;
 
 struct wechat_channel {
     struct channel ch;
@@ -31,12 +35,21 @@ struct wechat_channel {
     char task_user_id[256];
     char task_context_token[512];
     struct mg_timer *poll_timer;
+    struct wechat_send_job *send_jobs;
     int poll_timeout_sec;
     int poll_in_flight;
     int consecutive_fails;
     unsigned long client_seq;
     int started;
     int stopped;
+};
+
+struct wechat_send_job {
+    struct wechat_channel *w;
+    char *body;
+    int attempts;
+    struct mg_timer *retry_timer;
+    struct wechat_send_job *next;
 };
 
 static void start_getupdates(struct wechat_channel *w);
@@ -107,6 +120,7 @@ static void schedule_poll(struct wechat_channel *w, uint64_t delay_ms) {
     if (w->stopped) return;
     if (w->poll_timer) {
         mg_timer_free(&w->mgr->timers, w->poll_timer);
+        mg_free(w->poll_timer);
         w->poll_timer = NULL;
     }
     w->poll_timer = mg_timer_add(w->mgr, delay_ms, MG_TIMER_ONCE, poll_timer_cb, w);
@@ -217,10 +231,12 @@ static void on_getupdates_done(void *userdata, const struct http_response *resp)
     w->poll_in_flight = 0;
     if (w->stopped) return;
 
-    if (!resp || resp->error || resp->status < 200 || resp->status >= 300 || !resp->body) {
-        MG_ERROR(("wechat: getupdates failed: %s (status=%d)",
+    if (!resp || resp->error || resp->status < 200 || resp->status >= 300 || !resp->body ||
+        resp->truncated) {
+        MG_ERROR(("wechat: getupdates failed: %s (status=%d%s)",
                   resp && resp->error ? resp->error : "http error",
-                  resp ? resp->status : 0));
+                  resp ? resp->status : 0,
+                  resp && resp->truncated ? ", truncated" : ""));
         schedule_poll_retry(w);
         return;
     }
@@ -321,27 +337,108 @@ static void start_getupdates(struct wechat_channel *w) {
     }
 }
 
-static void on_send_done(void *userdata, const struct http_response *resp) {
-    struct wechat_channel *w = (struct wechat_channel *)userdata;
+static void start_send_job(struct wechat_send_job *job);
+static void on_send_done(void *userdata, const struct http_response *resp);
+
+static void remove_send_job(struct wechat_channel *w, struct wechat_send_job *job) {
+    if (!w || !job) return;
+    struct wechat_send_job **pp = &w->send_jobs;
+    while (*pp && *pp != job) pp = &(*pp)->next;
+    if (*pp) *pp = job->next;
+    if (job->retry_timer) {
+        mg_timer_free(&w->mgr->timers, job->retry_timer);
+        mg_free(job->retry_timer);
+        job->retry_timer = NULL;
+    }
+    free(job->body);
+    free(job);
+}
+
+static void send_retry_timer_cb(void *arg) {
+    struct wechat_send_job *job = (struct wechat_send_job *)arg;
+    if (!job || !job->w) return;
+    job->retry_timer = NULL;
+    if (job->w->stopped) return;
+    start_send_job(job);
+}
+
+static void schedule_send_retry(struct wechat_channel *w, struct wechat_send_job *job) {
+    job->attempts++;
+    if (job->attempts >= WECHAT_SEND_MAX_ATTEMPTS) {
+        MG_ERROR(("wechat: sendmessage failed after %d attempts", job->attempts));
+        remove_send_job(w, job);
+        return;
+    }
+    job->retry_timer = mg_timer_add(w->mgr, WECHAT_SEND_RETRY_DELAY_MS, MG_TIMER_ONCE,
+                                    send_retry_timer_cb, job);
+    if (!job->retry_timer) {
+        MG_ERROR(("wechat: failed to schedule sendmessage retry"));
+        remove_send_job(w, job);
+    }
+}
+
+static void start_send_job(struct wechat_send_job *job) {
+    struct wechat_channel *w = job ? job->w : NULL;
     if (!w || w->stopped) return;
+
+    char url[512];
+    char headers[1024];
+    build_endpoint_url(w->cfg.base_url, "ilink/bot/sendmessage", url, sizeof(url));
+    build_headers(w, headers, sizeof(headers));
+
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "POST";
+    req.url = url;
+    req.headers = headers;
+    req.body = job->body;
+    req.body_len = strlen(job->body);
+    req.timeout_sec = 30;
+    req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
+
+    int rc = http_request_async(w->mgr, &req, on_send_done, job);
+    if (rc != 0) {
+        MG_ERROR(("wechat: failed to start sendmessage request"));
+        schedule_send_retry(w, job);
+    }
+}
+
+static void on_send_done(void *userdata, const struct http_response *resp) {
+    struct wechat_send_job *job = (struct wechat_send_job *)userdata;
+    if (!job) return;
+    struct wechat_channel *w = job->w;
+    if (!w || w->stopped) return;
+
+    int ok = 1;
     if (!resp || resp->error || resp->status < 200 || resp->status >= 300) {
         MG_ERROR(("wechat: sendmessage failed: %s (status=%d)",
                   resp && resp->error ? resp->error : "http error",
                   resp ? resp->status : 0));
-        return;
-    }
-    if (resp->body && resp->body_len > 0) {
+        ok = 0;
+    } else if (resp->truncated) {
+        MG_ERROR(("wechat: sendmessage response truncated"));
+        ok = 0;
+    } else if (resp->body && resp->body_len > 0) {
         cJSON *root = cJSON_ParseWithLength(resp->body, resp->body_len);
-        if (cJSON_IsObject(root)) {
+        if (!cJSON_IsObject(root)) {
+            MG_ERROR(("wechat: invalid sendmessage response JSON"));
+            ok = 0;
+        } else {
             cJSON *ret_j = cJSON_GetObjectItemCaseSensitive(root, "ret");
             cJSON *err_j = cJSON_GetObjectItemCaseSensitive(root, "errcode");
             int ret = cJSON_IsNumber(ret_j) ? (int)cJSON_GetNumberValue(ret_j) : 0;
             int errcode = cJSON_IsNumber(err_j) ? (int)cJSON_GetNumberValue(err_j) : 0;
             if (ret != 0 || errcode != 0) {
                 MG_ERROR(("wechat: sendmessage API error ret=%d errcode=%d", ret, errcode));
+                ok = 0;
             }
         }
         cJSON_Delete(root);
+    }
+    if (ok) {
+        remove_send_job(w, job);
+    } else {
+        schedule_send_retry(w, job);
     }
 }
 
@@ -361,7 +458,15 @@ static void wechat_stop(struct channel *ch) {
     w->stopped = 1;
     if (w->poll_timer) {
         mg_timer_free(&w->mgr->timers, w->poll_timer);
+        mg_free(w->poll_timer);
         w->poll_timer = NULL;
+    }
+    for (struct wechat_send_job *job = w->send_jobs; job; job = job->next) {
+        if (job->retry_timer) {
+            mg_timer_free(&w->mgr->timers, job->retry_timer);
+            mg_free(job->retry_timer);
+            job->retry_timer = NULL;
+        }
     }
     w->started = 0;
 }
@@ -370,6 +475,18 @@ static void wechat_destroy(struct channel *ch) {
     struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
     if (!w) return;
     wechat_stop(ch);
+    struct wechat_send_job *job = w->send_jobs;
+    while (job) {
+        struct wechat_send_job *next = job->next;
+        if (job->retry_timer) {
+            mg_timer_free(&w->mgr->timers, job->retry_timer);
+            mg_free(job->retry_timer);
+        }
+        free(job->body);
+        free(job);
+        job = next;
+    }
+    w->send_jobs = NULL;
     free(w->get_updates_buf);
     free(w);
 }
@@ -414,24 +531,17 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
     cJSON_Delete(root);
     if (!body) return -1;
 
-    char url[512];
-    char headers[1024];
-    build_endpoint_url(w->cfg.base_url, "ilink/bot/sendmessage", url, sizeof(url));
-    build_headers(w, headers, sizeof(headers));
-
-    struct http_request req;
-    memset(&req, 0, sizeof(req));
-    req.method = "POST";
-    req.url = url;
-    req.headers = headers;
-    req.body = body;
-    req.body_len = strlen(body);
-    req.timeout_sec = 30;
-    req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
-
-    int rc = http_request_async(w->mgr, &req, on_send_done, w);
-    free(body);
-    return rc;
+    struct wechat_send_job *job = (struct wechat_send_job *)calloc(1, sizeof(*job));
+    if (!job) {
+        free(body);
+        return -1;
+    }
+    job->w = w;
+    job->body = body;
+    job->next = w->send_jobs;
+    w->send_jobs = job;
+    start_send_job(job);
+    return 0;
 }
 
 static const struct channel_ops s_wechat_ops = {

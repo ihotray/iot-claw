@@ -41,6 +41,7 @@ struct claw_config {
     char api_base[512];
     char api_key[512];
     char workspace[512];
+    char sessions_dir[512];
     int max_tool_iterations;
     int max_history_messages;
     int request_timeout_sec;

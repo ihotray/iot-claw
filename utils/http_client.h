@@ -35,6 +35,9 @@ int http_request_async_conn(struct mg_mgr *mgr, const struct http_request *req,
                             http_done_fn done, void *userdata,
                             struct mg_connection **out_conn);
 
+/* Reset the streaming idle deadline only after real parsed output activity. */
+void http_client_extend_timeout(struct mg_connection *c, int timeout_sec);
+
 /* Seed mongoose built-in TLS time from the host clock so HTTPS does not depend on SNTP. */
 void http_client_init_tls_time(void);
 

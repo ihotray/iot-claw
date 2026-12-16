@@ -1,13 +1,14 @@
 #ifndef CLAW_SHELL_H
 #define CLAW_SHELL_H
 
+#include <stdatomic.h>
 #include <stddef.h>
 
 struct shell_options {
     const char *cwd;
     int timeout_sec;
     size_t max_output_bytes;
-    const volatile int *cancel;
+    const _Atomic int *cancel;
 };
 
 struct shell_result {

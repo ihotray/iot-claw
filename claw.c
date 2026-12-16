@@ -57,7 +57,7 @@ static void on_request_exit(void *ud) {
 
 static int claw_attach_channel(struct claw_private *p, struct channel *ch, const char *session_key) {
     if (!p || !ch || !session_key || p->channel_count >= CLAW_MAX_CHANNELS) return -1;
-    struct memory *mem = memory_create(p->cfg.workspace, session_key, p->cfg.max_history_messages);
+    struct memory *mem = memory_create(p->cfg.sessions_dir, session_key, p->cfg.max_history_messages);
     if (!mem) {
         fprintf(stderr, "iot-claw: error: cannot open session memory (%s)\n", session_key);
         return -1;
@@ -138,6 +138,14 @@ int claw_init(void **priv, void *opts) {
         p->cfg.wechat.enabled = 0;
     } else {
         p->cfg.tui.enabled = 0;
+    }
+    if (p->cfg.sessions_dir[0] == '\0') {
+        int n = snprintf(p->cfg.sessions_dir, sizeof(p->cfg.sessions_dir), "%s/sessions",
+                         p->cfg.workspace);
+        if (n < 0 || (size_t)n >= sizeof(p->cfg.sessions_dir)) {
+            fprintf(stderr, "iot-claw: error: sessions_dir path is too long\n");
+            goto fail;
+        }
     }
     if (p->cfg.shell.cwd[0] == '\0') {
         snprintf(p->cfg.shell.cwd, sizeof(p->cfg.shell.cwd), "%s", p->cfg.workspace);

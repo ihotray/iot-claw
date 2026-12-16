@@ -135,27 +135,31 @@ static void mqtt_ev_mqtt_msg_cb(struct mqtt_channel *m, void *ev_data) {
 
     if (payload[0] == '{') {
         root = cJSON_ParseWithLength(payload, mm->data.len);
-        if (!cJSON_IsObject(root)) {
-            MG_ERROR(("mqtt: invalid JSON payload dropped"));
-            cJSON_Delete(root);
-            free(payload);
-            return;
-        }
-        cJSON *rt = cJSON_GetObjectItemCaseSensitive(root, "reply_topic");
-        if (cJSON_IsString(rt) && rt->valuestring && rt->valuestring[0]) {
-            if (!mqtt_valid_reply_topic(rt->valuestring)) {
-                MG_ERROR(("mqtt: invalid reply_topic dropped"));
+        if (cJSON_IsObject(root)) {
+            cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "prompt");
+            if (!cJSON_IsString(msg)) msg = cJSON_GetObjectItemCaseSensitive(root, "text");
+            if (cJSON_IsString(msg) && msg->valuestring) {
+                cJSON *rt = cJSON_GetObjectItemCaseSensitive(root, "reply_topic");
+                if (cJSON_IsString(rt) && rt->valuestring && rt->valuestring[0]) {
+                    if (!mqtt_valid_reply_topic(rt->valuestring)) {
+                        MG_ERROR(("mqtt: invalid reply_topic dropped"));
+                        cJSON_Delete(root);
+                        free(payload);
+                        return;
+                    }
+                    snprintf(m->inbound_reply_topic, sizeof(m->inbound_reply_topic), "%s", rt->valuestring);
+                    peer = m->inbound_reply_topic;
+                }
+                text = msg->valuestring;
+            } else {
+                /* Valid JSON object without prompt/text: treat the payload as plain text. */
                 cJSON_Delete(root);
-                free(payload);
-                return;
+                root = NULL;
             }
-            snprintf(m->inbound_reply_topic, sizeof(m->inbound_reply_topic), "%s", rt->valuestring);
-            peer = m->inbound_reply_topic;
-        }
-        cJSON *msg = cJSON_GetObjectItemCaseSensitive(root, "prompt");
-        if (!cJSON_IsString(msg)) msg = cJSON_GetObjectItemCaseSensitive(root, "text");
-        if (cJSON_IsString(msg) && msg->valuestring) {
-            text = msg->valuestring;
+        } else {
+            /* Invalid JSON or non-object: treat the payload as plain text. */
+            cJSON_Delete(root);
+            root = NULL;
         }
     }
 
@@ -257,6 +261,7 @@ static void mqtt_stop(struct channel *ch) {
     m->connected = 0;
     if (m->timer) {
         mg_timer_free(&m->mgr->timers, m->timer);
+        mg_free(m->timer);
         m->timer = NULL;
     }
     if (m->conn) {
@@ -320,6 +325,11 @@ struct channel *channel_create_mqtt(struct mg_mgr *mgr, const struct claw_config
     if (!m) return NULL;
     m->mgr = mgr;
     m->cfg = cfg->mqtt;
+    if (m->cfg.client_id[0] == '\0') {
+        char rnd[25];
+        mg_random_str(rnd, sizeof(rnd));
+        snprintf(m->cfg.client_id, sizeof(m->cfg.client_id), "iot-claw-%s", rnd);
+    }
     m->active_keepalive = cfg->mqtt.keepalive;
     snprintf(m->inbound_reply_topic, sizeof(m->inbound_reply_topic), "%s", cfg->mqtt.resp_topic);
     snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", cfg->mqtt.resp_topic);

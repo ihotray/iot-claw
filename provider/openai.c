@@ -262,14 +262,20 @@ static void process_sse_line(struct provider_call *pc, const char *line, size_t 
     cJSON *delta = choice0 ? cJSON_GetObjectItemCaseSensitive(choice0, "delta") : NULL;
     if (cJSON_IsObject(delta)) {
         cJSON *content = cJSON_GetObjectItemCaseSensitive(delta, "content");
-        if (cJSON_IsString(content) && content->valuestring && content->valuestring[0]) {
+        cJSON *tcs = cJSON_GetObjectItemCaseSensitive(delta, "tool_calls");
+        int has_content = cJSON_IsString(content) && content->valuestring &&
+                          content->valuestring[0] != '\0';
+        int has_calls = cJSON_IsArray(tcs) && cJSON_GetArraySize(tcs) > 0;
+        if ((has_content || has_calls) && pc->conn && pc->p) {
+            http_client_extend_timeout(pc->conn, pc->p->timeout_sec);
+        }
+        if (has_content) {
             size_t clen = strlen(content->valuestring);
             (void)buf_append(&pc->content_buf, &pc->content_len, &pc->content_cap,
                              content->valuestring, clen);
             if (pc->on_delta) pc->on_delta(pc->userdata, content->valuestring, clen);
         }
-        cJSON *tcs = cJSON_GetObjectItemCaseSensitive(delta, "tool_calls");
-        if (cJSON_IsArray(tcs)) {
+        if (has_calls) {
             handle_sse_tool_calls(pc, tcs);
         }
     }
@@ -379,6 +385,8 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
         res.error = secret_redact_dup(p->api_key, resp->error);
     } else if (resp->streamed) {
         res = build_stream_result(pc);
+    } else if (resp->truncated) {
+        res.error = strdup("response truncated");
     } else {
         res = openai_parse_response(resp->status, resp->body, resp->body_len);
         if (res.error) {

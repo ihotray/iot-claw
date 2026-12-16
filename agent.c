@@ -17,6 +17,7 @@
 struct peer_memory {
     char *peer;
     struct memory *mem;
+    unsigned long last_used;
 };
 
 struct agent_core {
@@ -38,6 +39,7 @@ struct agent_session {
     char *base_session_key;
     struct peer_memory peers[AGENT_MAX_PEER_SESSIONS];
     size_t peer_count;
+    unsigned long peer_clock;
     enum agent_state state;
     unsigned long turn_id;
     int streamed_output;
@@ -129,6 +131,7 @@ static void session_fail(struct agent_session *s, const char *msg) {
 
 static int start_request(struct agent_session *s);
 static void on_tool_done(void *ud, int is_error, const char *result);
+static int select_peer_memory(struct agent_session *s, const char *peer);
 
 static void cancel_current_tool(struct agent_session *s) {
     if (s && s->current_tool_job_id) {
@@ -479,6 +482,12 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
         channel_send(ch, "no active task", 0);
         channel_prompt(ch);
     } else if (strcmp(msg, "/clear") == 0) {
+        const char *peer = s->ch ? s->ch->inbound_peer : NULL;
+        if (select_peer_memory(s, peer) != 0) {
+            channel_send(ch, "failed to open peer session history", 1);
+            channel_prompt(ch);
+            return;
+        }
         if (memory_clear(s->mem) == 0) {
             channel_send(ch, "history cleared", 0);
         } else {
@@ -505,13 +514,20 @@ static int select_peer_memory(struct agent_session *s, const char *peer) {
     for (size_t i = 0; i < s->peer_count; i++) {
         if (strcmp(s->peers[i].peer, peer) == 0) {
             s->mem = s->peers[i].mem;
+            s->peers[i].last_used = ++s->peer_clock;
             return 0;
         }
     }
-    if (s->peer_count >= AGENT_MAX_PEER_SESSIONS) return -1;
+    size_t slot = s->peer_count;
+    if (slot >= AGENT_MAX_PEER_SESSIONS) {
+        slot = 0;
+        for (size_t i = 1; i < s->peer_count; i++) {
+            if (s->peers[i].last_used < s->peers[slot].last_used) slot = i;
+        }
+    }
     char key[512];
     snprintf(key, sizeof(key), "%s_%s", s->base_session_key ? s->base_session_key : "session", peer);
-    struct memory *mem = memory_create(s->core->cfg->workspace, key,
+    struct memory *mem = memory_create(s->core->cfg->sessions_dir, key,
                                        s->core->cfg->max_history_messages);
     if (!mem) return -1;
     char *peer_copy = strdup(peer);
@@ -519,9 +535,15 @@ static int select_peer_memory(struct agent_session *s, const char *peer) {
         memory_destroy(mem);
         return -1;
     }
-    s->peers[s->peer_count].peer = peer_copy;
-    s->peers[s->peer_count].mem = mem;
-    s->peer_count++;
+    if (slot == s->peer_count) {
+        s->peer_count++;
+    } else {
+        free(s->peers[slot].peer);
+        memory_destroy(s->peers[slot].mem);
+    }
+    s->peers[slot].peer = peer_copy;
+    s->peers[slot].mem = mem;
+    s->peers[slot].last_used = ++s->peer_clock;
     s->mem = mem;
     return 0;
 }
@@ -542,15 +564,6 @@ static void agent_handle_message(struct channel *ch, const char *text, void *ud)
         free(msg);
         return;
     }
-    if (s->state == AGENT_IDLE) {
-        const char *peer = s->ch ? s->ch->inbound_peer : NULL;
-        if (select_peer_memory(s, peer) != 0) {
-            channel_send(s->ch, "failed to open peer session history", 1);
-            channel_prompt(s->ch);
-            free(msg);
-            return;
-        }
-    }
     if (s->state != AGENT_IDLE) {
         if (strcmp(msg, "/stop") == 0) {
             s->turn_id++;
@@ -570,6 +583,13 @@ static void agent_handle_message(struct channel *ch, const char *text, void *ud)
     }
     if (msg[0] == '/') {
         handle_command(s, s->ch, msg);
+        free(msg);
+        return;
+    }
+    const char *peer = s->ch ? s->ch->inbound_peer : NULL;
+    if (select_peer_memory(s, peer) != 0) {
+        channel_send(s->ch, "failed to open peer session history", 1);
+        channel_prompt(s->ch);
         free(msg);
         return;
     }

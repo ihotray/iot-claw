@@ -1,6 +1,6 @@
 # iot-claw
 
-iot-claw 是一个用 C 实现的精简版 PicoClaw 风格 IoT AI 助手：终端 TUI 交互、OpenAI 兼容模型、JSONL 会话记忆、基于 `SKILL.md` 的天气技能，以及可选的 Lua 工具扩展。
+iot-claw 是一个用 C 实现的精简版 IoT AI 助手：终端 TUI 交互、OpenAI 兼容模型、JSONL 会话记忆、基于 `SKILL.md` 的天气技能，以及可选的 Lua 工具扩展。
 
 ## 模块结构
 
@@ -61,6 +61,7 @@ make test
   "api_base": "https://api.openai.com/v1",
   "api_key": "",
   "workspace": "./workspace",
+  "sessions_dir": "",
   "session": "tui",
   "max_tool_iterations": 8,
   "max_history_messages": 40,
@@ -77,11 +78,11 @@ make test
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。
 - HTTPS 使用 mongoose 的 mbedTLS 后端（`MG_TLS_MBED`）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖 OpenSSL 或系统 CA 文件）。
-- `workspace` 下包含 `skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史）。
-- `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪；磁盘 JSONL 追加写入，超过阈值（`max_history_messages * 4` 行或 4 MiB）时自动压缩为当前窗口，启动时最多读取尾部 4 MiB；`/clear` 会清空当前通道会话文件。
-- MQTT 自定义 `reply_topic` 与微信 `from_user_id` 会作为独立 peer 会话隔离历史（`sessions/<session>_<peer>.jsonl`），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线。
+- `workspace` 下包含 `skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史）；`sessions_dir` 可单独配置会话文件目录，留空时默认 `<workspace>/sessions`。
+- `max_history_messages` 按 OpenAI 单条消息计数，仅在内存/请求中按完整用户轮次裁剪，并受历史总字节上限约束；磁盘 JSONL 追加写入，超过阈值（`max_history_messages * 4` 行或 4 MiB）时自动压缩为当前窗口，启动时最多读取尾部 4 MiB；`/clear` 会清空当前通道会话文件。
+- MQTT 自定义 `reply_topic` 与微信 `from_user_id` 会作为独立 peer 会话隔离历史（`<sessions_dir>/<session>_<percent-encoded-peer>.jsonl`；peer 名做可逆转义并限制文件名长度，避免不同 peer 共享文件），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线；peer 会话表有界 LRU，空闲管理命令不占用 peer 槽位。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
-- `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON），回复发布到 `resp_topic` 或指定 `reply_topic`。
+- `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON，非 JSON 或缺少 `prompt`/`text` 的纯文本按原样作为提示词），回复发布到 `resp_topic` 或指定 `reply_topic`；`client_id` 配置为空字符串时启动时生成随机 `iot-claw-...` 客户端 ID。
 - `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息，通过 `ilink/bot/sendmessage` 回复；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`。
 - 运行模式由命令行决定：默认 daemon 模式不启动 TUI，只运行配置中启用的 MQTT/微信通道（若两者都未启用，会提示需启用后台通道或使用 `-t`）；传 `-t` 时只启动 TUI，自动关闭 MQTT/微信通道。配置中的 `tui.session`、`mqtt.session`、`wechat.session` 分别对应各通道会话文件。
 
@@ -164,7 +165,7 @@ return {
 `shell` 工具会把命令执行能力交给模型（`/bin/sh -c`），**请只在可信环境和可信模型配置下使用**。已做的限制：
 
 - 默认 15 秒超时，超时杀死整个子进程组；
-- 输出上限默认 65536 字节，超出截断；
+- 输出上限默认 65536 字节，最大 524288 字节，超出截断；
 - 默认工作目录为 workspace；
 - 子进程使用环境变量白名单，绝不传递 `IOT_CLAW_API_KEY` 或名称含 `KEY`/`SECRET`/`TOKEN` 的变量；程序读取密钥后会擦除自身环境变量中的密钥值；
 - API Key 日志与错误信息脱敏。
