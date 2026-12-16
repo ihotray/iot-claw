@@ -788,6 +788,41 @@ static void test_chunked_sse_malformed_and_conflicting_cl(void) {
         mock_finish(&srv);
         mg_mgr_free(&mgr);
     }
+    /* 3. Non-streaming response declaring a huge Content-Length is rejected early. */
+    {
+        const char *huge_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 1000000\r\n"
+            "Connection: close\r\n\r\n"
+            "{\"partial\":true}";
+        struct mock_server srv;
+        mock_start_raw(&srv, huge_hdr);
+        struct mg_mgr mgr;
+        mg_log_set(MG_LL_ERROR);
+        mg_mgr_init(&mgr);
+        char url[256];
+        snprintf(url, sizeof(url), "http://127.0.0.1:%d/v1/chat/completions", srv.port);
+        struct http_request req;
+        memset(&req, 0, sizeof(req));
+        req.method = "POST";
+        req.url = url;
+        req.headers = "";
+        req.timeout_sec = 5;
+        req.max_response_bytes = 64;
+
+        struct raw_http_state st;
+        memset(&st, 0, sizeof(st));
+        TEST_ASSERT(http_request_async(&mgr, &req, on_raw_http_done, &st) == 0);
+        double deadline = now_ms() + 3000;
+        while (!st.done && now_ms() < deadline) mg_mgr_poll(&mgr, 10);
+        TEST_ASSERT(st.done == 1);
+        TEST_ASSERT(st.error != NULL && strstr(st.error, "exceeded max size") != NULL);
+        free(st.body);
+        free(st.error);
+        mock_finish(&srv);
+        mg_mgr_free(&mgr);
+    }
 }
 
 int main(void) {

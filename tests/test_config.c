@@ -195,6 +195,12 @@ static void test_validate(void) {
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
     snprintf(cfg.mqtt.resp_topic, sizeof(cfg.mqtt.resp_topic), "iot-claw/+/out");
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    snprintf(cfg.mqtt.req_topic, sizeof(cfg.mqtt.req_topic), "iot-claw/#");
+    snprintf(cfg.mqtt.resp_topic, sizeof(cfg.mqtt.resp_topic), "iot-claw");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    snprintf(cfg.mqtt.req_topic, sizeof(cfg.mqtt.req_topic), "iot-claw/+/req");
+    snprintf(cfg.mqtt.resp_topic, sizeof(cfg.mqtt.resp_topic), "iot-claw/dev1/req");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
 
     /* WeChat enabled validation */
     config_defaults(&cfg);

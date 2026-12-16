@@ -32,9 +32,11 @@ static int mqtt_topic_matches_filter(const char *filter, const char *topic) {
     const char *t = topic;
     while (*f) {
         if (*f == '#') return 1;
+        if (*f == '/' && f[1] == '#' && f[2] == '\0' && *t == '\0') return 1;
         if (*f == '+') {
             while (*t && *t != '/') t++;
             f++;
+            if (*f == '/' && f[1] == '#' && f[2] == '\0' && *t == '\0') return 1;
             if (*f == '/' && *t == '/') {
                 f++;
                 t++;

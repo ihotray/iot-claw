@@ -18,6 +18,30 @@ static void set_err(char *err, size_t errlen, const char *msg) {
     }
 }
 
+static int mqtt_filter_matches_topic(const char *filter, const char *topic) {
+    if (!filter || !topic) return 0;
+    const char *f = filter;
+    const char *t = topic;
+    while (*f) {
+        if (*f == '#') return 1;
+        if (*f == '/' && f[1] == '#' && f[2] == '\0' && *t == '\0') return 1;
+        if (*f == '+') {
+            while (*t && *t != '/') t++;
+            f++;
+            if (*f == '/' && f[1] == '#' && f[2] == '\0' && *t == '\0') return 1;
+            if (*f == '/' && *t == '/') {
+                f++;
+                t++;
+            }
+            continue;
+        }
+        if (*t != *f) return 0;
+        f++;
+        t++;
+    }
+    return *t == '\0';
+}
+
 void config_defaults(struct claw_config *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
@@ -364,8 +388,8 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
             set_err(err, errlen, "config 'mqtt.resp_topic' must be a valid concrete publish topic");
             return -1;
         }
-        if (strcmp(cfg->mqtt.req_topic, cfg->mqtt.resp_topic) == 0) {
-            set_err(err, errlen, "config 'mqtt.resp_topic' must not equal 'mqtt.req_topic'");
+        if (mqtt_filter_matches_topic(cfg->mqtt.req_topic, cfg->mqtt.resp_topic)) {
+            set_err(err, errlen, "config 'mqtt.resp_topic' must not match 'mqtt.req_topic'");
             return -1;
         }
         if (cfg->mqtt.qos < 0 || cfg->mqtt.qos > 1) {

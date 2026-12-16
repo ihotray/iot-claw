@@ -9,8 +9,6 @@
 
 struct provider;
 
-typedef struct provider *(*provider_create_fn)(struct mg_mgr *mgr, const struct claw_config *cfg);
-
 struct provider_result {
     cJSON *message;
     char *error;

@@ -6,7 +6,7 @@
 #include "extension/tools.h"
 #include "utils/mongoose.h"
 
-#define TOOL_EXECUTOR_DEFAULT_THREADS 8
+#define TOOL_EXECUTOR_DEFAULT_THREADS 2
 
 struct tool_executor;
 

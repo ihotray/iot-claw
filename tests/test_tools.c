@@ -412,6 +412,9 @@ static void test_deep_nested_args_and_bytecode_rejected(void) {
     static const unsigned char fake_bc[] = {0x1b, 'L', 'u', 'a', 0x54, 0x00};
     TEST_ASSERT(fwrite(fake_bc, 1, sizeof(fake_bc), bf) == sizeof(fake_bc));
     fclose(bf);
+    /* Write a Lua tool with an __index metamethod that throws; load must not panic. */
+    write_tool_file(ws, "meta.lua",
+        "return setmetatable({}, { __index = function() error(\"index boom\") end })\n");
 
     struct claw_config cfg;
     setup_cfg(&cfg, ws);

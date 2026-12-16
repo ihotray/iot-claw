@@ -104,15 +104,15 @@ static void claw_cleanup(struct claw_private *p) {
     if (p->skills) skills_destroy(p->skills);
 }
 
-int claw_init(void **priv, void *opts) {
+static int claw_init(struct claw_private **priv, const struct claw_option *opts) {
     if (!priv) return -1;
     *priv = NULL;
 
     struct claw_option defaults;
     memset(&defaults, 0, sizeof(defaults));
     defaults.config_path = "./config.json";
-    defaults.debug_level = MG_LL_INFO;
-    struct claw_option *o = opts ? (struct claw_option *)opts : &defaults;
+    defaults.debug_level = MG_LL_ERROR;
+    const struct claw_option *o = opts ? opts : &defaults;
     const char *config_path = o->config_path ? o->config_path : "./config.json";
 
     s_signo = 0;
@@ -257,24 +257,22 @@ fail:
     return -1;
 }
 
-void claw_run(void *handle) {
-    struct claw_private *p = (struct claw_private *)handle;
+static void claw_run(struct claw_private *p) {
     if (!p) return;
     while (s_signo == 0 && !p->stop) {
         mg_mgr_poll(&p->mgr, 100);
     }
 }
 
-void claw_exit(void *handle) {
-    struct claw_private *p = (struct claw_private *)handle;
+static void claw_exit(struct claw_private *p) {
     if (!p) return;
     claw_cleanup(p);
     free(p);
 }
 
-int claw_main(void *user_options) {
-    void *handle = NULL;
-    int ret = claw_init(&handle, user_options);
+int claw_main(const struct claw_option *opts) {
+    struct claw_private *handle = NULL;
+    int ret = claw_init(&handle, opts);
     if (ret) exit(EXIT_FAILURE);
     claw_run(handle);
     claw_exit(handle);

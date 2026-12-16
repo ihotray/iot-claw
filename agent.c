@@ -713,11 +713,3 @@ void agent_session_destroy(struct agent_session *s) {
     free(s->base_session_key);
     free(s);
 }
-
-enum agent_state agent_session_state(const struct agent_session *s) {
-    return s ? s->state : AGENT_IDLE;
-}
-
-int agent_session_busy(const struct agent_session *s) {
-    return s ? (s->state != AGENT_IDLE) : 0;
-}

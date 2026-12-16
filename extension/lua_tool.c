@@ -249,8 +249,10 @@ static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
     }
 }
 
-static char *get_lua_field_string(lua_State *L, int table_idx, const char *field) {
-    lua_getfield(L, table_idx, field);
+static char *get_lua_raw_field_string(lua_State *L, int table_idx, const char *field) {
+    int absidx = lua_absindex(L, table_idx);
+    lua_pushstring(L, field);
+    lua_rawget(L, absidx);
     char *out = NULL;
     if (lua_type(L, -1) == LUA_TSTRING) {
         out = strdup(lua_tostring(L, -1));
@@ -384,8 +386,8 @@ static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
     }
     int tbl = lua_gettop(L);
 
-    name = get_lua_field_string(L, tbl, "name");
-    description = get_lua_field_string(L, tbl, "description");
+    name = get_lua_raw_field_string(L, tbl, "name");
+    description = get_lua_raw_field_string(L, tbl, "description");
     if (!name || !tools_valid_name(name) || tools_has(reg, name)) {
         fprintf(stderr, "tools: skipping %s: invalid or duplicate name\n", path);
         goto done;
@@ -394,7 +396,8 @@ static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
         fprintf(stderr, "tools: skipping %s: missing description\n", path);
         goto done;
     }
-    lua_getfield(L, tbl, "parameters");
+    lua_pushliteral(L, "parameters");
+    lua_rawget(L, tbl);
     if (!lua_istable(L, -1)) {
         lua_pop(L, 1);
         fprintf(stderr, "tools: skipping %s: missing parameters table\n", path);
@@ -407,7 +410,8 @@ static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
         fprintf(stderr, "tools: skipping %s: parameters must be an object\n", path);
         goto done;
     }
-    lua_getfield(L, tbl, "handler");
+    lua_pushliteral(L, "handler");
+    lua_rawget(L, tbl);
     int has_handler = lua_isfunction(L, -1);
     lua_pop(L, 1);
     if (!has_handler) {

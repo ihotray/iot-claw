@@ -8,9 +8,6 @@ struct claw_option {
     int debug_level;
 };
 
-int claw_init(void **priv, void *opts);
-void claw_run(void *handle);
-void claw_exit(void *handle);
-int claw_main(void *user_options);
+int claw_main(const struct claw_option *opts);
 
 #endif

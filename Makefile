@@ -17,11 +17,7 @@ DEPS := $(LIB_OBJS:.o=.d) $(APP_OBJS:.o=.d)
 TEST_SRCS := $(wildcard tests/test_*.c)
 TEST_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/%,$(TEST_SRCS))
 
-ifeq ($(strip $(APP_SRCS)),)
-all: $(LIB_OBJS)
-else
 all: $(PROG)
-endif
 
 $(PROG): $(APP_OBJS) $(LIB_OBJS)
 	$(CC) $(APP_OBJS) $(LIB_OBJS) $(LDLIBS) -o $@
