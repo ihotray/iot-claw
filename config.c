@@ -18,7 +18,7 @@ static void set_err(char *err, size_t errlen, const char *msg) {
     }
 }
 
-static int mqtt_filter_matches_topic(const char *filter, const char *topic) {
+int config_mqtt_topic_matches(const char *filter, const char *topic) {
     if (!filter || !topic) return 0;
     const char *f = filter;
     const char *t = topic;
@@ -388,7 +388,7 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
             set_err(err, errlen, "config 'mqtt.resp_topic' must be a valid concrete publish topic");
             return -1;
         }
-        if (mqtt_filter_matches_topic(cfg->mqtt.req_topic, cfg->mqtt.resp_topic)) {
+        if (config_mqtt_topic_matches(cfg->mqtt.req_topic, cfg->mqtt.resp_topic)) {
             set_err(err, errlen, "config 'mqtt.resp_topic' must not match 'mqtt.req_topic'");
             return -1;
         }

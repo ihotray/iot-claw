@@ -62,7 +62,6 @@ make test
   "api_key": "",
   "workspace": "./workspace",
   "sessions_dir": "",
-  "session": "tui",
   "max_tool_iterations": 8,
   "max_history_messages": 40,
   "request_timeout_sec": 60,
@@ -71,6 +70,10 @@ make test
     "timeout_sec": 15,
     "max_output_bytes": 65536,
     "cwd": ""
+  },
+  "tui": {
+    "enabled": true,
+    "session": "tui"
   }
 }
 ```
@@ -157,7 +160,7 @@ return {
 
 - **主线程**：mongoose 单线程事件循环；所有 provider/channel 网络通信与 TLS、TUI 输入、agent 状态机、memory、配置和工具结果回调都在主线程。
 - **每个 channel 单任务**：同一 channel 同时最多一个进行中的任务；一个任务内的多轮工具调用按顺序串行执行。
-- **工具子线程**：工具调用（`shell` 或 Lua 工具）通过 detached pthread 子线程执行；子线程把结果放入互斥保护的结果队列，并用 mongoose `mg_wakeup` 发送小通知；主线程在 `MG_EV_WAKEUP` 中排空队列、调用回调并继续 agent 流程。大结果不会经过唤醒 socketpair，避免被截断。
+- **工具子线程**：工具调用（`shell` 或 Lua 工具）通过固定工作线程池（默认 2 个 joinable pthread）执行；工作线程把结果放入互斥保护的结果队列，并用 mongoose `mg_wakeup` 发送小通知；主线程在 `MG_EV_WAKEUP` 中排空队列、调用回调并继续 agent 流程。大结果不会经过唤醒 socketpair，避免被截断。
 - **退出**：等待 active 工具线程结束后再释放资源。
 
 ## 安全警告

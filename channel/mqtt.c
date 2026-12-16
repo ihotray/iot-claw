@@ -26,30 +26,6 @@ struct mqtt_channel {
     int stopped;
 };
 
-static int mqtt_topic_matches_filter(const char *filter, const char *topic) {
-    if (!filter || !topic) return 0;
-    const char *f = filter;
-    const char *t = topic;
-    while (*f) {
-        if (*f == '#') return 1;
-        if (*f == '/' && f[1] == '#' && f[2] == '\0' && *t == '\0') return 1;
-        if (*f == '+') {
-            while (*t && *t != '/') t++;
-            f++;
-            if (*f == '/' && f[1] == '#' && f[2] == '\0' && *t == '\0') return 1;
-            if (*f == '/' && *t == '/') {
-                f++;
-                t++;
-            }
-            continue;
-        }
-        if (*t != *f) return 0;
-        f++;
-        t++;
-    }
-    return *t == '\0';
-}
-
 static int mqtt_valid_reply_topic(const struct mqtt_channel *m, const char *topic) {
     if (!topic || !topic[0] || strlen(topic) >= 256) return 0;
     if (topic[0] == '$') return 0;
@@ -57,7 +33,7 @@ static int mqtt_valid_reply_topic(const struct mqtt_channel *m, const char *topi
         unsigned char c = (unsigned char)*p;
         if (c < 0x20 || c == 0x7F || c == '#' || c == '+') return 0;
     }
-    if (m && m->cfg.req_topic[0] && mqtt_topic_matches_filter(m->cfg.req_topic, topic)) {
+    if (m && m->cfg.req_topic[0] && config_mqtt_topic_matches(m->cfg.req_topic, topic)) {
         return 0;
     }
     return 1;

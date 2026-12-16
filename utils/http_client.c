@@ -258,6 +258,32 @@ static void http_ev_tls_hs_cb(struct mg_connection *c, struct http_ctx *ctx) {
     send_request(c, ctx);
 }
 
+static int parse_content_length(const struct mg_str *cl, unsigned long long *out, int *overflow) {
+    *overflow = 0;
+    if (!cl || cl->len == 0) return 0;
+    if (cl->len >= 32) {
+        for (size_t i = 0; i < cl->len; i++) {
+            if (!isdigit((unsigned char)cl->buf[i])) return 0;
+        }
+        *overflow = 1;
+        return 1;
+    }
+    char num[32];
+    memcpy(num, cl->buf, cl->len);
+    num[cl->len] = '\0';
+    if (!isdigit((unsigned char)num[0])) return 0;
+    errno = 0;
+    char *endp = NULL;
+    unsigned long long v = strtoull(num, &endp, 10);
+    if (endp == num || !endp || *endp != '\0') return 0;
+    if (errno == ERANGE) {
+        *overflow = 1;
+        return 1;
+    }
+    *out = v;
+    return 1;
+}
+
 static void http_ev_http_hdrs_cb(struct mg_connection *c, struct http_ctx *ctx, void *ev_data) {
     if (ctx->streaming || ctx->completed) return;
     struct mg_http_message *hm = (struct mg_http_message *)ev_data;
@@ -268,22 +294,13 @@ static void http_ev_http_hdrs_cb(struct mg_connection *c, struct http_ctx *ctx, 
     if (!ctx->on_chunk || status < 200 || status >= 300 ||
         !ct || !str_contains_ci(*ct, "text/event-stream")) {
         /* Reject grossly oversized non-streaming responses early instead of buffering up to 8 MiB. */
-        struct mg_str *cl = mg_http_get_header(hm, "Content-Length");
-        if (cl && cl->len > 0 && cl->len < 32) {
-            char num[32];
-            memcpy(num, cl->buf, cl->len);
-            num[cl->len] = '\0';
-            if (isdigit((unsigned char)num[0])) {
-                errno = 0;
-                char *endp = NULL;
-                unsigned long long v = strtoull(num, &endp, 10);
-                if (errno != ERANGE && endp != num && endp && *endp == '\0' &&
-                    v > (unsigned long long)ctx->max_response_bytes + HTTP_NONSTREAM_OVERFLOW_SLACK) {
-                    mg_iobuf_del(&c->recv, 0, c->recv.len);
-                    set_pending_error(c, ctx, "response exceeded max size");
-                    return;
-                }
-            }
+        unsigned long long v = 0;
+        int overflow = 0;
+        if (parse_content_length(mg_http_get_header(hm, "Content-Length"), &v, &overflow) &&
+            (overflow || v > (unsigned long long)ctx->max_response_bytes + HTTP_NONSTREAM_OVERFLOW_SLACK)) {
+            mg_iobuf_del(&c->recv, 0, c->recv.len);
+            set_pending_error(c, ctx, "response exceeded max size");
+            return;
         }
         return;
     }
@@ -295,24 +312,17 @@ static void http_ev_http_hdrs_cb(struct mg_connection *c, struct http_ctx *ctx, 
     ctx->deadline = mg_millis() + (uint64_t)ctx->timeout_sec * 1000;
     if (ctx->deadline > ctx->hard_deadline) ctx->deadline = ctx->hard_deadline;
     /* RFC 9112 §6.3: ignore Content-Length when Transfer-Encoding is present. */
-    struct mg_str *cl = !ctx->is_chunked ? mg_http_get_header(hm, "Content-Length") : NULL;
-    if (cl && cl->len > 0 && cl->len < 32) {
-        char num[32];
-        memcpy(num, cl->buf, cl->len);
-        num[cl->len] = '\0';
-        if (isdigit((unsigned char)num[0])) {
-            errno = 0;
-            char *endp = NULL;
-            unsigned long long v = strtoull(num, &endp, 10);
-            if (errno != ERANGE && endp != num && endp && *endp == '\0') {
-                if (v > (unsigned long long)ctx->max_response_bytes) {
-                    mg_iobuf_del(&c->recv, 0, hm->head.len);
-                    set_pending_error(c, ctx, "stream response exceeded max size");
-                    return;
-                }
-                ctx->stream_expected_len = (size_t)v;
-                ctx->stream_has_length = 1;
+    if (!ctx->is_chunked) {
+        unsigned long long v = 0;
+        int overflow = 0;
+        if (parse_content_length(mg_http_get_header(hm, "Content-Length"), &v, &overflow)) {
+            if (overflow || v > (unsigned long long)ctx->max_response_bytes) {
+                mg_iobuf_del(&c->recv, 0, hm->head.len);
+                set_pending_error(c, ctx, "stream response exceeded max size");
+                return;
             }
+            ctx->stream_expected_len = (size_t)v;
+            ctx->stream_has_length = 1;
         }
     }
 
@@ -339,6 +349,11 @@ static void http_ev_read_cb(struct mg_connection *c, struct http_ctx *ctx) {
 
 static void http_ev_http_msg_cb(struct mg_connection *c, struct http_ctx *ctx, void *ev_data) {
     if (ctx->completed || ctx->streaming) return;
+    if (ctx->pending_error) {
+        complete_error(ctx, ctx->pending_error);
+        c->is_closing = 1;
+        return;
+    }
     struct mg_http_message *hm = (struct mg_http_message *)ev_data;
     size_t copy_len = hm->body.len;
     int truncated = 0;
