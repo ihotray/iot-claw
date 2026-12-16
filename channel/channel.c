@@ -58,3 +58,7 @@ void channel_clear_inbound(struct channel *ch) {
 void channel_bind_turn(struct channel *ch) {
     if (ch && ch->ops && ch->ops->bind_turn) ch->ops->bind_turn(ch);
 }
+
+void channel_unbind_turn(struct channel *ch) {
+    if (ch && ch->ops && ch->ops->unbind_turn) ch->ops->unbind_turn(ch);
+}

@@ -2288,6 +2288,108 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(sys_msg["role"], "system")
         self.assertIn("CustomDeviceBot from AGENTS.md", sys_msg["content"])
 
+    def test_wechat_typing_indicator(self):
+        lock = threading.Lock()
+        getconfig_calls = []
+        typing_events = []
+        sent_replies = []
+        all_done = threading.Event()
+        turn_idx = [0]
+        reply_ready = threading.Event()
+
+        class WechatTypingHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, obj):
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if self.path.endswith("/ilink/bot/getupdates"):
+                    with lock:
+                        idx = turn_idx[0]
+                        if idx == 0:
+                            turn_idx[0] = 1
+                            msgs = [{
+                                "from_user_id": "u-typing",
+                                "context_token": "ctx-1",
+                                "item_list": [{"type": 1, "text_item": {"text": "first"}}],
+                            }]
+                        elif idx == 1 and reply_ready.is_set():
+                            turn_idx[0] = 2
+                            msgs = [{
+                                "from_user_id": "u-typing",
+                                "context_token": "ctx-2",
+                                "item_list": [{"type": 1, "text_item": {"text": "second"}}],
+                            }]
+                        else:
+                            msgs = []
+                    if not msgs:
+                        time.sleep(0.05)
+                    self._send_json({"ret": 0, "errcode": 0, "get_updates_buf": "c1", "msgs": msgs})
+                elif self.path.endswith("/ilink/bot/getconfig"):
+                    with lock:
+                        getconfig_calls.append(body)
+                    self._send_json({"ret": 0, "typing_ticket": "tkt-abc"})
+                elif self.path.endswith("/ilink/bot/sendtyping"):
+                    with lock:
+                        typing_events.append((body.get("ilink_user_id"), body.get("typing_ticket"), body.get("status")))
+                        if len(sent_replies) >= 2 and body.get("status") == 2:
+                            all_done.set()
+                    self._send_json({"ret": 0})
+                elif self.path.endswith("/ilink/bot/sendmessage"):
+                    with lock:
+                        sent_replies.append(body["msg"]["item_list"][0]["text_item"]["text"])
+                        if len(sent_replies) == 1:
+                            reply_ready.set()
+                    self._send_json({"ret": 0, "errcode": 0})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), WechatTypingHandler)
+        wx_port = wx_srv.server_address[1]
+        threading.Thread(target=wx_srv.serve_forever, daemon=True).start()
+        self.addCleanup(wx_srv.shutdown)
+        self.addCleanup(wx_srv.server_close)
+
+        self.server.script([
+            {"delay": 0.2, **text_response("ans-1")},
+            {"delay": 0.2, **text_response("ans-2")},
+        ])
+        cw = self.start_session(
+            overrides={
+                "wechat": {
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 5,
+                    "session": "wx-typing",
+                }
+            },
+            env={"IOT_CLAW_WECHAT_TOKEN": "wx-tok"},
+            session="ignored",
+            tui_mode=False,
+        )
+        self.assertTrue(all_done.wait(timeout=8))
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
+        # Ticket fetched once via getconfig, then reused from cache for turn 2.
+        self.assertEqual(len(getconfig_calls), 1)
+        self.assertEqual(getconfig_calls[0]["ilink_user_id"], "u-typing")
+        self.assertEqual(sent_replies, ["ans-1", "ans-2"])
+        statuses = [e[2] for e in typing_events]
+        self.assertIn(1, statuses)
+        self.assertGreaterEqual(statuses.count(2), 2)
+        self.assertTrue(all(e[0] == "u-typing" and e[1] == "tkt-abc" for e in typing_events))
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)

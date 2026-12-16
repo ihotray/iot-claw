@@ -20,6 +20,11 @@
 #define WECHAT_SEND_MAX_ATTEMPTS 3
 #define WECHAT_SEND_RETRY_DELAY_MS 2000
 #define WECHAT_MAX_SEND_JOBS 64
+#define WECHAT_TYPING_CACHE_MAX 16
+#define WECHAT_TYPING_CACHE_TTL_MS (30ULL * 60ULL * 1000ULL)
+#define WECHAT_TYPING_REFRESH_MS 5000
+#define WECHAT_TYPING_STATUS_START 1
+#define WECHAT_TYPING_STATUS_CANCEL 2
 
 #define WECHAT_MSG_TYPE_BOT 2
 #define WECHAT_MSG_STATE_FINISH 2
@@ -27,6 +32,12 @@
 #define WECHAT_ITEM_TYPE_VOICE 3
 
 struct wechat_send_job;
+
+struct wechat_typing_entry {
+    char user_id[256];
+    char ticket[1024];
+    uint64_t cached_at;
+};
 
 struct wechat_channel {
     struct channel ch;
@@ -40,6 +51,14 @@ struct wechat_channel {
     char task_context_token[512];
     struct mg_timer *poll_timer;
     struct mg_connection *poll_conn;
+    struct wechat_typing_entry typing_cache[WECHAT_TYPING_CACHE_MAX];
+    size_t typing_cache_count;
+    size_t typing_cache_next;
+    struct mg_timer *typing_timer;
+    struct mg_connection *getconfig_conn;
+    char getconfig_user_id[256];
+    int typing_active;
+    int typing_sent;
     struct wechat_send_job *send_jobs;
     size_t send_job_count;
     int poll_timeout_sec;
@@ -257,13 +276,208 @@ static void handle_inbound_msg(struct wechat_channel *w, const cJSON *msg) {
     free(text);
 }
 
+static const char *typing_cache_get(const struct wechat_channel *w, const char *user_id) {
+    if (!w || !user_id || !user_id[0]) return NULL;
+    uint64_t now = mg_millis();
+    for (size_t i = 0; i < w->typing_cache_count; i++) {
+        if (strcmp(w->typing_cache[i].user_id, user_id) == 0) {
+            if (now >= w->typing_cache[i].cached_at &&
+                now - w->typing_cache[i].cached_at > WECHAT_TYPING_CACHE_TTL_MS) {
+                return NULL;
+            }
+            return w->typing_cache[i].ticket;
+        }
+    }
+    return NULL;
+}
+
+static void typing_cache_put(struct wechat_channel *w, const char *user_id, const char *ticket) {
+    if (!w || !user_id || !ticket) return;
+    uint64_t now = mg_millis();
+    for (size_t i = 0; i < w->typing_cache_count; i++) {
+        if (strcmp(w->typing_cache[i].user_id, user_id) == 0) {
+            snprintf(w->typing_cache[i].ticket, sizeof(w->typing_cache[i].ticket), "%s", ticket);
+            w->typing_cache[i].cached_at = now;
+            return;
+        }
+    }
+    size_t idx = w->typing_cache_count < WECHAT_TYPING_CACHE_MAX
+                     ? w->typing_cache_count++
+                     : (w->typing_cache_next++ % WECHAT_TYPING_CACHE_MAX);
+    snprintf(w->typing_cache[idx].user_id, sizeof(w->typing_cache[idx].user_id), "%s", user_id);
+    snprintf(w->typing_cache[idx].ticket, sizeof(w->typing_cache[idx].ticket), "%s", ticket);
+    w->typing_cache[idx].cached_at = now;
+}
+
+static void on_typing_noop(void *userdata, const struct http_response *resp) {
+    (void)userdata;
+    (void)resp;
+}
+
+static void send_typing_status(struct wechat_channel *w, const char *user_id,
+                               const char *ticket, int status) {
+    if (!w || w->stopped || !user_id || !user_id[0] || !ticket || !ticket[0]) return;
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "ilink_user_id", user_id);
+    cJSON_AddStringToObject(root, "typing_ticket", ticket);
+    cJSON_AddNumberToObject(root, "status", status);
+    cJSON *bi = cJSON_AddObjectToObject(root, "base_info");
+    cJSON_AddStringToObject(bi, "channel_version", WECHAT_CHANNEL_VERSION);
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) return;
+
+    char url[512];
+    char headers[1024];
+    build_endpoint_url(w->cfg.base_url, "ilink/bot/sendtyping", url, sizeof(url));
+    build_headers(w, headers, sizeof(headers));
+
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "POST";
+    req.url = url;
+    req.headers = headers;
+    req.body = body;
+    req.body_len = strlen(body);
+    req.timeout_sec = 10;
+    req.max_response_bytes = 64 * 1024;
+
+    if (http_request_async(w->mgr, &req, on_typing_noop, NULL) == 0 &&
+        status == WECHAT_TYPING_STATUS_START) {
+        w->typing_sent = 1;
+        MG_DEBUG(("wechat: sent typing status=%d for %s", status, user_id));
+    }
+    free(body);
+}
+
+static void typing_timer_cb(void *arg) {
+    struct wechat_channel *w = (struct wechat_channel *)arg;
+    if (!w || w->stopped || !w->typing_active) return;
+    const char *ticket = typing_cache_get(w, w->task_user_id);
+    if (ticket) {
+        send_typing_status(w, w->task_user_id, ticket, WECHAT_TYPING_STATUS_START);
+    }
+}
+
+static void start_typing_timer(struct wechat_channel *w) {
+    if (!w || w->stopped) return;
+    if (w->typing_timer) {
+        mg_timer_free(&w->mgr->timers, w->typing_timer);
+        mg_free(w->typing_timer);
+        w->typing_timer = NULL;
+    }
+    w->typing_timer = mg_timer_add(w->mgr, WECHAT_TYPING_REFRESH_MS, MG_TIMER_REPEAT,
+                                   typing_timer_cb, w);
+}
+
+static void stop_typing_timer(struct wechat_channel *w) {
+    if (!w || !w->typing_timer) return;
+    mg_timer_free(&w->mgr->timers, w->typing_timer);
+    mg_free(w->typing_timer);
+    w->typing_timer = NULL;
+}
+
+static void on_getconfig_done(void *userdata, const struct http_response *resp) {
+    struct wechat_channel *w = (struct wechat_channel *)userdata;
+    if (!w) return;
+    w->getconfig_conn = NULL;
+    if (w->stopped) return;
+    if (!resp || resp->error || resp->status < 200 || resp->status >= 300 ||
+        !resp->body || resp->truncated) {
+        MG_DEBUG(("wechat: getconfig failed: %s (status=%d)",
+                  resp && resp->error ? resp->error : "http error",
+                  resp ? resp->status : 0));
+        return;
+    }
+    cJSON *root = cJSON_ParseWithLength(resp->body, resp->body_len);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return;
+    }
+    int ret = json_int_or(cJSON_GetObjectItemCaseSensitive(root, "ret"), 0);
+    cJSON *tkt = cJSON_GetObjectItemCaseSensitive(root, "typing_ticket");
+    if (ret == 0 && cJSON_IsString(tkt) && valid_wechat_field(tkt->valuestring, 1024) &&
+        w->getconfig_user_id[0]) {
+        typing_cache_put(w, w->getconfig_user_id, tkt->valuestring);
+        if (w->typing_active && strcmp(w->task_user_id, w->getconfig_user_id) == 0) {
+            send_typing_status(w, w->task_user_id, tkt->valuestring, WECHAT_TYPING_STATUS_START);
+            start_typing_timer(w);
+        }
+    } else {
+        MG_DEBUG(("wechat: getconfig returned no usable typing_ticket (ret=%d)", ret));
+    }
+    cJSON_Delete(root);
+}
+
+static void fetch_typing_ticket(struct wechat_channel *w) {
+    if (!w || w->stopped || w->getconfig_conn || !w->task_user_id[0]) return;
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return;
+    cJSON_AddStringToObject(root, "ilink_user_id", w->task_user_id);
+    if (w->task_context_token[0]) {
+        cJSON_AddStringToObject(root, "context_token", w->task_context_token);
+    }
+    cJSON *bi = cJSON_AddObjectToObject(root, "base_info");
+    cJSON_AddStringToObject(bi, "channel_version", WECHAT_CHANNEL_VERSION);
+    char *body = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!body) return;
+
+    char url[512];
+    char headers[1024];
+    build_endpoint_url(w->cfg.base_url, "ilink/bot/getconfig", url, sizeof(url));
+    build_headers(w, headers, sizeof(headers));
+
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "POST";
+    req.url = url;
+    req.headers = headers;
+    req.body = body;
+    req.body_len = strlen(body);
+    req.timeout_sec = 10;
+    req.max_response_bytes = 64 * 1024;
+
+    snprintf(w->getconfig_user_id, sizeof(w->getconfig_user_id), "%s", w->task_user_id);
+    if (http_request_async_conn(w->mgr, &req, on_getconfig_done, w, &w->getconfig_conn) != 0) {
+        w->getconfig_conn = NULL;
+    }
+    free(body);
+}
+
 static void wechat_bind_turn(struct channel *ch) {
     struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
     if (!w) return;
     if (w->inbound_user_id[0] && w->inbound_context_token[0]) {
         snprintf(w->task_user_id, sizeof(w->task_user_id), "%s", w->inbound_user_id);
         snprintf(w->task_context_token, sizeof(w->task_context_token), "%s", w->inbound_context_token);
+        w->typing_active = 1;
+        w->typing_sent = 0;
+        const char *ticket = typing_cache_get(w, w->task_user_id);
+        if (ticket) {
+            send_typing_status(w, w->task_user_id, ticket, WECHAT_TYPING_STATUS_START);
+            start_typing_timer(w);
+        } else {
+            fetch_typing_ticket(w);
+        }
     }
+}
+
+static void wechat_unbind_turn(struct channel *ch) {
+    struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
+    if (!w) return;
+    stop_typing_timer(w);
+    if (w->typing_active && w->typing_sent && !w->stopped) {
+        const char *ticket = typing_cache_get(w, w->task_user_id);
+        if (ticket) {
+            send_typing_status(w, w->task_user_id, ticket, WECHAT_TYPING_STATUS_CANCEL);
+        }
+    }
+    w->typing_active = 0;
+    w->typing_sent = 0;
 }
 
 static void on_getupdates_done(void *userdata, const struct http_response *resp) {
@@ -513,6 +727,13 @@ static void wechat_stop(struct channel *ch) {
         w->poll_conn->is_closing = 1;
         w->poll_conn = NULL;
     }
+    stop_typing_timer(w);
+    if (w->getconfig_conn) {
+        w->getconfig_conn->is_closing = 1;
+        w->getconfig_conn = NULL;
+    }
+    w->typing_active = 0;
+    w->typing_sent = 0;
     for (struct wechat_send_job *job = w->send_jobs; job; job = job->next) {
         if (job->conn) {
             job->conn->is_closing = 1;
@@ -615,6 +836,7 @@ static const struct channel_ops s_wechat_ops = {
     .send = wechat_send,
     .prompt = NULL,
     .bind_turn = wechat_bind_turn,
+    .unbind_turn = wechat_unbind_turn,
 };
 
 struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_config *cfg) {
@@ -804,7 +1026,9 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag) {
     const char *scheme = (strncmp(orig_base, "http://", 7) == 0) ? "http://" : "https://";
 
     struct mg_mgr mgr;
+    char dns4_url[64];
     mg_mgr_init(&mgr);
+    http_client_init_dns(&mgr, dns4_url, sizeof(dns4_url));
 
     char poll_base[256];
     snprintf(poll_base, sizeof(poll_base), "%s", orig_base);

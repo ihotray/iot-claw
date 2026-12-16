@@ -1,5 +1,6 @@
 #include "utils/http_client.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <stdint.h>
@@ -459,6 +460,38 @@ void http_client_init_tls_time(void) {
     uint64_t wall_ms = (uint64_t)now * 1000ULL;
     uint64_t uptime_ms = mg_millis();
     if (wall_ms > uptime_ms) mg_boot_timestamp_ms = wall_ms - uptime_ms;
+}
+
+void http_client_init_dns(struct mg_mgr *mgr, char *buf, size_t buflen) {
+    if (!mgr || !buf || buflen < 25) return;
+    int found = 0;
+    FILE *f = fopen("/etc/resolv.conf", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "nameserver", 10) != 0) continue;
+            p += 10;
+            if (*p != ' ' && *p != '\t') continue;
+            while (*p == ' ' || *p == '\t') p++;
+            char *end = p;
+            while (*end && !isspace((unsigned char)*end) && *end != '#' && *end != ';') end++;
+            *end = '\0';
+            struct in_addr addr;
+            if (p[0] && inet_pton(AF_INET, p, &addr) == 1) {
+                snprintf(buf, buflen, "udp://%s:53", p);
+                found = 1;
+                break;
+            }
+        }
+        fclose(f);
+    }
+    if (!found) {
+        snprintf(buf, buflen, "%s", "udp://223.5.5.5:53");
+    }
+    mgr->dns4.url = buf;
+    MG_INFO(("dns4 resolver: %s", buf));
 }
 
 static char *copy_str_or_empty(const char *s) {

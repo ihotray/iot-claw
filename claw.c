@@ -39,6 +39,7 @@ struct claw_channel_slot {
 struct claw_private {
     struct claw_config cfg;
     struct mg_mgr mgr;
+    char dns4_url[64];
     int mgr_inited;
     struct skills *skills;
     struct tool_registry *tools;
@@ -180,6 +181,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
 
     mg_mgr_init(&p->mgr);
     p->mgr_inited = 1;
+    http_client_init_dns(&p->mgr, p->dns4_url, sizeof(p->dns4_url));
 #if MG_TLS == MG_TLS_BUILTIN
     http_client_init_tls_time();
 #endif

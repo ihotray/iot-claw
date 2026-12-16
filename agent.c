@@ -112,6 +112,7 @@ static void session_reset_turn(struct agent_session *s) {
         channel_send_end(s->ch);
         s->streamed_output = 0;
     }
+    channel_unbind_turn(s->ch);
     clear_pending_tools(s);
     if (s->staged) {
         cJSON_Delete(s->staged);
@@ -871,6 +872,7 @@ void agent_session_cancel(struct agent_session *s) {
     s->turn_id++;
     cancel_pending_llm(s);
     s->streamed_output = 0;
+    channel_unbind_turn(s->ch);
     clear_pending_tools(s);
     if (s->staged) {
         cJSON_Delete(s->staged);

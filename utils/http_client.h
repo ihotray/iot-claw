@@ -41,4 +41,7 @@ void http_client_extend_timeout(struct mg_connection *c, int timeout_sec);
 /* Seed mongoose built-in TLS time from the host clock so HTTPS does not depend on SNTP. */
 void http_client_init_tls_time(void);
 
+/* Configure mongoose's IPv4 DNS resolver from /etc/resolv.conf instead of hardcoded 8.8.8.8. */
+void http_client_init_dns(struct mg_mgr *mgr, char *buf, size_t buflen);
+
 #endif
