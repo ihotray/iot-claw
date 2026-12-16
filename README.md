@@ -33,6 +33,113 @@ workspace/
   tools/text_stats.lua
 ```
 
+## 系统架构与业务时序
+
+### 系统模块图
+
+```mermaid
+flowchart TD
+    Main["main.c (CLI 参数解析)"] --> Claw["claw.c (装配与 mg_mgr 主事件循环)"]
+    Claw --> Config["config.c (配置加载与校验)"]
+    Claw --> Secret["secret.c (密钥解析、环境擦除与脱敏)"]
+
+    subgraph Channels["通道层 (channel/)"]
+        TUI["tui.c (stdin 读线程 + socketpair + SSE 流式输出)"]
+        MQTT["mqtt.c (MQTT v5 客户端 + reply_topic 路由)"]
+        WeChat["wechat.c (iLink 长轮询 + sendmessage 重试队列)"]
+    end
+
+    Claw --> Channels
+    Channels <-->|"channel_ops / on_message / bind_turn"| Agent["agent.c (agent_core + 每通道 agent_session 状态机)"]
+
+    subgraph Extensions["扩展层 (extension/)"]
+        Memory["memory.c (按 peer 隔离的 JSONL 持久化与自动压缩)"]
+        Skills["skills.c (SKILL.md 解析与系统提示构建)"]
+        Tools["tools.c (工具注册表与 OpenAI Schema)"]
+        Shell["shell.c (进程组隔离 + 白名单环境 + 超时/取消)"]
+        Lua["lua_tool.c (受限 Lua 沙箱 + 内存/指令/深度限制)"]
+        Worker["tool_worker.c (2 线程工作池 + mg_wakeup 通知)"]
+    end
+
+    Agent --> Memory
+    Agent --> Skills
+    Agent --> Worker
+    Worker --> Tools
+    Tools --> Shell
+    Tools --> Lua
+
+    subgraph ProviderNet["模型与网络层 (provider/ & utils/)"]
+        OpenAI["openai.c (Chat Completions + SSE 增量解析)"]
+        HTTP["http_client.c (异步 HTTP/HTTPS + Chunked SSE)"]
+        Mongoose["mongoose.c (事件循环 + mbedTLS + MQTT)"]
+    end
+
+    Agent <-->|"provider_chat / stream / cancel"| OpenAI
+    OpenAI --> HTTP
+    WeChat --> HTTP
+    HTTP --> Mongoose
+    MQTT --> Mongoose
+    Worker -.->|"mg_wakeup 回传主线程"| Mongoose
+```
+
+### 业务时序图
+
+```mermaid
+sequenceDiagram
+    participant User as 用户 (TUI / MQTT / 微信)
+    participant Ch as Channel (tui / mqtt / wechat)
+    participant Agent as Agent 状态机 (agent.c)
+    participant Mem as Memory (memory.c)
+    participant LLM as OpenAI Provider + HTTP
+    participant Worker as Tool Worker (2 线程工作池)
+
+    User->>Ch: 发送消息或命令
+    Ch->>Agent: on_message(ch, text)
+
+    alt 空闲只读命令 (/help, /skills, /tools, /stop)
+        Agent->>Ch: 直接回复命令结果 (不占用 peer 槽位)
+        Ch-->>User: 返回结果
+    else 任务运行中收到 /stop
+        alt 同一个 peer (或 TUI)
+            Agent->>LLM: provider_cancel()
+            Agent->>Worker: tool_executor_cancel()
+            Agent->>Ch: 发送 stopped 并重置轮次 (turn_id++)
+            Ch-->>User: stopped
+        else 其他 peer
+            Agent->>Ch: 发送 busy (不中断当前任务)
+            Ch-->>User: busy
+        end
+    else 普通对话消息
+        Agent->>Mem: select_peer_memory(peer) (LRU 隔离会话)
+        Agent->>Ch: channel_bind_turn() (绑定本轮回复目标)
+        Agent->>Agent: 暂存 user 消息至 staged, 状态 -> AGENT_WAIT_LLM
+        Agent->>LLM: provider_chat_stream_async / provider_chat_async
+
+        opt TUI 流式输出 (SSE)
+            LLM-->>Agent: on_llm_delta(chunk)
+            Agent-->>Ch: channel_send_delta(chunk)
+            Ch-->>User: 实时打印增量内容
+        end
+
+        LLM-->>Agent: on_llm_result(assistant_msg)
+
+        loop 存在 tool_calls (上限 max_tool_iterations / 64 次)
+            Agent->>Agent: 暂存 assistant tool_calls, 状态 -> AGENT_WAIT_TOOL
+            Agent->>Worker: tool_executor_run_ex(name, args)
+            Worker->>Worker: 子线程执行 shell 或 Lua 沙箱工具
+            Worker-->>Agent: mg_wakeup -> on_tool_done(result)
+            Agent->>Agent: 追加 tool 结果至 staged
+            Agent->>LLM: 携历史与工具结果再次请求模型
+            LLM-->>Agent: on_llm_result(next_msg)
+        end
+
+        Agent->>Mem: memory_append_turn(staged) (写 JSONL + 按阈值压缩)
+        Agent->>Ch: channel_send(reply) / channel_send_end()
+        Ch-->>User: 返回最终回复
+        Agent->>Agent: 清理 staged, 状态 -> AGENT_IDLE
+    end
+```
+
 ## 依赖与构建
 
 需要：
