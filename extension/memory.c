@@ -1,5 +1,6 @@
 #include "extension/memory.h"
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,7 @@
 #define MEMORY_LOAD_TAIL_BYTES (8 * 1024 * 1024)
 #define MEMORY_MAX_MESSAGE_BYTES (8UL * 1024UL * 1024UL)
 #define MEMORY_MAX_HISTORY_BYTES (8UL * 1024UL * 1024UL)
+#define MEMORY_COMPACT_SUMMARY_MAX_BYTES (32UL * 1024UL)
 #define MEMORY_NAME_MAX 200
 
 struct memory {
@@ -285,15 +287,9 @@ struct memory *memory_create(const char *sessions_dir, const char *session_key, 
         return NULL;
     }
 
-    FILE *touch = fopen(mem->path, "ab");
-    if (!touch) {
-        memory_destroy(mem);
-        return NULL;
-    }
-    fclose(touch);
-
     FILE *f = fopen(mem->path, "rb");
     if (!f) {
+        if (errno == ENOENT) return mem;
         memory_destroy(mem);
         return NULL;
     }
@@ -514,11 +510,174 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
 
 int memory_clear(struct memory *mem) {
     if (!mem) return -1;
-    FILE *f = fopen(mem->path, "wb");
-    if (!f) return -1;
-    if (fclose(f) != 0) return -1;
+    struct stat st;
+    if (stat(mem->path, &st) == 0) {
+        FILE *f = fopen(mem->path, "wb");
+        if (!f) return -1;
+        if (fclose(f) != 0) return -1;
+    } else if (errno != ENOENT) {
+        return -1;
+    }
     cJSON_Delete(mem->history);
     mem->history = cJSON_CreateArray();
     mem->disk_lines = 0;
     return mem->history ? 0 : -1;
+}
+
+int memory_compaction_split(const struct memory *mem, int *out_split_idx) {
+    if (out_split_idx) *out_split_idx = 0;
+    if (!mem || !mem->history || mem->max_history_messages < 6) return 0;
+    int n = cJSON_GetArraySize(mem->history);
+    if (n < mem->max_history_messages) return 0;
+
+    int keep_target = mem->max_history_messages / 2;
+    if (keep_target > 2) keep_target -= 2; /* reserve 2 messages for the summary pair */
+    int split_idx = -1;
+    int last_user = -1;
+    for (int i = 4; i < n; i++) {
+        cJSON *msg = cJSON_GetArrayItem(mem->history, i);
+        if (role_is(msg, "user")) {
+            last_user = i;
+            if (n - i <= keep_target) {
+                split_idx = i;
+                break;
+            }
+        }
+    }
+    if (split_idx < 0) split_idx = last_user;
+    if (split_idx < 4 || split_idx >= n) return 0;
+    if (out_split_idx) *out_split_idx = split_idx;
+    return 1;
+}
+
+static size_t utf8_safe_prefix_len(const char *s, size_t len, size_t max_len) {
+    if (len <= max_len) return len;
+    size_t cut = max_len;
+    if (cut > 0 && (((unsigned char)s[cut]) & 0xC0) == 0x80) {
+        while (cut > 0 && (((unsigned char)s[cut - 1]) & 0xC0) == 0x80) {
+            cut--;
+        }
+        if (cut > 0) cut--;
+    }
+    return cut;
+}
+
+static int append_bounded(char **buf, size_t *len, size_t *cap, size_t max_bytes,
+                          const char *src, size_t n) {
+    if (n == 0 || *len >= max_bytes) return 0;
+    size_t avail = max_bytes - *len;
+    if (n > avail) n = utf8_safe_prefix_len(src, n, avail);
+    if (n == 0) return 0;
+    if (*len + n + 1 > *cap) {
+        size_t ncap = *cap ? *cap * 2 : 512;
+        while (ncap < *len + n + 1) ncap *= 2;
+        char *grown = (char *)realloc(*buf, ncap);
+        if (!grown) return -1;
+        *buf = grown;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+char *memory_format_prefix(const struct memory *mem, int count, size_t max_bytes) {
+    if (!mem || !mem->history || count <= 0) return NULL;
+    int n = cJSON_GetArraySize(mem->history);
+    if (count > n) count = n;
+    if (max_bytes < 256) max_bytes = 256;
+
+    char *buf = (char *)malloc(512);
+    if (!buf) return NULL;
+    buf[0] = '\0';
+    size_t len = 0;
+    size_t cap = 512;
+
+    for (int i = 0; i < count && len < max_bytes; i++) {
+        cJSON *msg = cJSON_GetArrayItem(mem->history, i);
+        const cJSON *role = cJSON_GetObjectItemCaseSensitive(msg, "role");
+        const cJSON *content = cJSON_GetObjectItemCaseSensitive(msg, "content");
+        const cJSON *tcs = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
+        const char *rstr = (cJSON_IsString(role) && role->valuestring) ? role->valuestring : "unknown";
+
+        if (append_bounded(&buf, &len, &cap, max_bytes, rstr, strlen(rstr)) != 0 ||
+            append_bounded(&buf, &len, &cap, max_bytes, ": ", 2) != 0) {
+            free(buf);
+            return NULL;
+        }
+        if (cJSON_IsString(content) && content->valuestring && content->valuestring[0]) {
+            size_t clen = utf8_safe_prefix_len(content->valuestring,
+                                               strlen(content->valuestring), 2048);
+            if (append_bounded(&buf, &len, &cap, max_bytes, content->valuestring, clen) != 0) {
+                free(buf);
+                return NULL;
+            }
+        } else if (cJSON_IsArray(tcs) && cJSON_GetArraySize(tcs) > 0) {
+            static const char tag[] = "[tool_calls]";
+            if (append_bounded(&buf, &len, &cap, max_bytes, tag, sizeof(tag) - 1) != 0) {
+                free(buf);
+                return NULL;
+            }
+        }
+        if (append_bounded(&buf, &len, &cap, max_bytes, "\n", 1) != 0) {
+            free(buf);
+            return NULL;
+        }
+    }
+    return buf;
+}
+
+int memory_apply_compaction(struct memory *mem, int split_idx, const char *summary) {
+    if (!mem || !mem->history || !summary || !summary[0]) return -1;
+    int n = cJSON_GetArraySize(mem->history);
+    if (split_idx < 2 || split_idx > n) return -1;
+
+    static const char prefix[] = "[Conversation summary of earlier turns]\n";
+    size_t plen = sizeof(prefix) - 1;
+    size_t slen = utf8_safe_prefix_len(summary, strlen(summary), MEMORY_COMPACT_SUMMARY_MAX_BYTES);
+    if (slen == 0) return -1;
+    char *ucontent = (char *)malloc(plen + slen + 1);
+    if (!ucontent) return -1;
+    memcpy(ucontent, prefix, plen);
+    memcpy(ucontent + plen, summary, slen);
+    ucontent[plen + slen] = '\0';
+
+    cJSON *next = cJSON_CreateArray();
+    cJSON *u = cJSON_CreateObject();
+    cJSON *a = cJSON_CreateObject();
+    if (!next || !u || !a) {
+        free(ucontent);
+        cJSON_Delete(next);
+        cJSON_Delete(u);
+        cJSON_Delete(a);
+        return -1;
+    }
+    cJSON_AddStringToObject(u, "role", "user");
+    cJSON_AddStringToObject(u, "content", ucontent);
+    free(ucontent);
+    cJSON_AddItemToArray(next, u);
+
+    cJSON_AddStringToObject(a, "role", "assistant");
+    cJSON_AddStringToObject(a, "content",
+                            "Understood. I will use this summary as context for our conversation.");
+    cJSON_AddItemToArray(next, a);
+
+    for (int i = split_idx; i < n; i++) {
+        cJSON *dup = cJSON_Duplicate(cJSON_GetArrayItem(mem->history, i), 1);
+        if (!dup) {
+            cJSON_Delete(next);
+            return -1;
+        }
+        cJSON_AddItemToArray(next, dup);
+    }
+
+    cJSON_Delete(mem->history);
+    mem->history = next;
+    trim_history(mem->history, mem->max_history_messages);
+    trim_history_bytes(mem->history);
+    if (memory_compact(mem) != 0) {
+        fprintf(stderr, "memory: failed to persist compacted history to %s\n", mem->path);
+    }
+    return 0;
 }

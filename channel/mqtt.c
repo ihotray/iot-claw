@@ -241,7 +241,6 @@ static void timer_mqtt_fn(void *arg) {
         memset(&opts, 0, sizeof(opts));
         opts.clean = true;
         opts.version = 5;
-        opts.qos = (uint8_t)m->cfg.qos;
         opts.keepalive = (uint16_t)m->cfg.keepalive;
         if (m->cfg.client_id[0]) opts.client_id = mg_str(m->cfg.client_id);
         if (m->cfg.username[0]) opts.user = mg_str(m->cfg.username);

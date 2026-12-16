@@ -70,11 +70,12 @@ static void test_create_sanitize_append_reload(void) {
     char path[700];
     snprintf(path, sizeof(path), "%s/sessions/a%%3Ab%%2Fc.jsonl", ws);
     struct stat st;
-    TEST_ASSERT(stat(path, &st) == 0);
+    TEST_ASSERT(stat(path, &st) != 0);
 
     cJSON *turn = make_pair("u1", "a1");
     TEST_ASSERT(memory_append_turn(m, turn) == 0);
     cJSON_Delete(turn);
+    TEST_ASSERT(stat(path, &st) == 0);
     TEST_ASSERT(memory_history_count(m) == 2);
     TEST_ASSERT(file_lines(path) == 2);
     memory_destroy(m);
@@ -460,6 +461,73 @@ static void test_compaction_bounds_disk_growth(void) {
     test_remove_tree(ws);
 }
 
+static void test_compaction_split_format_and_apply(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct memory *m = create_mem(ws, "compact", 8);
+    TEST_ASSERT(m != NULL);
+    int split = 0;
+    for (int i = 1; i <= 3; i++) {
+        char u[16], a[16];
+        snprintf(u, sizeof(u), "u%d", i);
+        snprintf(a, sizeof(a), "a%d", i);
+        cJSON *turn = make_pair(u, a);
+        TEST_ASSERT(memory_append_turn(m, turn) == 0);
+        cJSON_Delete(turn);
+        TEST_ASSERT(memory_compaction_split(m, &split) == 0);
+    }
+    /* 4th turn hits high watermark (8 messages). */
+    cJSON *t4 = make_pair("u4", "a4");
+    TEST_ASSERT(memory_append_turn(m, t4) == 0);
+    cJSON_Delete(t4);
+    TEST_ASSERT(memory_compaction_split(m, &split) == 1);
+    TEST_ASSERT(split == 6);
+
+    char *transcript = memory_format_prefix(m, split, 4096);
+    TEST_ASSERT(transcript != NULL);
+    TEST_ASSERT(strstr(transcript, "user: u1") != NULL);
+    TEST_ASSERT(strstr(transcript, "assistant: a3") != NULL);
+    TEST_ASSERT(strstr(transcript, "u4") == NULL);
+    free(transcript);
+
+    TEST_ASSERT(memory_apply_compaction(m, split, "Summary of turns 1-3") == 0);
+    /* 2 summary messages + 2 kept messages (turn 4) = 4 messages (50% low watermark). */
+    TEST_ASSERT(memory_history_count(m) == 4);
+    TEST_ASSERT(memory_compaction_split(m, &split) == 0);
+    memory_destroy(m);
+
+    /* Reload from disk must preserve compacted summary + kept turn. */
+    m = create_mem(ws, "compact", 8);
+    TEST_ASSERT(m != NULL);
+    TEST_ASSERT(memory_history_count(m) == 4);
+    const cJSON *h = memory_history(m);
+    const char *s0 = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(h, 0), "content"));
+    const char *u4 = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(h, 2), "content"));
+    TEST_ASSERT(s0 != NULL && strstr(s0, "Summary of turns 1-3") != NULL);
+    TEST_ASSERT(u4 != NULL && strcmp(u4, "u4") == 0);
+
+    /* UTF-8 truncation boundary & oversized summary cap check. */
+    char big_utf8[40000];
+    size_t pos = 0;
+    while (pos + 3 < sizeof(big_utf8) - 1) {
+        big_utf8[pos++] = (char)0xE4;
+        big_utf8[pos++] = (char)0xB8;
+        big_utf8[pos++] = (char)0xAD;
+    }
+    big_utf8[pos] = '\0';
+    TEST_ASSERT(memory_apply_compaction(m, 4, big_utf8) == 0);
+    const cJSON *h2 = memory_history(m);
+    const char *capped = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(h2, 0), "content"));
+    TEST_ASSERT(capped != NULL);
+    size_t clen = strlen(capped);
+    TEST_ASSERT(clen <= 32 * 1024 + 64);
+    /* Must end on a complete 3-byte UTF-8 character (0xAD). */
+    TEST_ASSERT((unsigned char)capped[clen - 1] == 0xAD);
+
+    memory_destroy(m);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_create_sanitize_append_reload();
     test_peer_filenames_collision_free_and_bounded();
@@ -470,6 +538,7 @@ int main(void) {
     test_clear_and_invalid_inputs();
     test_large_messages_and_history_byte_budget();
     test_compaction_bounds_disk_growth();
+    test_compaction_split_format_and_apply();
     printf("test_memory: OK\n");
     return 0;
 }

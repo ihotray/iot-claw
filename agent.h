@@ -14,6 +14,7 @@ struct agent_session;
 
 enum agent_state {
     AGENT_IDLE = 0,
+    AGENT_COMPACTING,
     AGENT_WAIT_LLM,
     AGENT_WAIT_TOOL,
 };

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "utils/cJSON.h"
+#include "utils/fs_util.h"
 #include "utils/http_client.h"
 
 #define WECHAT_CHANNEL_VERSION "2.1.1"
@@ -623,8 +624,10 @@ struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_conf
     w->mgr = mgr;
     w->cfg = cfg->wechat;
     w->poll_timeout_sec = cfg->wechat.poll_timeout_sec > 0 ? cfg->wechat.poll_timeout_sec : 35;
-    if (cfg->workspace[0]) {
-        snprintf(w->sync_buf_path, sizeof(w->sync_buf_path), "%s/wechat_sync_buf.txt", cfg->workspace);
+    const char *state_dir = cfg->sessions_dir[0] ? cfg->sessions_dir : cfg->workspace;
+    if (state_dir[0]) {
+        (void)fs_mkdir_p(state_dir);
+        snprintf(w->sync_buf_path, sizeof(w->sync_buf_path), "%s/wechat_sync_buf.txt", state_dir);
     }
     w->ch.ops = &s_wechat_ops;
     w->ch.ctx = w;

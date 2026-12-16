@@ -1096,7 +1096,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(hdrs.get("authorization"), "Bearer wx-secret-token")
         self.assertEqual(hdrs.get("ilink-app-id"), "bot")
         self.assertTrue(hdrs.get("x-wechat-uin"))
-        sync_file = os.path.join(self.workspace, "wechat_sync_buf.txt")
+        sync_file = os.path.join(self.workspace, "sessions", "wechat_sync_buf.txt")
         self.assertTrue(os.path.exists(sync_file))
         with open(sync_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "cursor-v2")
@@ -1265,7 +1265,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(idle_done.wait(timeout=6))
         sessions_dir = os.path.join(self.workspace, "sessions")
         files_after_idle = sorted(os.listdir(sessions_dir))
-        self.assertEqual(files_after_idle, ["wechat-lru.jsonl"])
+        self.assertEqual(files_after_idle, [])
         start_tasks.set()
         self.assertTrue(all_tasks_done.wait(timeout=15))
         code, _ = cw.terminate()
@@ -2192,6 +2192,101 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("wx-fresh-bot-token", res.stdout)
         self.assertIn("IOT_CLAW_WECHAT_TOKEN='wx-fresh-bot-token'", res.stdout)
         self.assertIn("bot-42", res.stdout)
+
+    def test_llm_history_compaction_and_prefix_stability(self):
+        # max_history_messages = 8:
+        # Turns 1..4 fill 8 messages -> Turn 5 triggers 1 compaction LLM call (summarizing turns 1..3),
+        # leaving [summary_u, summary_a, turn4_u, turn4_a] (4 msgs).
+        # Turn 6 appends without compaction and shares the EXACT same prefix as Turn 5 (KV-cache friendly).
+        self.server.script([
+            text_response("r1"),
+            text_response("r2"),
+            text_response("r3"),
+            text_response("r4"),
+            text_response("Key fact: user lives in Chengdu."),  # compaction summary for turns 1..3
+            text_response("r5"),
+            text_response("r6"),
+        ])
+        cw = self.start_session(overrides={"max_history_messages": 8}, session="compact-llm")
+        for i in range(1, 7):
+            cw.send(f"q{i}")
+            out = cw.read_prompt()
+            self.assertIn(f"assistant> r{i}", out)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), 7)
+        # reqs[4] is the compaction request (no tools, summarizes q1..q3)
+        compact_req = reqs[4]["json"]
+        self.assertNotIn("tools", compact_req)
+        self.assertIn("q1", compact_req["messages"][1]["content"])
+        self.assertIn("r3", compact_req["messages"][1]["content"])
+        self.assertNotIn("q4", compact_req["messages"][1]["content"])
+
+        # reqs[5] (turn 5) and reqs[6] (turn 6) must share the exact same compacted prefix:
+        # [system, summary_u, summary_a, q4, r4]
+        m5 = reqs[5]["json"]["messages"]
+        m6 = reqs[6]["json"]["messages"]
+        self.assertEqual(len(m5), 6)  # system + 2 summary + q4/r4 + q5
+        self.assertEqual(len(m6), 8)  # system + 2 summary + q4/r4 + q5/r5 + q6
+        self.assertIn("Key fact: user lives in Chengdu.", m5[1]["content"])
+        self.assertEqual(m5[:5], m6[:5])
+
+    def test_manual_compact_command(self):
+        self.server.script([
+            text_response("r1"),
+            text_response("r2"),
+            text_response("Manual summary: user asked q1 and q2."),
+            text_response("r3"),
+        ])
+        cw = self.start_session(session="manual-compact")
+        # On empty history -> nothing to compact (no LLM call)
+        cw.send("/compact")
+        out = cw.read_prompt()
+        self.assertIn("assistant> nothing to compact", out)
+        self.assertEqual(self.server.request_count(), 0)
+
+        cw.send("q1")
+        self.assertIn("assistant> r1", cw.read_prompt())
+        cw.send("q2")
+        self.assertIn("assistant> r2", cw.read_prompt())
+
+        cw.send("/compact")
+        out = cw.read_prompt()
+        self.assertIn("assistant> history compacted", out)
+
+        cw.send("q3")
+        self.assertIn("assistant> r3", cw.read_prompt())
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), 4)
+        # reqs[3] (turn 3) should see [system, summary_u, summary_a, q3]
+        m3 = reqs[3]["json"]["messages"]
+        self.assertEqual(len(m3), 4)
+        self.assertIn("Manual summary: user asked q1 and q2.", m3[1]["content"])
+        self.assertEqual(m3[3]["content"], "q3")
+
+    def test_agents_md_system_prompt(self):
+        with open(os.path.join(self.workspace, "AGENTS.md"), "w", encoding="utf-8") as f:
+            f.write("You are CustomDeviceBot from AGENTS.md.\n")
+        self.server.script([text_response("ack")])
+        cw = self.start_session(session="agentsmd")
+        cw.send("hello")
+        out = cw.read_prompt()
+        self.assertIn("assistant> ack", out)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), 1)
+        sys_msg = reqs[0]["json"]["messages"][0]
+        self.assertEqual(sys_msg["role"], "system")
+        self.assertIn("CustomDeviceBot from AGENTS.md", sys_msg["content"])
 
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)

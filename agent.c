@@ -9,6 +9,12 @@
 
 #define BASE_SYSTEM_PROMPT \
     "You are iot-claw, a concise and helpful IoT assistant. Use tools when needed and follow skill instructions."
+#define COMPACT_SYSTEM_PROMPT \
+    "Summarize the following earlier conversation turns concisely in the same language. " \
+    "Preserve key facts, user preferences, decisions, file paths, tool outputs, and unresolved tasks. " \
+    "Output only the summary text."
+#define AGENT_PROMPT_MAX_BYTES (64L * 1024L)
+#define AGENT_COMPACT_INPUT_MAX_BYTES (32 * 1024)
 #define AGENT_MAX_INPUT_BYTES (32 * 1024)
 #define AGENT_MAX_TOOL_CALLS_PER_RESPONSE 16
 #define AGENT_MAX_TOTAL_TOOL_CALLS 64
@@ -53,6 +59,8 @@ struct agent_session {
     unsigned long current_tool_job_id;
     struct turn_cb_ctx *pending_llm_ctx;
     char *active_peer;
+    int compact_split_idx;
+    int manual_compact;
 };
 
 struct turn_cb_ctx {
@@ -111,6 +119,8 @@ static void session_reset_turn(struct agent_session *s) {
     }
     free(s->active_peer);
     s->active_peer = NULL;
+    s->compact_split_idx = 0;
+    s->manual_compact = 0;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->state = AGENT_IDLE;
@@ -419,6 +429,104 @@ static int start_request(struct agent_session *s) {
     return rc;
 }
 
+static void on_compact_result(void *ud, struct provider_result result) {
+    struct turn_cb_ctx *cb = (struct turn_cb_ctx *)ud;
+    if (!cb) {
+        cJSON_Delete(result.message);
+        free(result.error);
+        return;
+    }
+    struct agent_session *s = cb->session;
+    if (s && s->pending_llm_ctx == cb) s->pending_llm_ctx = NULL;
+    unsigned long turn_id = cb->turn_id;
+    free(cb);
+    if (!s || s->state != AGENT_COMPACTING || s->turn_id != turn_id) {
+        cJSON_Delete(result.message);
+        free(result.error);
+        return;
+    }
+
+    int split_idx = s->compact_split_idx;
+    int manual = s->manual_compact;
+    s->compact_split_idx = 0;
+    s->manual_compact = 0;
+    int applied = 0;
+    if (!result.error && result.message) {
+        cJSON *content = cJSON_GetObjectItemCaseSensitive(result.message, "content");
+        if (cJSON_IsString(content) && content->valuestring && content->valuestring[0]) {
+            char *summary = trim_copy(content->valuestring);
+            if (summary && summary[0]) {
+                if (memory_apply_compaction(s->mem, split_idx, summary) == 0) {
+                    applied = 1;
+                }
+            }
+            free(summary);
+        }
+    } else if (result.error && !manual) {
+        char *safe = secret_redact_dup(s->core->cfg->api_key, result.error);
+        fprintf(stderr, "agent: history compaction failed, falling back to sliding window: %s\n",
+                safe ? safe : "error");
+        free(safe);
+    }
+    if (manual) {
+        cJSON_Delete(result.message);
+        if (applied) {
+            free(result.error);
+            channel_send(s->ch, "history compacted", 0);
+            session_finish_turn(s);
+        } else {
+            session_fail(s, result.error ? result.error : "failed to compact history");
+            free(result.error);
+        }
+        return;
+    }
+    cJSON_Delete(result.message);
+    free(result.error);
+    start_request(s);
+}
+
+static int start_compaction(struct agent_session *s, int split_idx) {
+    char *transcript = memory_format_prefix(s->mem, split_idx, AGENT_COMPACT_INPUT_MAX_BYTES);
+    if (!transcript || !transcript[0]) {
+        free(transcript);
+        return -1;
+    }
+    cJSON *messages = cJSON_CreateArray();
+    cJSON *sys = cJSON_CreateObject();
+    cJSON *usr = cJSON_CreateObject();
+    struct turn_cb_ctx *cb = (struct turn_cb_ctx *)malloc(sizeof(*cb));
+    if (!messages || !sys || !usr || !cb) {
+        free(transcript);
+        cJSON_Delete(messages);
+        cJSON_Delete(sys);
+        cJSON_Delete(usr);
+        free(cb);
+        return -1;
+    }
+    cJSON_AddStringToObject(sys, "role", "system");
+    cJSON_AddStringToObject(sys, "content", COMPACT_SYSTEM_PROMPT);
+    cJSON_AddItemToArray(messages, sys);
+    cJSON_AddStringToObject(usr, "role", "user");
+    cJSON_AddStringToObject(usr, "content", transcript);
+    cJSON_AddItemToArray(messages, usr);
+    free(transcript);
+
+    s->state = AGENT_COMPACTING;
+    s->compact_split_idx = split_idx;
+    cb->session = s;
+    cb->turn_id = s->turn_id;
+    s->pending_llm_ctx = cb;
+    int rc = provider_chat_async(s->core->provider, messages, NULL, on_compact_result, cb);
+    cJSON_Delete(messages);
+    if (rc != 0) {
+        if (s->pending_llm_ctx == cb) s->pending_llm_ctx = NULL;
+        free(cb);
+        s->compact_split_idx = 0;
+        return -1;
+    }
+    return 0;
+}
+
 static void start_task(struct agent_session *s, const char *msg, const char *peer) {
     s->turn_id++;
     s->state = AGENT_WAIT_LLM;
@@ -443,6 +551,11 @@ static void start_task(struct agent_session *s, const char *msg, const char *pee
     cJSON_AddStringToObject(user, "role", "user");
     cJSON_AddStringToObject(user, "content", msg);
     cJSON_AddItemToArray(s->staged, user);
+    int split_idx = 0;
+    if (memory_compaction_split(s->mem, &split_idx) &&
+        start_compaction(s, split_idx) == 0) {
+        return;
+    }
     start_request(s);
 }
 
@@ -459,6 +572,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
                 "  /skills - list available skills\n"
                 "  /tools - list available tools\n"
                 "  /stop - stop the current running task\n"
+                "  /compact - compact conversation history into a summary\n"
                 "  /clear - clear conversation history\n"
                 "  /exit - exit iot-claw",
                 0);
@@ -469,6 +583,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
                 "  /skills - list available skills\n"
                 "  /tools - list available tools\n"
                 "  /stop - stop the current running task\n"
+                "  /compact - compact conversation history into a summary\n"
                 "  /clear - clear conversation history",
                 0);
         }
@@ -486,6 +601,28 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
     } else if (strcmp(msg, "/stop") == 0) {
         channel_send(ch, "no active task", 0);
         channel_prompt(ch);
+    } else if (strcmp(msg, "/compact") == 0) {
+        const char *peer = s->ch ? s->ch->inbound_peer : NULL;
+        if (select_peer_memory(s, peer) != 0) {
+            channel_send(ch, "failed to open peer session history", 1);
+            channel_prompt(ch);
+            return;
+        }
+        size_t count = memory_history_count(s->mem);
+        if (count < 2) {
+            channel_send(ch, "nothing to compact", 0);
+            channel_prompt(ch);
+            return;
+        }
+        s->turn_id++;
+        s->manual_compact = 1;
+        free(s->active_peer);
+        s->active_peer = (peer && peer[0]) ? strdup(peer) : NULL;
+        channel_bind_turn(s->ch);
+        if (start_compaction(s, (int)count) != 0) {
+            s->manual_compact = 0;
+            session_fail(s, "failed to compact history");
+        }
     } else if (strcmp(msg, "/clear") == 0) {
         const char *peer = s->ch ? s->ch->inbound_peer : NULL;
         if (select_peer_memory(s, peer) != 0) {
@@ -621,6 +758,48 @@ static void agent_handle_eof(struct channel *ch, void *ud) {
     }
 }
 
+static char *load_agents_prompt(const char *workspace) {
+    if (!workspace || !workspace[0]) return NULL;
+    char path[640];
+    int n = snprintf(path, sizeof(path), "%s/AGENTS.md", workspace);
+    if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > AGENT_PROMPT_MAX_BYTES) {
+        if (sz > AGENT_PROMPT_MAX_BYTES) {
+            fprintf(stderr, "agent: %s exceeds %ld bytes; falling back to default prompt\n",
+                    path, AGENT_PROMPT_MAX_BYTES);
+        }
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    char *raw = (char *)malloc((size_t)sz + 1);
+    if (!raw) {
+        fclose(f);
+        return NULL;
+    }
+    size_t got = fread(raw, 1, (size_t)sz, f);
+    fclose(f);
+    if (got != (size_t)sz) {
+        free(raw);
+        return NULL;
+    }
+    raw[got] = '\0';
+    char *trimmed = trim_copy(raw);
+    free(raw);
+    if (!trimmed || trimmed[0] == '\0') {
+        free(trimmed);
+        return NULL;
+    }
+    return trimmed;
+}
+
 struct agent_core *agent_core_create(const struct agent_deps *deps) {
     if (!deps || !deps->cfg || !deps->provider) return NULL;
     struct agent_core *core = (struct agent_core *)calloc(1, sizeof(*core));
@@ -633,22 +812,26 @@ struct agent_core *agent_core_create(const struct agent_deps *deps) {
     core->request_exit = deps->request_exit;
     core->exit_ud = deps->exit_ud;
 
+    char *agents_prompt = load_agents_prompt(deps->cfg->workspace);
+    const char *base_prompt = agents_prompt ? agents_prompt : BASE_SYSTEM_PROMPT;
     char *skills_prompt = skills_build_prompt(deps->skills);
-    size_t base_len = strlen(BASE_SYSTEM_PROMPT);
+    size_t base_len = strlen(base_prompt);
     size_t sk_len = skills_prompt ? strlen(skills_prompt) : 0;
     size_t total = base_len + (sk_len ? sk_len + 2 : 0) + 1;
     core->system_prompt = (char *)malloc(total);
     if (!core->system_prompt) {
+        free(agents_prompt);
         free(skills_prompt);
         free(core);
         return NULL;
     }
-    memcpy(core->system_prompt, BASE_SYSTEM_PROMPT, base_len);
+    memcpy(core->system_prompt, base_prompt, base_len);
     if (sk_len > 0) {
         memcpy(core->system_prompt + base_len, "\n\n", 2);
         memcpy(core->system_prompt + base_len + 2, skills_prompt, sk_len);
     }
     core->system_prompt[total - 1] = '\0';
+    free(agents_prompt);
     free(skills_prompt);
     return core;
 }
@@ -695,6 +878,8 @@ void agent_session_cancel(struct agent_session *s) {
     }
     free(s->active_peer);
     s->active_peer = NULL;
+    s->compact_split_idx = 0;
+    s->manual_compact = 0;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->exit_pending = 0;
