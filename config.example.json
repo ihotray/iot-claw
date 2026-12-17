@@ -36,5 +36,12 @@
     "token": "",
     "poll_timeout_sec": 35,
     "session": "wechat"
+  },
+  "wecom": {
+    "enabled": false,
+    "url": "wss://openws.work.weixin.qq.com",
+    "bot_id": "",
+    "secret": "",
+    "session": "wecom"
   }
 }

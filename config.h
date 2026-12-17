@@ -36,6 +36,14 @@ struct wechat_config {
     char session[128];
 };
 
+struct wecom_config {
+    int enabled;
+    char url[256];
+    char bot_id[128];
+    char secret[256];
+    char session[128];
+};
+
 struct claw_config {
     char model[128];
     char api_base[512];
@@ -50,6 +58,7 @@ struct claw_config {
     struct tui_config tui;
     struct mqtt_config mqtt;
     struct wechat_config wechat;
+    struct wecom_config wecom;
 };
 
 void config_defaults(struct claw_config *cfg);

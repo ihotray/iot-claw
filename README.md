@@ -23,6 +23,7 @@ channel/
   tui.c/.h             终端行式交互（事件驱动）
   mqtt.c/.h            MQTT 客户端通道（重连、保活、订阅/发布）
   wechat.c/.h          微信 iLink Bot 通道（getupdates 长轮询 + sendmessage）
+  wecom.c/.h           企业微信 AI Bot WebSocket 长连接通道（aibot_subscribe + 流式回复）
 utils/
   cJSON.c/.h           JSON 库
   mongoose.c/.h        网络/事件/TLS（mbedTLS，MG_TLS_MBED）
@@ -50,19 +51,20 @@ flowchart TD
     subgraph Channels["通道层 (channel/)"]
         TUI["tui.c (stdin 读线程 + socketpair + SSE 流式输出)"]
         MQTT["mqtt.c (MQTT v5 客户端 + reply_topic 路由)"]
-        WeChat["wechat.c (iLink 长轮询 + sendmessage 重试队列)"]
+        WeChat["wechat.c (iLink 长轮询 + typing 状态 + 发送重试队列)"]
+        WeCom["wecom.c (企业微信 WebSocket 长连接 + 流式回复)"]
     end
 
     Claw --> Channels
-    Channels <-->|"channel_ops / on_message / bind_turn"| Agent["agent.c (agent_core + 每通道 agent_session 状态机)"]
+    Channels <-->|"channel_ops / on_message / bind_turn / unbind_turn"| Agent["agent.c (agent_core + 提示词热加载 + 每通道状态机)"]
 
     subgraph Extensions["扩展层 (extension/)"]
-        Memory["memory.c (按 peer 隔离的 JSONL 持久化与自动压缩)"]
+        Memory["memory.c (按 peer 隔离的 JSONL 持久化与双水位摘要压缩)"]
         Skills["skills.c (SKILL.md 解析与系统提示构建)"]
         Tools["tools.c (工具注册表与 OpenAI Schema)"]
         Shell["shell.c (进程组隔离 + 白名单环境 + 超时/取消)"]
         Lua["lua_tool.c (受限 Lua 沙箱 + 内存/指令/深度限制)"]
-        Worker["tool_worker.c (2 线程工作池 + mg_wakeup 通知)"]
+        Worker["tool_worker.c (按启用通道数自适应工作池 + mg_wakeup 通知)"]
     end
 
     Agent --> Memory
@@ -74,8 +76,8 @@ flowchart TD
 
     subgraph ProviderNet["模型与网络层 (provider/ & utils/)"]
         OpenAI["openai.c (Chat Completions + SSE 增量解析)"]
-        HTTP["http_client.c (异步 HTTP/HTTPS + Chunked SSE)"]
-        Mongoose["mongoose.c (事件循环 + mbedTLS + MQTT)"]
+        HTTP["http_client.c (异步 HTTP/HTTPS + Chunked SSE + 系统 DNS)"]
+        Mongoose["mongoose.c (事件循环 + mbedTLS + MQTT + WebSocket)"]
     end
 
     Agent <-->|"provider_chat / stream / cancel"| OpenAI
@@ -83,6 +85,7 @@ flowchart TD
     WeChat --> HTTP
     HTTP --> Mongoose
     MQTT --> Mongoose
+    WeCom --> Mongoose
     Worker -.->|"mg_wakeup 回传主线程"| Mongoose
 ```
 
@@ -90,12 +93,12 @@ flowchart TD
 
 ```mermaid
 sequenceDiagram
-    participant User as 用户 (TUI / MQTT / 微信)
-    participant Ch as Channel (tui / mqtt / wechat)
+    participant User as 用户 (TUI / MQTT / 微信 / 企业微信)
+    participant Ch as Channel (tui / mqtt / wechat / wecom)
     participant Agent as Agent 状态机 (agent.c)
     participant Mem as Memory (memory.c)
     participant LLM as OpenAI Provider + HTTP
-    participant Worker as Tool Worker (2 线程工作池)
+    participant Worker as Tool Worker (自适应工作池)
 
     User->>Ch: 发送消息或命令
     Ch->>Agent: on_message(ch, text)
@@ -107,22 +110,27 @@ sequenceDiagram
         alt 同一个 peer (或 TUI)
             Agent->>LLM: provider_cancel()
             Agent->>Worker: tool_executor_cancel()
-            Agent->>Ch: 发送 stopped 并重置轮次 (turn_id++)
+            Agent->>Ch: channel_unbind_turn() + 发送 stopped 并重置轮次
             Ch-->>User: stopped
         else 其他 peer
             Agent->>Ch: 发送 busy (不中断当前任务)
             Ch-->>User: busy
         end
-    else 普通对话消息
+    else 普通对话消息 (或 /compact)
         Agent->>Mem: select_peer_memory(peer) (LRU 隔离会话)
-        Agent->>Ch: channel_bind_turn() (绑定本轮回复目标)
-        Agent->>Agent: 暂存 user 消息至 staged, 状态 -> AGENT_WAIT_LLM
+        Agent->>Ch: channel_bind_turn() (绑定回复目标 / 开启 typing 或开流)
+        opt 历史达到条数或字节高水位 (或 /compact)
+            Agent->>LLM: 摘要压缩旧轮次 (AGENT_WAIT_COMPACT)
+            LLM-->>Agent: summary
+            Agent->>Mem: memory_apply_compaction() (写摘要对并落盘)
+        end
+        Agent->>Agent: 热检查 AGENT/SOUL/USER/MEMORY.md, 状态 -> AGENT_WAIT_LLM
         Agent->>LLM: provider_chat_stream_async / provider_chat_async
 
-        opt TUI 流式输出 (SSE)
+        opt 流式输出 (TUI / 企业微信 SSE)
             LLM-->>Agent: on_llm_delta(chunk)
             Agent-->>Ch: channel_send_delta(chunk)
-            Ch-->>User: 实时打印增量内容
+            Ch-->>User: 实时推送增量内容
         end
 
         LLM-->>Agent: on_llm_result(assistant_msg)
@@ -137,8 +145,8 @@ sequenceDiagram
             LLM-->>Agent: on_llm_result(next_msg)
         end
 
-        Agent->>Mem: memory_append_turn(staged) (写 JSONL + 按阈值压缩)
-        Agent->>Ch: channel_send(reply) / channel_send_end()
+        Agent->>Mem: memory_append_turn(staged) (写 JSONL)
+        Agent->>Ch: channel_send(reply) / channel_send_end() + channel_unbind_turn()
         Ch-->>User: 返回最终回复
         Agent->>Agent: 清理 staged, 状态 -> AGENT_IDLE
     end
@@ -191,15 +199,16 @@ make test
 ```
 
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
-- `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。
+- `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 与企业微信通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。
 - HTTPS 使用 mongoose 的 mbedTLS 后端（`MG_TLS_MBED`）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖 OpenSSL 或系统 CA 文件）。
 - `workspace` 下包含 `AGENT.md`（系统提示词，不存在时回退内置默认提示词）、`SOUL.md`（助手人格与原则，可选）、`USER.md`（用户画像与偏好，可选）、`memory/MEMORY.md`（跨会话长期记忆，可选，上限 2 KB、超限时保留最新内容，也兼容 `workspace/MEMORY.md`，修改后下一轮对话自动热加载）、`skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史与微信同步游标）；`sessions_dir` 可单独配置会话文件目录，留空时默认 `<workspace>/sessions`。
 - `max_history_messages`（默认 40）与 `max_history_bytes`（默认 32768，范围 4096..1048576）共同作为会话历史高水位阈值：任意一项达到高水位时，下一轮请求前自动调用一次模型将前半段旧轮次摘要压缩为一条摘要对话并落盘，同时保留约 50% 的最新完整轮次作为低水位窗口，使后续多轮保持纯尾部追加以提升大模型 Prompt Cache 命中率；若摘要调用失败则自动回退为按完整轮次滑动裁剪。系统提示词每次固定位于 `messages[0]`，不受压缩影响。磁盘 JSONL 超过阈值（`max_history_messages * 4` 行或 4 MiB）或完成摘要压缩时原子重写，启动时读取尾部 8 MiB（跨边界行向前对齐到行首）；`/clear` 清空当前通道会话文件。
-- MQTT 自定义 `reply_topic` 与微信 `from_user_id` 会作为独立 peer 会话隔离历史（`<sessions_dir>/<session>_<percent-encoded-peer>.jsonl`；超长 peer 名使用 `~<hash>` 独立标记与普通转义隔离，避免跨 peer 碰撞），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线；peer 会话表有界 LRU，空闲只读命令（`/help`、`/skills`、`/tools`、`/stop`）不占用 peer 槽位（`/clear` 会按需打开当前 peer 会话以清空历史）。
+- MQTT 自定义 `reply_topic`、微信 `from_user_id` 与企业微信 `chatid`/`userid` 会作为独立 peer 会话隔离历史（`<sessions_dir>/<session>_<percent-encoded-peer>.jsonl`；超长 peer 名使用 `~<hash>` 独立标记与普通转义隔离，避免跨 peer 碰撞），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线；peer 会话表有界 LRU，空闲只读命令（`/help`、`/skills`、`/tools`、`/stop`）不占用 peer 槽位（`/clear` 会按需打开当前 peer 会话以清空历史）。
 - `shell.cwd` 留空时默认使用 `workspace` 目录。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON，非 JSON 或缺少 `prompt`/`text` 的纯文本按原样作为提示词），回复发布到 `resp_topic` 或指定 `reply_topic`；`client_id` 配置为空字符串时启动时生成随机 `iot-claw-...` 客户端 ID。
 - `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息，通过 `ilink/bot/sendmessage` 回复；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`，可通过 `./iot-claw wechat_login` 交互式扫码获取并自动回填到 `config.json`。
-- 运行模式由命令行决定：默认 daemon 模式不启动 TUI，只运行配置中启用的 MQTT/微信通道（若两者都未启用，会提示需启用后台通道或使用 `-t`）；传 `-t` 时只启动 TUI，自动关闭 MQTT/微信通道。配置中的 `tui.session`、`mqtt.session`、`wechat.session` 分别对应各通道会话文件。
+- `wecom` 通道：参考 PicoClaw 企业微信 AI Bot WebSocket 长连接协议（默认 `wss://openws.work.weixin.qq.com`），连接后通过 `aibot_subscribe` 认证并保持 30 秒 `ping` 心跳与指数退避重连；支持文本/语音转写/图文混排/引用消息、按 `chatid`/`userid` 隔离 peer 会话、以及 `aibot_respond_msg` 流式输出（500ms 节流，超时自动回退 `aibot_send_msg`）。Secret 支持配置 `wecom.secret` 或环境变量 `IOT_CLAW_WECOM_SECRET`。
+- 运行模式由命令行决定：默认 daemon 模式不启动 TUI，只运行配置中启用的 MQTT/微信/企业微信通道（若都未启用，会提示需启用后台通道或使用 `tui` 指令）；传 `tui` 指令时只启动 TUI，自动关闭后台通道。配置中的 `tui.session`、`mqtt.session`、`wechat.session`、`wecom.session` 分别对应各通道会话文件。
 
 ### 命令行
 
@@ -274,7 +283,7 @@ return {
 
 - **主线程**：mongoose 单线程事件循环；所有 provider/channel 网络通信与 TLS、TUI 输入、agent 状态机、memory、配置和工具结果回调都在主线程。
 - **每个 channel 单任务**：同一 channel 同时最多一个进行中的任务；一个任务内的多轮工具调用按顺序串行执行。
-- **工具子线程**：工具调用（`shell` 或 Lua 工具）通过固定工作线程池（默认 2 个 joinable pthread）执行；工作线程把结果放入互斥保护的结果队列，并用 mongoose `mg_wakeup` 发送小通知；主线程在 `MG_EV_WAKEUP` 中排空队列、调用回调并继续 agent 流程。大结果不会经过唤醒 socketpair，避免被截断。
+- **工具子线程**：工具调用（`shell` 或 Lua 工具）通过工作线程池（按实际启用的通道数自动分配 1..N 个 joinable pthread）执行；工作线程把结果放入互斥保护的结果队列，并用 mongoose `mg_wakeup` 发送小通知；主线程在 `MG_EV_WAKEUP` 中排空队列、调用回调并继续 agent 流程。大结果不会经过唤醒 socketpair，避免被截断。
 - **退出**：等待 active 工具线程结束后再释放资源。
 
 ## 安全警告

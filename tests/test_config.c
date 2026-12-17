@@ -217,6 +217,18 @@ static void test_validate(void) {
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
     cfg.wechat.base_url[0] = '\0';
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+
+    /* WeCom enabled validation */
+    config_defaults(&cfg);
+    cfg.tui.enabled = 0;
+    cfg.wecom.enabled = 1;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1); /* missing bot_id */
+    snprintf(cfg.wecom.bot_id, sizeof(cfg.wecom.bot_id), "bot-123");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+    snprintf(cfg.wecom.url, sizeof(cfg.wecom.url), "https://invalid-scheme.example.com");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    snprintf(cfg.wecom.url, sizeof(cfg.wecom.url), "ws://127.0.0.1:9000");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
 }
 
 static void test_mqtt_and_wechat_parsing(void) {
@@ -243,6 +255,13 @@ static void test_mqtt_and_wechat_parsing(void) {
         "    \"token\": \"wx-tok\",\n"
         "    \"poll_timeout_sec\": 10,\n"
         "    \"session\": \"wx-s1\"\n"
+        "  },\n"
+        "  \"wecom\": {\n"
+        "    \"enabled\": true,\n"
+        "    \"url\": \"ws://127.0.0.1:9001\",\n"
+        "    \"bot_id\": \"wecom-bot-1\",\n"
+        "    \"secret\": \"wecom-sec\",\n"
+        "    \"session\": \"wecom-s1\"\n"
         "  }\n"
         "}\n");
     struct claw_config cfg;
@@ -263,6 +282,11 @@ static void test_mqtt_and_wechat_parsing(void) {
     TEST_ASSERT(strcmp(cfg.wechat.token, "wx-tok") == 0);
     TEST_ASSERT(cfg.wechat.poll_timeout_sec == 10);
     TEST_ASSERT(strcmp(cfg.wechat.session, "wx-s1") == 0);
+    TEST_ASSERT(cfg.wecom.enabled == 1);
+    TEST_ASSERT(strcmp(cfg.wecom.url, "ws://127.0.0.1:9001") == 0);
+    TEST_ASSERT(strcmp(cfg.wecom.bot_id, "wecom-bot-1") == 0);
+    TEST_ASSERT(strcmp(cfg.wecom.secret, "wecom-sec") == 0);
+    TEST_ASSERT(strcmp(cfg.wecom.session, "wecom-s1") == 0);
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
     test_remove_tree(dir);
 }

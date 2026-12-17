@@ -51,6 +51,12 @@ int secret_resolve_all(struct claw_config *cfg, char *err, size_t errlen) {
                           err, errlen) != 0) {
         return -1;
     }
+    if (cfg->wecom.enabled &&
+        resolve_env_field("IOT_CLAW_WECOM_SECRET", cfg->wecom.secret, sizeof(cfg->wecom.secret), 1,
+                          "missing WeCom secret: set IOT_CLAW_WECOM_SECRET or config wecom.secret",
+                          err, errlen) != 0) {
+        return -1;
+    }
     if (cfg->mqtt.enabled &&
         resolve_env_field("IOT_CLAW_MQTT_PASSWORD", cfg->mqtt.password, sizeof(cfg->mqtt.password), 0,
                           "", err, errlen) != 0) {
@@ -67,6 +73,7 @@ void secret_scrub_env(const struct claw_config *cfg) {
     (void)cfg;
     scrub_env_name("IOT_CLAW_API_KEY");
     scrub_env_name("IOT_CLAW_WECHAT_TOKEN");
+    scrub_env_name("IOT_CLAW_WECOM_SECRET");
     scrub_env_name("IOT_CLAW_MQTT_PASSWORD");
 }
 

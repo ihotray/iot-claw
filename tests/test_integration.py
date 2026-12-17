@@ -2448,6 +2448,237 @@ class IntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(statuses.count(2), 2)
         self.assertTrue(all(e[0] == "u-typing" and e[1] == "tkt-abc" for e in typing_events))
 
+    def test_wecom_channel_roundtrip(self):
+        import base64
+        import hashlib
+        import struct
+
+        subscribe_seen = []
+        respond_frames = []
+        server_err = []
+        all_done = threading.Event()
+
+        def ws_recv_exact(conn, n):
+            buf = b""
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError("ws closed")
+                buf += chunk
+            return buf
+
+        def ws_read_text(conn):
+            hdr = ws_recv_exact(conn, 2)
+            masked = (hdr[1] & 0x80) != 0
+            plen = hdr[1] & 0x7F
+            if plen == 126:
+                plen = struct.unpack("!H", ws_recv_exact(conn, 2))[0]
+            elif plen == 127:
+                plen = struct.unpack("!Q", ws_recv_exact(conn, 8))[0]
+            mask = ws_recv_exact(conn, 4) if masked else b""
+            data = bytearray(ws_recv_exact(conn, plen))
+            if masked:
+                for i in range(plen):
+                    data[i] ^= mask[i % 4]
+            return data.decode("utf-8")
+
+        def ws_send_text(conn, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            hdr = bytearray([0x81])
+            if len(raw) < 126:
+                hdr.append(len(raw))
+            elif len(raw) < 65536:
+                hdr.append(126)
+                hdr.extend(struct.pack("!H", len(raw)))
+            else:
+                hdr.append(127)
+                hdr.extend(struct.pack("!Q", len(raw)))
+            conn.sendall(bytes(hdr) + raw)
+
+        lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(4)
+        ws_port = lsock.getsockname()[1]
+        self.addCleanup(lsock.close)
+
+        def ws_server():
+            try:
+                lsock.settimeout(8)
+                conn, _ = lsock.accept()
+                with conn:
+                    conn.settimeout(8)
+                    req_hdr = b""
+                    while b"\r\n\r\n" not in req_hdr:
+                        req_hdr += conn.recv(4096)
+                    key = ""
+                    for line in req_hdr.decode("utf-8", errors="ignore").split("\r\n"):
+                        if line.lower().startswith("sec-websocket-key:"):
+                            key = line.split(":", 1)[1].strip()
+                    accept = base64.b64encode(
+                        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                    ).decode()
+                    conn.sendall(
+                        f"HTTP/1.1 101 Switching Protocols\r\n"
+                        f"Upgrade: websocket\r\n"
+                        f"Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+                    )
+
+                    # 1. Receive aibot_subscribe and send ACK
+                    sub = json.loads(ws_read_text(conn))
+                    subscribe_seen.append(sub)
+                    ws_send_text(conn, {
+                        "headers": {"req_id": sub["headers"]["req_id"]},
+                        "errcode": 0,
+                        "errmsg": "ok",
+                    })
+
+                    # 2. Send text callback + duplicate msgid
+                    msg1 = {
+                        "cmd": "aibot_msg_callback",
+                        "headers": {"req_id": "req-1"},
+                        "body": {
+                            "msgid": "mid-1",
+                            "aibotid": "bot-wecom",
+                            "chatid": "chat-A",
+                            "chattype": "single",
+                            "from": {"userid": "alice"},
+                            "msgtype": "text",
+                            "text": {"content": "hello wecom"},
+                        },
+                    }
+                    ws_send_text(conn, msg1)
+                    ws_send_text(conn, msg1)  # duplicate msgid must be ignored
+
+                    # Wait for finish=True on req-1
+                    while True:
+                        frame = json.loads(ws_read_text(conn))
+                        respond_frames.append(frame)
+                        ws_send_text(conn, {
+                            "headers": {"req_id": frame["headers"]["req_id"]},
+                            "errcode": 0,
+                            "errmsg": "ok",
+                        })
+                        if (frame.get("cmd") == "aibot_respond_msg" and
+                                frame["headers"]["req_id"] == "req-1" and
+                                frame["body"]["stream"]["finish"]):
+                            break
+
+                    # 3. Send /help immediate command
+                    ws_send_text(conn, {
+                        "cmd": "aibot_msg_callback",
+                        "headers": {"req_id": "req-help"},
+                        "body": {
+                            "msgid": "mid-help",
+                            "aibotid": "bot-wecom",
+                            "from": {"userid": "alice"},
+                            "msgtype": "text",
+                            "text": {"content": "/help"},
+                        },
+                    })
+                    help_frame = json.loads(ws_read_text(conn))
+                    respond_frames.append(help_frame)
+                    ws_send_text(conn, {
+                        "headers": {"req_id": help_frame["headers"]["req_id"]},
+                        "errcode": 0,
+                        "errmsg": "ok",
+                    })
+
+                    # 4. Send voice message from another peer
+                    ws_send_text(conn, {
+                        "cmd": "aibot_msg_callback",
+                        "headers": {"req_id": "req-voice"},
+                        "body": {
+                            "msgid": "mid-voice",
+                            "aibotid": "bot-wecom",
+                            "from": {"userid": "bob"},
+                            "msgtype": "voice",
+                            "voice": {"content": "voice prompt"},
+                        },
+                    })
+                    while True:
+                        frame = json.loads(ws_read_text(conn))
+                        respond_frames.append(frame)
+                        ws_send_text(conn, {
+                            "headers": {"req_id": frame["headers"]["req_id"]},
+                            "errcode": 0,
+                            "errmsg": "ok",
+                        })
+                        if (frame.get("cmd") == "aibot_respond_msg" and
+                                frame["headers"]["req_id"] == "req-voice" and
+                                frame["body"]["stream"]["finish"]):
+                            break
+                    all_done.set()
+            except Exception as e:
+                server_err.append(e)
+                all_done.set()
+
+        t = threading.Thread(target=ws_server, daemon=True)
+        t.start()
+
+        self.server.script([
+            {
+                "status": 200,
+                "sse_chunks": [
+                    'data: {"choices":[{"delta":{"role":"assistant","content":"Hello "}}]}\n\n',
+                    'data: {"choices":[{"delta":{"content":"WeCom!"}}]}\n\n',
+                    "data: [DONE]\n\n",
+                ],
+            },
+            {
+                "status": 200,
+                "sse_chunks": [
+                    'data: {"choices":[{"delta":{"role":"assistant","content":"Voice "}}]}\n\n',
+                    'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n',
+                    "data: [DONE]\n\n",
+                ],
+            },
+        ])
+        cw = self.start_session(
+            overrides={
+                "wecom": {
+                    "enabled": True,
+                    "url": f"ws://127.0.0.1:{ws_port}",
+                    "bot_id": "bot-wecom",
+                    "session": "wecom-test",
+                }
+            },
+            env={"IOT_CLAW_WECOM_SECRET": "sec-wecom-123"},
+            session="ignored",
+            tui_mode=False,
+        )
+        self.assertTrue(all_done.wait(timeout=8))
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+        self.assertEqual(server_err, [])
+
+        self.assertEqual(len(subscribe_seen), 1)
+        self.assertEqual(subscribe_seen[0]["cmd"], "aibot_subscribe")
+        self.assertEqual(subscribe_seen[0]["body"]["bot_id"], "bot-wecom")
+        self.assertEqual(subscribe_seen[0]["body"]["secret"], "sec-wecom-123")
+
+        # req-1 must have an opening frame (finish=False) and final frame (finish=True, "Hello WeCom!")
+        r1_frames = [f for f in respond_frames if f["headers"]["req_id"] == "req-1"]
+        self.assertGreaterEqual(len(r1_frames), 2)
+        self.assertFalse(r1_frames[0]["body"]["stream"]["finish"])
+        self.assertTrue(r1_frames[-1]["body"]["stream"]["finish"])
+        self.assertEqual(r1_frames[-1]["body"]["stream"]["content"], "Hello WeCom!")
+
+        # /help immediate reply
+        rh_frames = [f for f in respond_frames if f["headers"]["req_id"] == "req-help"]
+        self.assertEqual(len(rh_frames), 1)
+        self.assertTrue(rh_frames[0]["body"]["stream"]["finish"])
+        self.assertIn("/help", rh_frames[0]["body"]["stream"]["content"])
+
+        # Voice reply
+        rv_frames = [f for f in respond_frames if f["headers"]["req_id"] == "req-voice"]
+        self.assertTrue(rv_frames[-1]["body"]["stream"]["finish"])
+        self.assertEqual(rv_frames[-1]["body"]["stream"]["content"], "Voice OK")
+
+        # Duplicate msgid was ignored: only 2 LLM calls total (hello wecom + voice prompt)
+        self.assertEqual(len(self.server.get_requests()), 2)
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)

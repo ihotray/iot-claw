@@ -71,6 +71,10 @@ void config_defaults(struct claw_config *cfg) {
     snprintf(cfg->wechat.base_url, sizeof(cfg->wechat.base_url), "%s", "https://ilinkai.weixin.qq.com");
     cfg->wechat.poll_timeout_sec = 35;
     snprintf(cfg->wechat.session, sizeof(cfg->wechat.session), "%s", "wechat");
+
+    cfg->wecom.enabled = 0;
+    snprintf(cfg->wecom.url, sizeof(cfg->wecom.url), "%s", "wss://openws.work.weixin.qq.com");
+    snprintf(cfg->wecom.session, sizeof(cfg->wecom.session), "%s", "wecom");
 }
 
 static char *read_entire_file(const char *path, size_t *out_len, char *err, size_t errlen) {
@@ -255,6 +259,21 @@ static int parse_wechat(cJSON *root, struct wechat_config *wechat, char *err, si
     return 0;
 }
 
+static int parse_wecom(cJSON *root, struct wecom_config *wecom, char *err, size_t errlen) {
+    cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "wecom");
+    if (!obj) return 0;
+    if (!cJSON_IsObject(obj)) {
+        set_err(err, errlen, "config field 'wecom' must be an object");
+        return -1;
+    }
+    if (parse_bool_field(obj, "enabled", &wecom->enabled, err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "url", wecom->url, sizeof(wecom->url), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "bot_id", wecom->bot_id, sizeof(wecom->bot_id), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "secret", wecom->secret, sizeof(wecom->secret), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "session", wecom->session, sizeof(wecom->session), err, errlen) != 0) return -1;
+    return 0;
+}
+
 int config_load_file(struct claw_config *cfg, const char *path, char *err, size_t errlen) {
     if (err && errlen > 0) err[0] = '\0';
     if (!cfg) return -1;
@@ -299,6 +318,7 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
     else if (parse_tui(root, &cfg->tui, err, errlen) != 0) rc = -1;
     else if (parse_mqtt(root, &cfg->mqtt, err, errlen) != 0) rc = -1;
     else if (parse_wechat(root, &cfg->wechat, err, errlen) != 0) rc = -1;
+    else if (parse_wecom(root, &cfg->wecom, err, errlen) != 0) rc = -1;
 
     cJSON_Delete(root);
     return rc;
@@ -372,8 +392,8 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
             return -1;
         }
     }
-    if (!cfg->tui.enabled && !cfg->mqtt.enabled && !cfg->wechat.enabled) {
-        set_err(err, errlen, "no channel enabled: enable mqtt/wechat in config or pass tui for TUI mode");
+    if (!cfg->tui.enabled && !cfg->mqtt.enabled && !cfg->wechat.enabled && !cfg->wecom.enabled) {
+        set_err(err, errlen, "no channel enabled: enable mqtt/wechat/wecom in config or pass tui for TUI mode");
         return -1;
     }
     if (cfg->mqtt.enabled) {
@@ -428,6 +448,25 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         }
         if (cfg->wechat.session[0] == '\0') {
             set_err(err, errlen, "config 'wechat.session' must not be empty");
+            return -1;
+        }
+    }
+    if (cfg->wecom.enabled) {
+        if (cfg->wecom.url[0] == '\0') {
+            set_err(err, errlen, "config 'wecom.url' must not be empty when wecom is enabled");
+            return -1;
+        }
+        if (strncmp(cfg->wecom.url, "ws://", 5) != 0 &&
+            strncmp(cfg->wecom.url, "wss://", 6) != 0) {
+            set_err(err, errlen, "config 'wecom.url' must start with ws:// or wss://");
+            return -1;
+        }
+        if (cfg->wecom.bot_id[0] == '\0') {
+            set_err(err, errlen, "config 'wecom.bot_id' must not be empty when wecom is enabled");
+            return -1;
+        }
+        if (cfg->wecom.session[0] == '\0') {
+            set_err(err, errlen, "config 'wecom.session' must not be empty");
             return -1;
         }
     }

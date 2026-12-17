@@ -10,6 +10,7 @@
 #include "channel/mqtt.h"
 #include "channel/tui.h"
 #include "channel/wechat.h"
+#include "channel/wecom.h"
 #include "config.h"
 #include "extension/memory.h"
 #include "extension/skills.h"
@@ -141,6 +142,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         p->cfg.tui.enabled = 1;
         p->cfg.mqtt.enabled = 0;
         p->cfg.wechat.enabled = 0;
+        p->cfg.wecom.enabled = 0;
     } else {
         p->cfg.tui.enabled = 0;
     }
@@ -196,7 +198,13 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         fprintf(stderr, "iot-claw: error: cannot load tools\n");
         goto fail;
     }
-    p->executor = tool_executor_create(&p->mgr, p->tools);
+    size_t worker_threads = (size_t)(p->cfg.tui.enabled ? 1 : 0) +
+                            (size_t)(p->cfg.mqtt.enabled ? 1 : 0) +
+                            (size_t)(p->cfg.wechat.enabled ? 1 : 0) +
+                            (size_t)(p->cfg.wecom.enabled ? 1 : 0);
+    if (worker_threads == 0) worker_threads = 1;
+    if (worker_threads > CLAW_MAX_CHANNELS) worker_threads = CLAW_MAX_CHANNELS;
+    p->executor = tool_executor_create_with_threads(&p->mgr, p->tools, worker_threads);
     if (!p->executor) {
         fprintf(stderr, "iot-claw: error: cannot create tool executor\n");
         goto fail;
@@ -231,6 +239,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         {"tui",    p->cfg.tui.enabled,    p->cfg.tui.session,    channel_create_tui},
         {"mqtt",   p->cfg.mqtt.enabled,   p->cfg.mqtt.session,   channel_create_mqtt},
         {"wechat", p->cfg.wechat.enabled, p->cfg.wechat.session, channel_create_wechat},
+        {"wecom",  p->cfg.wecom.enabled,  p->cfg.wecom.session,  channel_create_wecom},
     };
     for (size_t i = 0; i < sizeof(channel_specs) / sizeof(channel_specs[0]); i++) {
         if (!channel_specs[i].enabled) continue;
