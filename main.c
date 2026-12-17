@@ -8,10 +8,10 @@
 static void print_usage(FILE *out, const char *prog, const struct claw_option *defaults) {
     fprintf(out,
             "iot-claw - lightweight IoT assistant\n"
-            "Usage: %s [OPTIONS] [wechat_login]\n"
+            "Usage: %s [OPTIONS] [tui | wechat_login]\n"
             "  -c PATH        - config file, default: '%s'\n"
             "  -w DIR         - workspace directory, default: './workspace' or config value\n"
-            "  -t             - interactive TUI mode only (default: daemon mode)\n"
+            "  tui            - interactive TUI mode only (default: daemon mode)\n"
             "  wechat_login   - interactive WeChat iLink QR login and save token to config\n"
             "  -v LEVEL       - debug level, 0..4, default: %d\n"
             "  -h             - show this help\n",
@@ -35,7 +35,7 @@ static void parse_args(int argc, char *argv[], struct claw_option *opts) {
         } else if (strcmp(argv[i], "-w") == 0) {
             if (++i >= argc) usage(argv[0], opts);
             opts->workspace = argv[i];
-        } else if (strcmp(argv[i], "-t") == 0) {
+        } else if (strcmp(argv[i], "tui") == 0) {
             opts->tui_mode = 1;
         } else if (strcmp(argv[i], "wechat_login") == 0) {
             opts->wechat_login = 1;

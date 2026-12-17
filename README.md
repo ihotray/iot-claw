@@ -200,12 +200,12 @@ make test
 ### 命令行
 
 ```bash
-./iot-claw [-c config.json] [-w workspace] [-t] [wechat_login] [-v level] [-h]
+./iot-claw [-c config.json] [-w workspace] [tui | wechat_login] [-v level] [-h]
 ```
 
 - `-c PATH`：配置文件路径，默认 `./config.json`（不存在时使用默认值并从环境变量读取 Key）
 - `-w DIR`：覆盖 workspace 目录
-- `-t`：进入交互式 TUI 模式（仅启动 TUI，不启动 MQTT/微信等后台通道）；不加 `-t` 时默认为 daemon 模式，不启动 TUI，仅运行配置中启用的后台通道
+- `tui`：进入交互式 TUI 模式（仅启动 TUI，不启动 MQTT/微信等后台通道）；不加 `tui` 时默认为 daemon 模式，不启动 TUI，仅运行配置中启用的后台通道
 - `wechat_login`：执行微信 iLink Bot 扫码绑定流程，打印 `bot_token` 与 `base_url` 并自动回填到配置文件（无需配置模型 API Key）
 - `-v LEVEL`：mongoose 日志级别（0..4）
 - `-h`：显示帮助
@@ -291,7 +291,7 @@ return {
 
 1. `cp config.example.json config.json`，设置 `model`、`api_base`，不要写入真实 Key。
 2. `export IOT_CLAW_API_KEY=sk-...`
-3. 构建并启动 TUI：`make && ./iot-claw -c config.json -w ./workspace -t`
+3. 构建并启动 TUI：`make && ./iot-claw tui -c config.json -w ./workspace`
 4. 在 `you> ` 后输入：`成都今天天气怎么样`
 5. 预期模型读取 `weather` 技能，通过 `shell` 工具执行 `curl` 访问 `wttr.in` 或 Open-Meteo，并返回包含匹配位置的天气结果；会话保存在 `workspace/sessions/tui.jsonl`。
 

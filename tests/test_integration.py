@@ -300,7 +300,7 @@ class ClawSession:
             child_env.update(env)
         cmd = [CLAW_BIN, "-c", self._cfg_path, "-w", workspace]
         if tui_mode:
-            cmd.append("-t")
+            cmd.append("tui")
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -2408,7 +2408,7 @@ class IntegrationTests(unittest.TestCase):
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)
-        for flag in ("-c", "-w", "-t", "wechat_login", "-v"):
+        for flag in ("-c", "-w", "tui", "wechat_login", "-v"):
             self.assertIn(flag, res.stdout + res.stderr)
         self.assertNotIn("-s ", res.stdout + res.stderr)
 
