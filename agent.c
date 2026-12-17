@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "secret.h"
+#include "utils/mongoose.h"
 
 #define BASE_SYSTEM_PROMPT \
     "You are iot-claw, a concise and helpful IoT assistant. Use tools when needed and follow skill instructions."
@@ -180,6 +181,10 @@ static int append_tool_result(struct agent_session *s, const char *result) {
     return 0;
 }
 
+static const char *session_ch_name(const struct agent_session *s) {
+    return (s && s->ch && s->ch->ops && s->ch->ops->name) ? s->ch->ops->name : "?";
+}
+
 static int dispatch_tool_call(struct agent_session *s, int index) {
     cJSON *call = cJSON_IsArray(s->pending_calls) ? cJSON_GetArrayItem(s->pending_calls, index) : NULL;
     if (!cJSON_IsObject(call)) return -1;
@@ -218,6 +223,7 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
     cb->turn_id = s->turn_id;
     free(s->current_call_id);
     s->current_call_id = call_id;
+    MG_INFO(("agent: tool start ch=%s name=%s", session_ch_name(s), name_str));
     unsigned long job_id = 0;
     int rc = tool_executor_run_ex(s->core->executor, name_str, args_json, on_tool_done, cb, &job_id);
     free(args_json);
@@ -249,7 +255,6 @@ static void pump_tool_calls(struct agent_session *s) {
 }
 
 static void on_tool_done(void *ud, int is_error, const char *result) {
-    (void)is_error;
     struct turn_cb_ctx *cb = (struct turn_cb_ctx *)ud;
     if (!cb) return;
     struct agent_session *s = cb->session;
@@ -257,6 +262,8 @@ static void on_tool_done(void *ud, int is_error, const char *result) {
     free(cb);
     if (!s || s->state != AGENT_WAIT_TOOL || s->turn_id != turn_id) return;
     s->current_tool_job_id = 0;
+    MG_INFO(("agent: tool done ch=%s is_error=%d result_len=%zu",
+             session_ch_name(s), is_error, result ? strlen(result) : 0));
     if (append_tool_result(s, result) != 0) {
         session_fail(s, "internal error: no staged conversation");
         return;
@@ -342,6 +349,8 @@ static void on_llm_result(void *ud, struct provider_result result) {
     }
     cJSON *tool_calls = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
     if (cJSON_IsArray(tool_calls) && cJSON_GetArraySize(tool_calls) > 0) {
+        MG_DEBUG(("agent: llm tool_calls ch=%s count=%d",
+                  session_ch_name(s), cJSON_GetArraySize(tool_calls)));
         if (s->streamed_output) {
             channel_send_end(s->ch);
             s->streamed_output = 0;
@@ -380,6 +389,9 @@ static void on_llm_result(void *ud, struct provider_result result) {
     } else {
         channel_send(s->ch, reply, 0);
     }
+    MG_INFO(("agent: turn done ch=%s peer=%s rounds=%d reply_len=%zu",
+             session_ch_name(s), s->active_peer ? s->active_peer : "-",
+             s->tool_rounds, strlen(reply)));
     free(reply);
     session_finish_turn(s);
 }
@@ -421,6 +433,9 @@ static int start_request(struct agent_session *s) {
             if (dup) cJSON_AddItemToArray(messages, dup);
         }
     }
+    MG_DEBUG(("agent: llm request ch=%s peer=%s round=%d msgs=%d",
+              session_ch_name(s), s->active_peer ? s->active_peer : "-",
+              s->tool_rounds, cJSON_GetArraySize(messages)));
     struct turn_cb_ctx *cb = (struct turn_cb_ctx *)malloc(sizeof(*cb));
     if (!cb) {
         cJSON_Delete(messages);
@@ -491,6 +506,8 @@ static void on_compact_result(void *ud, struct provider_result result) {
         free(safe);
     }
     if (manual) {
+        MG_INFO(("agent: compact done ch=%s peer=%s applied=%d manual=1",
+                 session_ch_name(s), s->active_peer ? s->active_peer : "-", applied));
         cJSON_Delete(result.message);
         if (applied) {
             free(result.error);
@@ -502,6 +519,8 @@ static void on_compact_result(void *ud, struct provider_result result) {
         }
         return;
     }
+    MG_INFO(("agent: compact done ch=%s peer=%s applied=%d manual=0",
+             session_ch_name(s), s->active_peer ? s->active_peer : "-", applied));
     cJSON_Delete(result.message);
     free(result.error);
     start_request(s);
@@ -535,6 +554,8 @@ static int start_compaction(struct agent_session *s, int split_idx) {
 
     s->state = AGENT_COMPACTING;
     s->compact_split_idx = split_idx;
+    MG_INFO(("agent: compact start ch=%s peer=%s split=%d",
+             session_ch_name(s), s->active_peer ? s->active_peer : "-", split_idx));
     cb->session = s;
     cb->turn_id = s->turn_id;
     s->pending_llm_ctx = cb;
@@ -556,6 +577,8 @@ static void start_task(struct agent_session *s, const char *msg, const char *pee
     s->total_tool_calls = 0;
     free(s->active_peer);
     s->active_peer = (peer && peer[0]) ? strdup(peer) : NULL;
+    MG_INFO(("agent: turn start ch=%s peer=%s len=%zu",
+             session_ch_name(s), s->active_peer ? s->active_peer : "-", strlen(msg)));
     clear_pending_tools(s);
     channel_bind_turn(s->ch);
     s->staged = cJSON_CreateArray();

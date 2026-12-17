@@ -267,6 +267,7 @@ static void handle_inbound_msg(struct wechat_channel *w, const cJSON *msg) {
     }
     snprintf(w->inbound_user_id, sizeof(w->inbound_user_id), "%s", from->valuestring);
     snprintf(w->inbound_context_token, sizeof(w->inbound_context_token), "%s", ct->valuestring);
+    MG_DEBUG(("wechat: recv from=%s len=%zu", w->inbound_user_id, strlen(text)));
 
     channel_set_inbound(&w->ch, w->inbound_user_id);
     if (w->ch.cb.on_message) {
@@ -824,6 +825,7 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
     job->next = w->send_jobs;
     w->send_jobs = job;
     w->send_job_count++;
+    MG_DEBUG(("wechat: send to=%s len=%zu", user_id, strlen(text)));
     start_send_job(job);
     return 0;
 }

@@ -380,6 +380,8 @@ static void unlink_call(struct openai_provider *p, struct provider_call *pc) {
 static void on_http_done(void *userdata, const struct http_response *resp) {
     struct provider_call *pc = (struct provider_call *)userdata;
     struct openai_provider *p = pc->p;
+    MG_DEBUG(("openai: response status=%d streamed=%d bytes=%zu",
+              resp ? resp->status : 0, resp ? resp->streamed : 0, resp ? resp->body_len : 0));
     struct provider_result res;
     memset(&res, 0, sizeof(res));
     if (!resp) {
@@ -454,6 +456,8 @@ static int openai_send_request(struct openai_provider *p, const cJSON *messages,
     hreq.timeout_sec = p->timeout_sec;
     hreq.max_response_bytes = OPENAI_MAX_RESPONSE_BYTES;
     hreq.on_chunk = on_delta ? on_http_chunk : NULL;
+    MG_DEBUG(("openai: POST %s model=%s stream=%d body_bytes=%zu",
+              p->chat_url, p->model, on_delta ? 1 : 0, hreq.body_len));
 
     struct mg_connection *conn = NULL;
     int rc = http_request_async_conn(p->mgr, &hreq, on_http_done, pc, &conn);

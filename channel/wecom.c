@@ -184,6 +184,8 @@ static int send_stream_frame(struct wecom_channel *w, const char *req_id, const 
 
     int rc = send_ws_json(w, root);
     cJSON_Delete(root);
+    MG_DEBUG(("wecom: stream req_id=%s sid=%s finish=%d len=%zu rc=%d",
+              req_id, stream_id, finish ? 1 : 0, content ? strlen(content) : 0, rc));
     return rc;
 }
 
@@ -218,6 +220,7 @@ static int send_active_push(struct wecom_channel *w, const char *chat_id, unsign
 
     int rc = send_ws_json(w, root);
     cJSON_Delete(root);
+    MG_DEBUG(("wecom: active_push chat=%s len=%zu rc=%d", chat_id, strlen(content), rc));
     return rc;
 }
 
@@ -333,6 +336,7 @@ static void handle_msg_callback(struct wecom_channel *w, const char *req_id, con
 
     char *text = extract_incoming_text(body);
     if (!text) return;
+    MG_DEBUG(("wecom: recv req_id=%s chat=%s len=%zu", req_id, chat_id, strlen(text)));
 
     snprintf(w->inbound_req_id, sizeof(w->inbound_req_id), "%s", req_id);
     snprintf(w->inbound_chat_id, sizeof(w->inbound_chat_id), "%s", chat_id);

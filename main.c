@@ -53,6 +53,11 @@ static void parse_args(int argc, char *argv[], struct claw_option *opts) {
     }
 }
 
+static void claw_log_pfn(char ch, void *param) {
+    (void)param;
+    fputc((unsigned char)ch, stderr);
+}
+
 int main(int argc, char *argv[]) {
     struct claw_option opts = {
         .config_path = "./config.json",
@@ -62,6 +67,8 @@ int main(int argc, char *argv[]) {
     };
 
     parse_args(argc, argv, &opts);
+    mg_log_set_fn(claw_log_pfn, NULL);
+    mg_log_set(opts.debug_level);
 
     MG_INFO(("iot-claw version : v%s", "0.1.0"));
     claw_main(&opts);
