@@ -12,6 +12,7 @@
 #include "channel/wechat.h"
 #include "channel/wecom.h"
 #include "config.h"
+#include "extension/cron.h"
 #include "extension/memory.h"
 #include "extension/skills.h"
 #include "extension/tool_worker.h"
@@ -44,6 +45,8 @@ struct claw_private {
     int mgr_inited;
     struct skills *skills;
     struct tool_registry *tools;
+    struct cron_store *cron;
+    struct mg_timer *cron_timer;
     struct tool_executor *executor;
     struct provider *provider;
     struct agent_core *agent_core;
@@ -84,8 +87,45 @@ static int claw_attach_channel(struct claw_private *p, struct channel *ch, const
     return 0;
 }
 
+static void on_cron_tick(void *arg) {
+    struct claw_private *p = (struct claw_private *)arg;
+    if (!p || !p->cron || p->stop || p->channel_count == 0) return;
+
+    struct cron_due_job job;
+    time_t now = time(NULL);
+    size_t cursor = 0;
+    while (cron_store_peek_due(p->cron, now, &cursor, &job)) {
+        struct claw_channel_slot *target = NULL;
+        if (job.channel[0]) {
+            for (size_t i = 0; i < p->channel_count; i++) {
+                const char *cname = (p->channels[i].channel && p->channels[i].channel->ops)
+                                        ? p->channels[i].channel->ops->name
+                                        : NULL;
+                if (cname && strcmp(cname, job.channel) == 0) {
+                    target = &p->channels[i];
+                    break;
+                }
+            }
+        }
+        if (!target) target = &p->channels[0];
+        if (!target || !target->session) continue;
+
+        const char *peer = job.peer[0] ? job.peer : NULL;
+        if (agent_session_trigger_prompt(target->session, peer, job.prompt) == 0) {
+            MG_INFO(("cron: triggered %s (%s)", job.id, job.name));
+            (void)cron_store_mark_dispatched(p->cron, job.id, now);
+            break;
+        }
+    }
+}
+
 static void claw_cleanup(struct claw_private *p) {
     if (!p) return;
+    if (p->cron_timer && p->mgr_inited) {
+        mg_timer_free(&p->mgr.timers, p->cron_timer);
+        mg_free(p->cron_timer);
+        p->cron_timer = NULL;
+    }
     for (size_t i = 0; i < p->channel_count; i++) {
         if (p->channels[i].session) agent_session_cancel(p->channels[i].session);
     }
@@ -102,6 +142,7 @@ static void claw_cleanup(struct claw_private *p) {
     p->channel_count = 0;
     if (p->agent_core) agent_core_destroy(p->agent_core);
     if (p->tools) tools_destroy(p->tools);
+    if (p->cron) cron_store_destroy(p->cron);
     if (p->provider) provider_destroy(p->provider);
     if (p->skills) skills_destroy(p->skills);
 }
@@ -198,6 +239,10 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         fprintf(stderr, "iot-claw: error: cannot load tools\n");
         goto fail;
     }
+    p->cron = cron_store_create(p->cfg.workspace);
+    if (p->cron) {
+        (void)cron_register_tool(p->tools, p->cron);
+    }
     size_t worker_threads = (size_t)(p->cfg.tui.enabled ? 1 : 0) +
                             (size_t)(p->cfg.mqtt.enabled ? 1 : 0) +
                             (size_t)(p->cfg.wechat.enabled ? 1 : 0) +
@@ -252,6 +297,9 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
             channel_destroy(ch);
             goto fail;
         }
+    }
+    if (p->cron) {
+        p->cron_timer = mg_timer_add(&p->mgr, 1000, MG_TIMER_REPEAT, on_cron_tick, p);
     }
 
     fprintf(stderr, "iot-claw: model=%s workspace=%s channels=%zu skills=%zu tools=%zu\n",

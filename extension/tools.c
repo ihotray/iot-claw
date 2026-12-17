@@ -1,13 +1,21 @@
 #include "extension/tools.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "extension/lua_tool.h"
 #include "extension/shell.h"
+#include "utils/fs_util.h"
+
+#define FS_TOOL_MAX_READ_BYTES 16384
+#define FS_TOOL_MAX_WRITE_BYTES 65536
 
 struct tool_entry {
     char *name;
@@ -133,11 +141,19 @@ static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
         set_error_flag(is_error, 1);
         return tools_make_error_json("shell tool requires a non-empty string 'command'");
     }
+    const char *deny_ptrs[SHELL_MAX_DENY_PATTERNS];
+    size_t deny_count = sctx->cfg.deny_pattern_count;
+    if (deny_count > SHELL_MAX_DENY_PATTERNS) deny_count = SHELL_MAX_DENY_PATTERNS;
+    for (size_t i = 0; i < deny_count; i++) {
+        deny_ptrs[i] = sctx->cfg.deny_patterns[i];
+    }
     struct shell_options opts;
     opts.cwd = sctx->cfg.cwd;
     opts.timeout_sec = sctx->cfg.timeout_sec;
     opts.max_output_bytes = sctx->cfg.max_output_bytes;
     opts.cancel = cancel;
+    opts.deny_patterns = deny_count > 0 ? deny_ptrs : NULL;
+    opts.deny_pattern_count = deny_count;
     struct shell_result sr;
     memset(&sr, 0, sizeof(sr));
     int rc = shell_exec(cmd->valuestring, &opts, &sr);
@@ -189,6 +205,306 @@ static int register_builtin_shell(struct tool_registry *reg, const struct claw_c
     return 0;
 }
 
+static int path_has_dotdot(const char *rel) {
+    const char *p = rel;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 2 && start[0] == '.' && start[1] == '.') return 1;
+    }
+    return 0;
+}
+
+static int path_within_root(const char *root, const char *cand) {
+    size_t rlen = strlen(root);
+    if (strncmp(cand, root, rlen) != 0) return 0;
+    return cand[rlen] == '\0' || cand[rlen] == '/';
+}
+
+static _Atomic unsigned long s_write_tmp_seq = 0;
+
+static int resolve_workspace_path(const char *workspace, const char *rel, int for_write,
+                                  char *out, size_t out_cap) {
+    if (!workspace || !workspace[0] || !rel || !rel[0]) return -1;
+    if (rel[0] == '/' || strchr(rel, '\\') != NULL || path_has_dotdot(rel)) return -1;
+    for (const char *p = rel; *p; p++) {
+        if ((unsigned char)*p < 0x20 || (unsigned char)*p == 0x7F) return -1;
+    }
+
+    char ws_real[PATH_MAX];
+    if (!realpath(workspace, ws_real)) return -1;
+
+    char joined[PATH_MAX];
+    int n = snprintf(joined, sizeof(joined), "%s/%s", ws_real, rel);
+    if (n <= 0 || (size_t)n >= sizeof(joined)) return -1;
+
+    if (!for_write) {
+        char target_real[PATH_MAX];
+        if (!realpath(joined, target_real)) return -1;
+        if (!path_within_root(ws_real, target_real)) return -1;
+        if (strlen(target_real) >= out_cap) return -1;
+        snprintf(out, out_cap, "%s", target_real);
+        return 0;
+    }
+
+    char *slash = strrchr(joined, '/');
+    if (!slash || slash == joined) return -1;
+    const char *base = slash + 1;
+    if (!base[0] || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) return -1;
+
+    char parent[PATH_MAX];
+    size_t plen = (size_t)(slash - joined);
+    if (plen >= sizeof(parent)) return -1;
+    memcpy(parent, joined, plen);
+    parent[plen] = '\0';
+
+    /* Verify the deepest existing ancestor of parent stays inside ws_real BEFORE mkdir. */
+    char probe[PATH_MAX];
+    snprintf(probe, sizeof(probe), "%s", parent);
+    for (;;) {
+        struct stat pst;
+        if (lstat(probe, &pst) == 0) {
+            char anc_real[PATH_MAX];
+            if (!realpath(probe, anc_real) || !path_within_root(ws_real, anc_real)) {
+                return -1;
+            }
+            break;
+        }
+        char *pslash = strrchr(probe, '/');
+        if (!pslash || pslash == probe) return -1;
+        *pslash = '\0';
+    }
+
+    if (fs_mkdir_p(parent) != 0) return -1;
+    char parent_real[PATH_MAX];
+    if (!realpath(parent, parent_real)) return -1;
+    if (!path_within_root(ws_real, parent_real)) return -1;
+
+    n = snprintf(out, out_cap, "%s/%s", parent_real, base);
+    if (n <= 0 || (size_t)n >= out_cap) return -1;
+
+    struct stat lst;
+    if (lstat(out, &lst) == 0 && (S_ISLNK(lst.st_mode) || S_ISDIR(lst.st_mode))) {
+        return -1;
+    }
+    return 0;
+}
+
+static cJSON *build_read_file_parameters(void) {
+    cJSON *params = cJSON_CreateObject();
+    if (!params) return NULL;
+    cJSON_AddStringToObject(params, "type", "object");
+    cJSON *props = cJSON_AddObjectToObject(params, "properties");
+    cJSON *path = cJSON_AddObjectToObject(props, "path");
+    cJSON_AddStringToObject(path, "type", "string");
+    cJSON_AddStringToObject(path, "description", "Relative path inside the workspace (e.g. USER.md, memory/MEMORY.md)");
+    cJSON *req = cJSON_AddArrayToObject(params, "required");
+    cJSON_AddItemToArray(req, cJSON_CreateString("path"));
+    cJSON_AddFalseToObject(params, "additionalProperties");
+    return params;
+}
+
+static char *execute_read_file_tool(void *ctx, const char *args_json, int *is_error,
+                                    const _Atomic int *cancel) {
+    (void)cancel;
+    const char *workspace = (const char *)ctx;
+    cJSON *args = (args_json && args_json[0]) ? cJSON_Parse(args_json) : cJSON_CreateObject();
+    if (!args) {
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("invalid tool arguments JSON");
+    }
+    cJSON *path_j = cJSON_GetObjectItemCaseSensitive(args, "path");
+    if (!cJSON_IsString(path_j) || !path_j->valuestring || !path_j->valuestring[0]) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("read_file requires a non-empty string 'path'");
+    }
+    char resolved[PATH_MAX];
+    if (resolve_workspace_path(workspace, path_j->valuestring, 0, resolved, sizeof(resolved)) != 0) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("path not found or outside workspace");
+    }
+    struct stat st;
+    if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("path is not a regular file");
+    }
+    FILE *f = fopen(resolved, "rb");
+    if (!f) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("cannot open file");
+    }
+    char *buf = (char *)malloc(FS_TOOL_MAX_READ_BYTES + 2);
+    if (!buf) {
+        fclose(f);
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("out of memory");
+    }
+    size_t n = fread(buf, 1, FS_TOOL_MAX_READ_BYTES + 1, f);
+    fclose(f);
+    int truncated = 0;
+    if (n > FS_TOOL_MAX_READ_BYTES) {
+        n = FS_TOOL_MAX_READ_BYTES;
+        truncated = 1;
+        if (n > 0 && (((unsigned char)buf[n]) & 0xC0) == 0x80) {
+            while (n > 0 && (((unsigned char)buf[n - 1]) & 0xC0) == 0x80) n--;
+            if (n > 0) n--;
+        }
+    }
+    buf[n] = '\0';
+
+    cJSON *obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(obj, "path", path_j->valuestring);
+    cJSON_AddStringToObject(obj, "content", buf);
+    cJSON_AddBoolToObject(obj, "truncated", truncated);
+    char *out = cJSON_PrintUnformatted(obj);
+    cJSON_Delete(obj);
+    free(buf);
+    cJSON_Delete(args);
+    set_error_flag(is_error, 0);
+    return out ? out : tools_make_error_json("out of memory");
+}
+
+static cJSON *build_write_file_parameters(void) {
+    cJSON *params = cJSON_CreateObject();
+    if (!params) return NULL;
+    cJSON_AddStringToObject(params, "type", "object");
+    cJSON *props = cJSON_AddObjectToObject(params, "properties");
+    cJSON *path = cJSON_AddObjectToObject(props, "path");
+    cJSON_AddStringToObject(path, "type", "string");
+    cJSON_AddStringToObject(path, "description", "Relative path inside the workspace (e.g. USER.md, memory/MEMORY.md)");
+    cJSON *content = cJSON_AddObjectToObject(props, "content");
+    cJSON_AddStringToObject(content, "type", "string");
+    cJSON_AddStringToObject(content, "description", "UTF-8 text content to write");
+    cJSON *append = cJSON_AddObjectToObject(props, "append");
+    cJSON_AddStringToObject(append, "type", "boolean");
+    cJSON_AddStringToObject(append, "description", "Append instead of overwriting (default false)");
+    cJSON *req = cJSON_AddArrayToObject(params, "required");
+    cJSON_AddItemToArray(req, cJSON_CreateString("path"));
+    cJSON_AddItemToArray(req, cJSON_CreateString("content"));
+    cJSON_AddFalseToObject(params, "additionalProperties");
+    return params;
+}
+
+static char *execute_write_file_tool(void *ctx, const char *args_json, int *is_error,
+                                     const _Atomic int *cancel) {
+    (void)cancel;
+    const char *workspace = (const char *)ctx;
+    cJSON *args = (args_json && args_json[0]) ? cJSON_Parse(args_json) : cJSON_CreateObject();
+    if (!args) {
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("invalid tool arguments JSON");
+    }
+    cJSON *path_j = cJSON_GetObjectItemCaseSensitive(args, "path");
+    cJSON *content_j = cJSON_GetObjectItemCaseSensitive(args, "content");
+    cJSON *append_j = cJSON_GetObjectItemCaseSensitive(args, "append");
+    if (!cJSON_IsString(path_j) || !path_j->valuestring || !path_j->valuestring[0] ||
+        !cJSON_IsString(content_j) || !content_j->valuestring) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("write_file requires string 'path' and 'content'");
+    }
+    size_t clen = strlen(content_j->valuestring);
+    if (clen > FS_TOOL_MAX_WRITE_BYTES) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("content exceeds max size (%d bytes)", FS_TOOL_MAX_WRITE_BYTES);
+    }
+    char resolved[PATH_MAX];
+    if (resolve_workspace_path(workspace, path_j->valuestring, 1, resolved, sizeof(resolved)) != 0) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("invalid path or outside workspace");
+    }
+    int do_append = cJSON_IsBool(append_j) && cJSON_IsTrue(append_j);
+    int wrc = 0;
+    if (do_append) {
+        FILE *f = fopen(resolved, "ab");
+        if (!f) {
+            wrc = -1;
+        } else {
+            if (clen > 0 && fwrite(content_j->valuestring, 1, clen, f) != clen) wrc = -1;
+            if (fclose(f) != 0) wrc = -1;
+        }
+    } else {
+        char tmp[PATH_MAX + 48];
+        unsigned long seq = atomic_fetch_add_explicit(&s_write_tmp_seq, 1, memory_order_relaxed) + 1;
+        snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%lu", resolved, (long)getpid(), seq);
+        FILE *f = fopen(tmp, "wb");
+        if (!f) {
+            wrc = -1;
+        } else {
+            if (clen > 0 && fwrite(content_j->valuestring, 1, clen, f) != clen) wrc = -1;
+            if (fclose(f) != 0) wrc = -1;
+            if (wrc == 0 && rename(tmp, resolved) != 0) wrc = -1;
+            if (wrc != 0) unlink(tmp);
+        }
+    }
+    if (wrc != 0) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("failed to write file");
+    }
+    cJSON *obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(obj, "path", path_j->valuestring);
+    cJSON_AddNumberToObject(obj, "bytes", (double)clen);
+    char *out = cJSON_PrintUnformatted(obj);
+    cJSON_Delete(obj);
+    cJSON_Delete(args);
+    set_error_flag(is_error, 0);
+    return out ? out : tools_make_error_json("out of memory");
+}
+
+static int register_builtin_fs_tools(struct tool_registry *reg, const struct claw_config *cfg) {
+    char *ws1 = strdup(cfg->workspace);
+    char *ws2 = strdup(cfg->workspace);
+    cJSON *rp = build_read_file_parameters();
+    cJSON *wp = build_write_file_parameters();
+    if (!ws1 || !ws2 || !rp || !wp) {
+        free(ws1);
+        free(ws2);
+        cJSON_Delete(rp);
+        cJSON_Delete(wp);
+        return -1;
+    }
+    struct tool_def rdef = {
+        .name = "read_file",
+        .description = "Read a UTF-8 text file inside the workspace (up to 16 KB).",
+        .parameters = rp,
+        .execute = execute_read_file_tool,
+        .ctx = ws1,
+        .destroy_ctx = free,
+    };
+    if (tools_register(reg, &rdef) != 0) {
+        free(ws1);
+        free(ws2);
+        cJSON_Delete(rp);
+        cJSON_Delete(wp);
+        return -1;
+    }
+    struct tool_def wdef = {
+        .name = "write_file",
+        .description = "Write or append UTF-8 text to a file inside the workspace (e.g. USER.md, memory/MEMORY.md).",
+        .parameters = wp,
+        .execute = execute_write_file_tool,
+        .ctx = ws2,
+        .destroy_ctx = free,
+    };
+    if (tools_register(reg, &wdef) != 0) {
+        free(ws2);
+        cJSON_Delete(wp);
+        return -1;
+    }
+    return 0;
+}
+
 struct tool_registry *tools_load(const struct claw_config *cfg) {
     if (!cfg) return NULL;
     struct tool_registry *reg = tools_registry_create();
@@ -198,6 +514,10 @@ struct tool_registry *tools_load(const struct claw_config *cfg) {
             tools_destroy(reg);
             return NULL;
         }
+    }
+    if (register_builtin_fs_tools(reg, cfg) != 0) {
+        tools_destroy(reg);
+        return NULL;
     }
     char dirpath[1300];
     snprintf(dirpath, sizeof(dirpath), "%s/tools", cfg->workspace);

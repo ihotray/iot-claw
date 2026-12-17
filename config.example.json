@@ -12,7 +12,21 @@
     "enabled": true,
     "timeout_sec": 15,
     "max_output_bytes": 65536,
-    "cwd": ""
+    "cwd": "",
+    "deny_patterns": [
+      "rm -rf",
+      "rm -fr",
+      "mkfs",
+      "dd if=",
+      "/dev/sd",
+      "/dev/nvme",
+      "/dev/mmcblk",
+      "shutdown",
+      "reboot",
+      "poweroff",
+      "halt",
+      ":(){ :|:& };:"
+    ]
   },
   "tui": {
     "enabled": true,

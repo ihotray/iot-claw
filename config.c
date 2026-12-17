@@ -58,6 +58,15 @@ void config_defaults(struct claw_config *cfg) {
     cfg->shell.enabled = 1;
     cfg->shell.timeout_sec = 15;
     cfg->shell.max_output_bytes = 65536;
+    static const char *const default_deny[] = {
+        "rm -rf", "rm -fr", "mkfs", "dd if=",
+        "/dev/sd", "/dev/nvme", "/dev/mmcblk",
+        "shutdown", "reboot", "poweroff", "halt", ":(){ :|:& };:",
+    };
+    cfg->shell.deny_pattern_count = sizeof(default_deny) / sizeof(default_deny[0]);
+    for (size_t i = 0; i < cfg->shell.deny_pattern_count; i++) {
+        snprintf(cfg->shell.deny_patterns[i], SHELL_DENY_PATTERN_MAX, "%s", default_deny[i]);
+    }
 
     cfg->mqtt.enabled = 0;
     snprintf(cfg->mqtt.client_id, sizeof(cfg->mqtt.client_id), "%s", "iot-claw");
@@ -209,6 +218,31 @@ static int parse_shell(cJSON *root, struct shell_config *shell, char *err, size_
     if (parse_int_field(sh, "timeout_sec", &shell->timeout_sec, err, errlen) != 0) return -1;
     if (parse_size_field(sh, "max_output_bytes", &shell->max_output_bytes, err, errlen) != 0) return -1;
     if (parse_string_field(sh, "cwd", shell->cwd, sizeof(shell->cwd), err, errlen) != 0) return -1;
+    cJSON *dp = cJSON_GetObjectItemCaseSensitive(sh, "deny_patterns");
+    if (dp) {
+        if (!cJSON_IsArray(dp)) {
+            set_err(err, errlen, "config field 'shell.deny_patterns' must be an array");
+            return -1;
+        }
+        shell->deny_pattern_count = 0;
+        const cJSON *item = NULL;
+        cJSON_ArrayForEach(item, dp) {
+            if (!cJSON_IsString(item) || !item->valuestring || !item->valuestring[0]) {
+                set_err(err, errlen, "config field 'shell.deny_patterns' items must be non-empty strings");
+                return -1;
+            }
+            if (strlen(item->valuestring) >= SHELL_DENY_PATTERN_MAX) {
+                set_err(err, errlen, "config field 'shell.deny_patterns' item is too long");
+                return -1;
+            }
+            if (shell->deny_pattern_count >= SHELL_MAX_DENY_PATTERNS) {
+                set_err(err, errlen, "config field 'shell.deny_patterns' has too many entries");
+                return -1;
+            }
+            snprintf(shell->deny_patterns[shell->deny_pattern_count++],
+                     SHELL_DENY_PATTERN_MAX, "%s", item->valuestring);
+        }
+    }
     return 0;
 }
 

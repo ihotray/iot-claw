@@ -49,6 +49,8 @@ struct wecom_channel {
     char inbound_req_id[128];
     char inbound_chat_id[256];
     unsigned int inbound_chat_type;
+    char last_chat_id[256];
+    unsigned int last_chat_type;
 
     /* Bound active turn context */
     char task_req_id[128];
@@ -335,12 +337,19 @@ static void handle_msg_callback(struct wecom_channel *w, const char *req_id, con
                                  : 1U;
 
     char *text = extract_incoming_text(body);
-    if (!text) return;
+    if (!text) {
+        char sid[32];
+        generate_id(w, "unsup", sid, sizeof(sid));
+        (void)send_stream_frame(w, req_id, sid, 1, "暂不支持该消息类型，请发送文字消息。");
+        return;
+    }
     MG_DEBUG(("wecom: recv req_id=%s chat=%s len=%zu", req_id, chat_id, strlen(text)));
 
     snprintf(w->inbound_req_id, sizeof(w->inbound_req_id), "%s", req_id);
     snprintf(w->inbound_chat_id, sizeof(w->inbound_chat_id), "%s", chat_id);
     w->inbound_chat_type = chat_type;
+    snprintf(w->last_chat_id, sizeof(w->last_chat_id), "%s", chat_id);
+    w->last_chat_type = chat_type;
 
     channel_set_inbound(&w->ch, chat_id);
     if (w->ch.cb.on_message) {
@@ -717,8 +726,12 @@ static int wecom_send(struct channel *ch, const char *text, int is_error) {
         return rc;
     }
 
-    const char *chat_id = w->task_chat_id[0] ? w->task_chat_id : w->inbound_chat_id;
-    unsigned int chat_type = w->task_chat_id[0] ? w->task_chat_type : w->inbound_chat_type;
+    const char *chat_id = w->task_chat_id[0]
+                              ? w->task_chat_id
+                              : (w->inbound_chat_id[0] ? w->inbound_chat_id : w->last_chat_id);
+    unsigned int chat_type = w->task_chat_id[0]
+                                 ? w->task_chat_type
+                                 : (w->inbound_chat_id[0] ? w->inbound_chat_type : w->last_chat_type);
     if (chat_id && chat_id[0]) {
         if (!w->ch.in_inbound && w->task_chat_id[0]) {
             w->task_stream_finished = 1;

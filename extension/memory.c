@@ -740,3 +740,38 @@ int memory_apply_compaction(struct memory *mem, int split_idx, const char *summa
     }
     return 0;
 }
+
+int memory_emergency_drop(struct memory *mem) {
+    if (!mem || !mem->history) return 0;
+    int n = cJSON_GetArraySize(mem->history);
+    if (n <= 0) return 0;
+
+    int target = n / 2;
+    if (target < 1) target = 1;
+    int drop_idx = -1;
+    for (int i = target; i < n; i++) {
+        if (role_is(cJSON_GetArrayItem(mem->history, i), "user")) {
+            drop_idx = i;
+            break;
+        }
+    }
+    if (drop_idx < 0) {
+        for (int i = target - 1; i >= 1; i--) {
+            if (role_is(cJSON_GetArrayItem(mem->history, i), "user")) {
+                drop_idx = i;
+                break;
+            }
+        }
+    }
+    if (drop_idx < 0) {
+        /* Single oversized turn in history: clear all prior history so current turn can retry. */
+        drop_idx = n;
+    }
+    for (int i = 0; i < drop_idx; i++) {
+        cJSON_DeleteItemFromArray(mem->history, 0);
+    }
+    if (memory_compact(mem) != 0) {
+        fprintf(stderr, "memory: failed to persist emergency drop to %s\n", mem->path);
+    }
+    return 1;
+}

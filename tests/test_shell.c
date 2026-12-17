@@ -24,7 +24,7 @@ static int contains_len(const char *buf, size_t len, const char *needle) {
 
 static void test_basic_and_failure(void) {
     struct shell_result res = {0};
-    struct shell_options opts = {"/tmp", 5, 65536, NULL};
+    struct shell_options opts = {"/tmp", 5, 65536, NULL, NULL, 0};
     TEST_ASSERT(shell_exec("printf hello", &opts, &res) == 0);
     TEST_ASSERT(res.exit_code == 0);
     TEST_ASSERT(res.stdout_len == 5);
@@ -54,7 +54,7 @@ static void test_basic_and_failure(void) {
 }
 
 static void test_timeout_kills_group(void) {
-    struct shell_options opts = {"/tmp", 1, 65536, NULL};
+    struct shell_options opts = {"/tmp", 1, 65536, NULL, NULL, 0};
     struct shell_result res = {0};
     double start = now_sec();
     TEST_ASSERT(shell_exec("echo $$; sleep 5", &opts, &res) == 0);
@@ -77,7 +77,7 @@ static void test_timeout_kills_group(void) {
 }
 
 static void test_timeout_kills_descendants(void) {
-    struct shell_options opts = {"/tmp", 1, 65536, NULL};
+    struct shell_options opts = {"/tmp", 1, 65536, NULL, NULL, 0};
     struct shell_result res = {0};
     double start = now_sec();
     TEST_ASSERT(shell_exec("sleep 30 & echo $!; wait", &opts, &res) == 0);
@@ -100,7 +100,7 @@ static void test_timeout_kills_descendants(void) {
 }
 
 static void test_continuous_output_timeout(void) {
-    struct shell_options opts = {"/tmp", 1, 65536, NULL};
+    struct shell_options opts = {"/tmp", 1, 65536, NULL, NULL, 0};
     struct shell_result res = {0};
     double start = now_sec();
     TEST_ASSERT(shell_exec("yes & yes & yes & wait", &opts, &res) == 0);
@@ -122,7 +122,7 @@ static void test_cancellation(void) {
     atomic_store_explicit(&s_cancel_flag, 0, memory_order_relaxed);
     pthread_t tid;
     TEST_ASSERT(pthread_create(&tid, NULL, cancel_after_delay, NULL) == 0);
-    struct shell_options opts = {"/tmp", 5, 65536, &s_cancel_flag};
+    struct shell_options opts = {"/tmp", 5, 65536, &s_cancel_flag, NULL, 0};
     struct shell_result res = {0};
     double start = now_sec();
     TEST_ASSERT(shell_exec("sleep 5", &opts, &res) == -1);
@@ -134,7 +134,7 @@ static void test_cancellation(void) {
 }
 
 static void test_truncation(void) {
-    struct shell_options opts = {"/tmp", 2, 16, NULL};
+    struct shell_options opts = {"/tmp", 2, 16, NULL, NULL, 0};
     struct shell_result res = {0};
     TEST_ASSERT(shell_exec("printf 'abcdefghijklmnopqrstuvwxyz'", &opts, &res) == 0);
     TEST_ASSERT(res.exit_code == 0);
@@ -148,7 +148,7 @@ static void test_env_isolation(void) {
     TEST_ASSERT(setenv("IOT_CLAW_API_KEY", "sk-secret-value", 1) == 0);
     TEST_ASSERT(setenv("MY_TOKEN", "tok", 1) == 0);
     TEST_ASSERT(setenv("SOME_SECRET", "hidden", 1) == 0);
-    struct shell_options opts = {"/tmp", 5, 65536, NULL};
+    struct shell_options opts = {"/tmp", 5, 65536, NULL, NULL, 0};
     struct shell_result res = {0};
     TEST_ASSERT(shell_exec("env", &opts, &res) == 0);
     TEST_ASSERT(res.exit_code == 0);
@@ -163,7 +163,7 @@ static void test_env_isolation(void) {
 }
 
 static void test_setup_errors(void) {
-    struct shell_options opts = {"/tmp", 5, 65536, NULL};
+    struct shell_options opts = {"/tmp", 5, 65536, NULL, NULL, 0};
     struct shell_result res = {0};
     TEST_ASSERT(shell_exec("", &opts, &res) == -1);
     TEST_ASSERT(res.error != NULL && res.error[0] != '\0');
@@ -176,6 +176,24 @@ static void test_setup_errors(void) {
     shell_result_free(&res);
 }
 
+static void test_deny_patterns(void) {
+    const char *patterns[] = {"rm -rf", "iptables -F", "passwd"};
+    struct shell_options opts = {"/tmp", 5, 65536, NULL, patterns, 3};
+    struct shell_result res = {0};
+
+    TEST_ASSERT(shell_exec("rm -rf /tmp/nonexistent-test-dir", &opts, &res) == -1);
+    TEST_ASSERT(res.error != NULL && strstr(res.error, "safety policy") != NULL);
+    shell_result_free(&res);
+
+    TEST_ASSERT(shell_exec("sudo IPTABLES -f", &opts, &res) == -1);
+    TEST_ASSERT(res.error != NULL && strstr(res.error, "safety policy") != NULL);
+    shell_result_free(&res);
+
+    TEST_ASSERT(shell_exec("printf safe", &opts, &res) == 0);
+    TEST_ASSERT(res.exit_code == 0 && strcmp(res.stdout_buf, "safe") == 0);
+    shell_result_free(&res);
+}
+
 int main(void) {
     test_basic_and_failure();
     test_timeout_kills_group();
@@ -185,6 +203,7 @@ int main(void) {
     test_truncation();
     test_env_isolation();
     test_setup_errors();
+    test_deny_patterns();
     printf("test_shell: OK\n");
     return 0;
 }

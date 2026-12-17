@@ -1,3 +1,4 @@
+#include "extension/cron.h"
 #include "extension/tools.h"
 #include "tests/test_util.h"
 #include "utils/fs_util.h"
@@ -72,8 +73,10 @@ static void test_list_text(void) {
     TEST_ASSERT(reg != NULL);
     text = tools_format_list(reg);
     TEST_ASSERT(text != NULL);
-    TEST_ASSERT(strstr(text, "Tools (2):\n") != NULL);
+    TEST_ASSERT(strstr(text, "Tools (4):\n") != NULL);
     TEST_ASSERT(strstr(text, "- shell:") != NULL);
+    TEST_ASSERT(strstr(text, "- read_file:") != NULL);
+    TEST_ASSERT(strstr(text, "- write_file:") != NULL);
     TEST_ASSERT(strstr(text, "- text_stats: Count words and characters") != NULL);
 
     cfg.shell.enabled = 0;
@@ -81,7 +84,7 @@ static void test_list_text(void) {
     TEST_ASSERT(reg2 != NULL);
     char *text2 = tools_format_list(reg2);
     TEST_ASSERT(text2 != NULL);
-    TEST_ASSERT(strstr(text2, "Tools (1):\n") != NULL);
+    TEST_ASSERT(strstr(text2, "Tools (3):\n") != NULL);
     TEST_ASSERT(strstr(text2, "text_stats") != NULL);
     TEST_ASSERT(strstr(text2, "- shell:") == NULL);
     free(text2);
@@ -99,14 +102,16 @@ static void test_registry_and_schema(void) {
     setup_cfg(&cfg, ws);
     struct tool_registry *reg = tools_load(&cfg);
     TEST_ASSERT(reg != NULL);
-    TEST_ASSERT(tools_count(reg) == 2);
+    TEST_ASSERT(tools_count(reg) == 4);
     TEST_ASSERT(tools_has(reg, "shell") == 1);
+    TEST_ASSERT(tools_has(reg, "read_file") == 1);
+    TEST_ASSERT(tools_has(reg, "write_file") == 1);
     TEST_ASSERT(tools_has(reg, "text_stats") == 1);
     TEST_ASSERT(tools_has(reg, "missing") == 0);
 
     cJSON *schema = tools_openai_schema(reg);
     TEST_ASSERT(cJSON_IsArray(schema));
-    TEST_ASSERT(cJSON_GetArraySize(schema) == 2);
+    TEST_ASSERT(cJSON_GetArraySize(schema) == 4);
     cJSON *shell = find_function(schema, "shell");
     TEST_ASSERT(shell != NULL);
     cJSON *sh_params = cJSON_GetObjectItemCaseSensitive(shell, "parameters");
@@ -127,7 +132,7 @@ static void test_registry_and_schema(void) {
     struct tool_registry *reg2 = tools_load(&cfg);
     TEST_ASSERT(reg2 != NULL);
     TEST_ASSERT(tools_has(reg2, "shell") == 0);
-    TEST_ASSERT(tools_count(reg2) == 1);
+    TEST_ASSERT(tools_count(reg2) == 3);
     cJSON *schema2 = tools_openai_schema(reg2);
     TEST_ASSERT(find_function(schema2, "shell") == NULL);
     TEST_ASSERT(find_function(schema2, "text_stats") != NULL);
@@ -160,7 +165,7 @@ static void test_invalid_and_duplicate_lua_skipped(void) {
     setup_cfg(&cfg, ws);
     struct tool_registry *reg = tools_load(&cfg);
     TEST_ASSERT(reg != NULL);
-    TEST_ASSERT(tools_count(reg) == 2);
+    TEST_ASSERT(tools_count(reg) == 4);
     TEST_ASSERT(tools_has(reg, "text_stats") == 1);
     TEST_ASSERT(tools_has(reg, "broken") == 0);
     TEST_ASSERT(tools_has(reg, "nohandler") == 0);
@@ -441,6 +446,77 @@ static void test_deep_nested_args_and_bytecode_rejected(void) {
     test_remove_tree(ws);
 }
 
+static void test_fs_tools_and_sandbox(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    cfg.shell.enabled = 0;
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+
+    int err = 1;
+    char *r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"memory/MEMORY.md\",\"content\":\"hello world\"}", &err);
+    TEST_ASSERT(r != NULL && err == 0 && strstr(r, "\"bytes\":11") != NULL);
+    free(r);
+
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"memory/MEMORY.md\",\"content\":\"!\",\"append\":true}", &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    free(r);
+
+    r = tools_execute_blocking(reg, "read_file", "{\"path\":\"memory/MEMORY.md\"}", &err);
+    TEST_ASSERT(r != NULL && err == 0 && strstr(r, "hello world!") != NULL);
+    free(r);
+
+    r = tools_execute_blocking(reg, "read_file", "{\"path\":\"memory\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+
+    r = tools_execute_blocking(reg, "read_file", "{\"path\":\"../etc/passwd\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    r = tools_execute_blocking(reg, "write_file", "{\"path\":\"/tmp/escape.txt\",\"content\":\"x\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+
+    tools_destroy(reg);
+    test_remove_tree(ws);
+}
+
+static void test_cron_store_and_tool(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct tool_registry *reg = tools_registry_create();
+    struct cron_store *store = cron_store_create(ws);
+    TEST_ASSERT(reg != NULL && store != NULL);
+    TEST_ASSERT(cron_register_tool(reg, store) == 0);
+
+    int err = 1;
+    char *r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"name\":\"ping\",\"prompt\":\"check temp\",\"at_sec\":1,\"channel\":\"tui\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 0 && strstr(r, "job_1") != NULL);
+    free(r);
+
+    r = tools_execute_blocking(reg, "cron", "{\"action\":\"list\"}", &err);
+    TEST_ASSERT(r != NULL && err == 0 && strstr(r, "check temp") != NULL);
+    free(r);
+
+    struct cron_due_job due;
+    size_t cursor = 0;
+    TEST_ASSERT(cron_store_peek_due(store, time(NULL) + 5, &cursor, &due) == 1);
+    TEST_ASSERT(strcmp(due.id, "job_1") == 0);
+    TEST_ASSERT(cron_store_mark_dispatched(store, due.id, time(NULL) + 5) == 0);
+    cursor = 0;
+    TEST_ASSERT(cron_store_peek_due(store, time(NULL) + 10, &cursor, &due) == 0);
+
+    tools_destroy(reg);
+    cron_store_destroy(store);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_list_text();
     test_registry_and_schema();
@@ -450,6 +526,8 @@ int main(void) {
     test_hostile_lua_limits();
     test_custom_c_tool_registration();
     test_deep_nested_args_and_bytecode_rejected();
+    test_fs_tools_and_sandbox();
+    test_cron_store_and_tool();
     printf("test_tools: OK\n");
     return 0;
 }

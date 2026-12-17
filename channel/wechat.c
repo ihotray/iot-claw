@@ -246,8 +246,13 @@ static int valid_wechat_field(const char *s, size_t max_buf) {
     return 1;
 }
 
+static int wechat_send(struct channel *ch, const char *text, int is_error);
+
 static void handle_inbound_msg(struct wechat_channel *w, const cJSON *msg) {
     if (!cJSON_IsObject(msg) || w->stopped) return;
+    const cJSON *mtype_j = cJSON_GetObjectItemCaseSensitive(msg, "message_type");
+    if (json_int_or(mtype_j, 1) == WECHAT_MSG_TYPE_BOT) return;
+
     const cJSON *from = cJSON_GetObjectItemCaseSensitive(msg, "from_user_id");
     if (!cJSON_IsString(from) || !from->valuestring || !from->valuestring[0]) return;
     if (!valid_wechat_field(from->valuestring, sizeof(w->inbound_user_id))) {
@@ -256,17 +261,27 @@ static void handle_inbound_msg(struct wechat_channel *w, const cJSON *msg) {
     }
 
     char *text = extract_message_text(msg);
-    if (!text) return;
-
     const cJSON *ct = cJSON_GetObjectItemCaseSensitive(msg, "context_token");
     w->inbound_context_token[0] = '\0';
     if (!cJSON_IsString(ct) || !valid_wechat_field(ct->valuestring, sizeof(w->inbound_context_token))) {
-        MG_ERROR(("wechat: message from %s has missing/invalid context_token; rejected", from->valuestring));
-        free(text);
+        if (text) {
+            MG_ERROR(("wechat: message from %s has missing/invalid context_token; rejected", from->valuestring));
+            free(text);
+        }
         return;
     }
     snprintf(w->inbound_user_id, sizeof(w->inbound_user_id), "%s", from->valuestring);
     snprintf(w->inbound_context_token, sizeof(w->inbound_context_token), "%s", ct->valuestring);
+
+    if (!text) {
+        const cJSON *items = cJSON_GetObjectItemCaseSensitive(msg, "item_list");
+        if (cJSON_IsArray(items) && cJSON_GetArraySize(items) > 0) {
+            channel_set_inbound(&w->ch, w->inbound_user_id);
+            (void)wechat_send(&w->ch, "暂不支持该消息类型，请发送文字消息。", 0);
+            channel_clear_inbound(&w->ch);
+        }
+        return;
+    }
     MG_DEBUG(("wechat: recv from=%s len=%zu", w->inbound_user_id, strlen(text)));
 
     channel_set_inbound(&w->ch, w->inbound_user_id);

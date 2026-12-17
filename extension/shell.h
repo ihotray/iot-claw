@@ -9,6 +9,8 @@ struct shell_options {
     int timeout_sec;
     size_t max_output_bytes;
     const _Atomic int *cancel;
+    const char *const *deny_patterns;
+    size_t deny_pattern_count;
 };
 
 struct shell_result {

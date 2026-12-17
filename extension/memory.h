@@ -17,5 +17,6 @@ int memory_compaction_split(const struct memory *mem, size_t max_history_bytes, 
 char *memory_format_prefix(const struct memory *mem, int count, size_t max_bytes);
 int memory_apply_compaction(struct memory *mem, int split_idx, const char *summary,
                             size_t max_summary_bytes);
+int memory_emergency_drop(struct memory *mem);
 
 #endif

@@ -10,6 +10,7 @@
 
 #define OPENAI_MAX_RESPONSE_BYTES (4 * 1024 * 1024)
 #define OPENAI_MAX_STREAM_TOOL_CALLS 64
+#define OPENAI_MAX_RETRIES 2
 
 struct provider_call;
 
@@ -36,6 +37,11 @@ struct provider_call {
     struct openai_provider *p;
     struct provider_call *next;
     struct mg_connection *conn;
+    struct mg_timer *retry_timer;
+    char *req_body;
+    size_t req_body_len;
+    char *req_headers;
+    int retries;
     provider_delta_fn on_delta;
     provider_done_fn done;
     void *userdata;
@@ -83,6 +89,22 @@ static int buf_append(char **buf, size_t *len, size_t *cap, const char *src, siz
 
 static void provider_call_free(struct provider_call *pc) {
     if (!pc) return;
+    if (pc->retry_timer && pc->p && pc->p->mgr) {
+        int found = 0;
+        for (struct mg_timer *t = pc->p->mgr->timers; t; t = t->next) {
+            if (t == pc->retry_timer) {
+                found = 1;
+                break;
+            }
+        }
+        if (found) {
+            mg_timer_free(&pc->p->mgr->timers, pc->retry_timer);
+            mg_free(pc->retry_timer);
+        }
+        pc->retry_timer = NULL;
+    }
+    free(pc->req_body);
+    free(pc->req_headers);
     free(pc->line_buf);
     free(pc->content_buf);
     for (size_t i = 0; i < pc->tool_call_cap; i++) {
@@ -377,11 +399,67 @@ static void unlink_call(struct openai_provider *p, struct provider_call *pc) {
     }
 }
 
+static int is_retryable_status(int status) {
+    return status == 429 || status == 502 || status == 503 || status == 504;
+}
+
+static void on_http_done(void *userdata, const struct http_response *resp);
+
+static int start_call_http(struct provider_call *pc) {
+    struct openai_provider *p = pc->p;
+    struct http_request hreq;
+    memset(&hreq, 0, sizeof(hreq));
+    hreq.method = "POST";
+    hreq.url = p->chat_url;
+    hreq.headers = pc->req_headers;
+    hreq.body = pc->req_body;
+    hreq.body_len = pc->req_body_len;
+    hreq.timeout_sec = p->timeout_sec;
+    hreq.max_response_bytes = OPENAI_MAX_RESPONSE_BYTES;
+    hreq.on_chunk = pc->on_delta ? on_http_chunk : NULL;
+    MG_DEBUG(("openai: POST %s model=%s stream=%d body_bytes=%zu attempt=%d",
+              p->chat_url, p->model, pc->on_delta ? 1 : 0, hreq.body_len, pc->retries + 1));
+
+    struct mg_connection *conn = NULL;
+    int rc = http_request_async_conn(p->mgr, &hreq, on_http_done, pc, &conn);
+    if (rc != 0) return -1;
+    pc->conn = conn;
+    return 0;
+}
+
+static void on_retry_timer(void *arg) {
+    struct provider_call *pc = (struct provider_call *)arg;
+    if (!pc || !pc->p) return;
+    if (pc->retry_timer) {
+        mg_timer_free(&pc->p->mgr->timers, pc->retry_timer);
+        mg_free(pc->retry_timer);
+        pc->retry_timer = NULL;
+    }
+    if (start_call_http(pc) != 0) {
+        struct provider_result res;
+        memset(&res, 0, sizeof(res));
+        res.error = strdup("failed to start HTTP retry");
+        unlink_call(pc->p, pc);
+        pc->done(pc->userdata, res);
+        provider_call_free(pc);
+    }
+}
+
 static void on_http_done(void *userdata, const struct http_response *resp) {
     struct provider_call *pc = (struct provider_call *)userdata;
     struct openai_provider *p = pc->p;
+    pc->conn = NULL;
     MG_DEBUG(("openai: response status=%d streamed=%d bytes=%zu",
               resp ? resp->status : 0, resp ? resp->streamed : 0, resp ? resp->body_len : 0));
+    if (resp && !resp->error && !resp->streamed &&
+        is_retryable_status(resp->status) && pc->retries < OPENAI_MAX_RETRIES) {
+        unsigned delay_ms = 500U << pc->retries;
+        pc->retries++;
+        MG_INFO(("openai: transient HTTP %d, retrying in %u ms (attempt %d/%d)",
+                 resp->status, delay_ms, pc->retries + 1, OPENAI_MAX_RETRIES + 1));
+        pc->retry_timer = mg_timer_add(p->mgr, delay_ms, MG_TIMER_ONCE, on_retry_timer, pc);
+        if (pc->retry_timer) return;
+    }
     struct provider_result res;
     memset(&res, 0, sizeof(res));
     if (!resp) {
@@ -401,7 +479,6 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
         }
     }
     unlink_call(p, pc);
-    pc->conn = NULL;
     pc->done(pc->userdata, res);
     provider_call_free(pc);
 }
@@ -442,32 +519,17 @@ static int openai_send_request(struct openai_provider *p, const cJSON *messages,
              on_delta ? "Accept: text/event-stream\r\n" : "",
              p->api_key ? p->api_key : "");
     pc->p = p;
+    pc->req_body = body;
+    pc->req_body_len = strlen(body);
+    pc->req_headers = headers;
     pc->on_delta = on_delta;
     pc->done = done;
     pc->userdata = userdata;
 
-    struct http_request hreq;
-    memset(&hreq, 0, sizeof(hreq));
-    hreq.method = "POST";
-    hreq.url = p->chat_url;
-    hreq.headers = headers;
-    hreq.body = body;
-    hreq.body_len = strlen(body);
-    hreq.timeout_sec = p->timeout_sec;
-    hreq.max_response_bytes = OPENAI_MAX_RESPONSE_BYTES;
-    hreq.on_chunk = on_delta ? on_http_chunk : NULL;
-    MG_DEBUG(("openai: POST %s model=%s stream=%d body_bytes=%zu",
-              p->chat_url, p->model, on_delta ? 1 : 0, hreq.body_len));
-
-    struct mg_connection *conn = NULL;
-    int rc = http_request_async_conn(p->mgr, &hreq, on_http_done, pc, &conn);
-    free(body);
-    free(headers);
-    if (rc != 0) {
+    if (start_call_http(pc) != 0) {
         provider_call_free(pc);
         return deliver_error(done, userdata, "failed to start HTTP request");
     }
-    pc->conn = conn;
     pc->next = p->calls;
     p->calls = pc;
     return 0;
@@ -489,8 +551,13 @@ static void openai_cancel_op(struct provider *base, void *userdata) {
     struct openai_provider *p = (struct openai_provider *)base->ctx;
     if (!p) return;
     for (struct provider_call *pc = p->calls; pc; pc = pc->next) {
-        if (pc->userdata == userdata && pc->conn) {
-            pc->conn->is_closing = 1;
+        if (pc->userdata == userdata) {
+            if (pc->conn) {
+                pc->conn->is_closing = 1;
+            } else if (pc->retry_timer) {
+                unlink_call(p, pc);
+                provider_call_free(pc);
+            }
             return;
         }
     }
@@ -499,6 +566,12 @@ static void openai_cancel_op(struct provider *base, void *userdata) {
 static void openai_destroy_op(struct provider *base) {
     struct openai_provider *p = (struct openai_provider *)base->ctx;
     if (!p) return;
+    while (p->calls) {
+        struct provider_call *pc = p->calls;
+        p->calls = pc->next;
+        if (pc->conn) pc->conn->is_closing = 1;
+        provider_call_free(pc);
+    }
     free(p->chat_url);
     free(p->api_key);
     free(p->model);

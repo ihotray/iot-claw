@@ -27,7 +27,7 @@ LDLIBS ?= -llua -lpthread -lm $(MBEDTLS_LIBS)
 
 BUILD_DIR := build
 
-LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c utils/mongoose.c utils/http_client.c provider/provider.c provider/openai.c extension/memory.c extension/skills.c extension/shell.c extension/lua_tool.c extension/tools.c extension/tool_worker.c
+LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c utils/mongoose.c utils/http_client.c provider/provider.c provider/openai.c extension/memory.c extension/skills.c extension/shell.c extension/lua_tool.c extension/tools.c extension/tool_worker.c extension/cron.c
 APP_SRCS = main.c claw.c agent.c channel/channel.c channel/tui.c channel/wechat.c channel/wecom.c channel/mqtt.c
 
 LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SRCS))

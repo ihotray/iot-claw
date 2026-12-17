@@ -21,6 +21,7 @@
 #define AGENT_MEMORY_MAX_BYTES (2L * 1024L)
 #define AGENT_COMPACT_INPUT_MAX_BYTES (32 * 1024)
 #define AGENT_MAX_INPUT_BYTES (32 * 1024)
+#define AGENT_MAX_TOOL_RESULT_BYTES (16 * 1024)
 #define AGENT_MAX_TOOL_CALLS_PER_RESPONSE 16
 #define AGENT_MAX_TOTAL_TOOL_CALLS 64
 #define AGENT_MAX_PEER_SESSIONS 16
@@ -77,6 +78,7 @@ struct agent_session {
     char *active_peer;
     int compact_split_idx;
     int manual_compact;
+    int emergency_retried;
 };
 
 struct turn_cb_ctx {
@@ -138,6 +140,7 @@ static void session_reset_turn(struct agent_session *s) {
     s->active_peer = NULL;
     s->compact_split_idx = 0;
     s->manual_compact = 0;
+    s->emergency_retried = 0;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->state = AGENT_IDLE;
@@ -170,13 +173,53 @@ static void cancel_current_tool(struct agent_session *s) {
     }
 }
 
+static int is_context_overflow_error(const char *err) {
+    if (!err || !err[0]) return 0;
+    static const char *const needles[] = {
+        "context_length", "maximum context", "too many tokens",
+        "token limit", "context window", "prompt is too long", NULL
+    };
+    for (size_t k = 0; needles[k]; k++) {
+        const char *needle = needles[k];
+        size_t nlen = strlen(needle);
+        for (const char *p = err; *p; p++) {
+            size_t i = 0;
+            while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+                i++;
+            }
+            if (i == nlen) return 1;
+        }
+    }
+    return 0;
+}
+
 static int append_tool_result(struct agent_session *s, const char *result) {
     if (!s->staged) return -1;
     cJSON *tool = cJSON_CreateObject();
     if (!tool) return -1;
     cJSON_AddStringToObject(tool, "role", "tool");
     cJSON_AddStringToObject(tool, "tool_call_id", s->current_call_id ? s->current_call_id : "");
-    cJSON_AddStringToObject(tool, "content", result ? result : "");
+    const char *text = result ? result : "";
+    size_t len = strlen(text);
+    if (len > AGENT_MAX_TOOL_RESULT_BYTES) {
+        static const char suffix[] = "\n...[truncated]";
+        size_t cut = AGENT_MAX_TOOL_RESULT_BYTES;
+        if (cut > 0 && (((unsigned char)text[cut]) & 0xC0) == 0x80) {
+            while (cut > 0 && (((unsigned char)text[cut - 1]) & 0xC0) == 0x80) cut--;
+            if (cut > 0) cut--;
+        }
+        char *clipped = (char *)malloc(cut + sizeof(suffix));
+        if (!clipped) {
+            cJSON_Delete(tool);
+            return -1;
+        }
+        memcpy(clipped, text, cut);
+        memcpy(clipped + cut, suffix, sizeof(suffix));
+        cJSON_AddStringToObject(tool, "content", clipped);
+        free(clipped);
+    } else {
+        cJSON_AddStringToObject(tool, "content", text);
+    }
     cJSON_AddItemToArray(s->staged, tool);
     return 0;
 }
@@ -337,6 +380,17 @@ static void on_llm_result(void *ud, struct provider_result result) {
         return;
     }
     if (result.error) {
+        if (!s->emergency_retried && !s->streamed_output &&
+            is_context_overflow_error(result.error) &&
+            memory_emergency_drop(s->mem) > 0) {
+            s->emergency_retried = 1;
+            MG_INFO(("agent: context overflow, dropped older history and retrying ch=%s peer=%s",
+                     session_ch_name(s), s->active_peer ? s->active_peer : "-"));
+            free(result.error);
+            cJSON_Delete(result.message);
+            start_request(s);
+            return;
+        }
         session_fail(s, result.error);
         free(result.error);
         cJSON_Delete(result.message);
@@ -1053,10 +1107,18 @@ void agent_session_cancel(struct agent_session *s) {
     s->active_peer = NULL;
     s->compact_split_idx = 0;
     s->manual_compact = 0;
+    s->emergency_retried = 0;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->exit_pending = 0;
     s->state = AGENT_IDLE;
+}
+
+int agent_session_trigger_prompt(struct agent_session *s, const char *peer, const char *prompt) {
+    if (!s || !prompt || !prompt[0] || s->state != AGENT_IDLE) return -1;
+    if (select_peer_memory(s, peer) != 0) return -1;
+    start_task(s, prompt, peer);
+    return 0;
 }
 
 void agent_session_destroy(struct agent_session *s) {

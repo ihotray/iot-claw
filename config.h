@@ -8,11 +8,16 @@ struct tui_config {
     char session[128];
 };
 
+#define SHELL_MAX_DENY_PATTERNS 32
+#define SHELL_DENY_PATTERN_MAX 64
+
 struct shell_config {
     int enabled;
     int timeout_sec;
     size_t max_output_bytes;
     char cwd[512];
+    char deny_patterns[SHELL_MAX_DENY_PATTERNS][SHELL_DENY_PATTERN_MAX];
+    size_t deny_pattern_count;
 };
 
 struct mqtt_config {

@@ -1,5 +1,6 @@
 #include "extension/shell.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -80,12 +81,36 @@ void shell_result_free(struct shell_result *res) {
     memset(res, 0, sizeof(*res));
 }
 
+static int contains_substr_ci(const char *s, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return 0;
+    for (const char *p = s; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
 int shell_exec(const char *command, const struct shell_options *opts, struct shell_result *res) {
     if (!res) return -1;
     memset(res, 0, sizeof(*res));
     if (!command || command[0] == '\0') {
         set_error(res, "empty command");
         return -1;
+    }
+
+    if (opts && opts->deny_patterns && opts->deny_pattern_count > 0) {
+        for (size_t i = 0; i < opts->deny_pattern_count; i++) {
+            const char *pat = opts->deny_patterns[i];
+            if (pat && pat[0] && contains_substr_ci(command, pat)) {
+                res->exit_code = -1;
+                set_error(res, "command blocked by safety policy");
+                return -1;
+            }
+        }
     }
 
     if (opts && opts->cancel && atomic_load_explicit(opts->cancel, memory_order_relaxed)) {

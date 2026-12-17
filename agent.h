@@ -38,5 +38,6 @@ struct agent_session *agent_session_create(struct agent_core *core, struct chann
                                            struct memory *mem, const char *session_key);
 void agent_session_destroy(struct agent_session *session);
 void agent_session_cancel(struct agent_session *session);
+int agent_session_trigger_prompt(struct agent_session *session, const char *peer, const char *prompt);
 
 #endif
