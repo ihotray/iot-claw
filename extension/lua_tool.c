@@ -10,6 +10,33 @@
 #include <lua.h>
 #include <lualib.h>
 
+#ifndef LUA_OK
+#define LUA_OK 0
+#endif
+
+static int to_absindex(lua_State *L, int idx) {
+    return (idx > 0 || idx <= LUA_REGISTRYINDEX) ? idx : (lua_gettop(L) + idx + 1);
+}
+
+static int lua_load_text_file(lua_State *L, const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        lua_pushfstring(L, "cannot open %s", path);
+        return LUA_ERRFILE;
+    }
+    int c = fgetc(f);
+    if (c == '#') {
+        while ((c = fgetc(f)) != EOF && c != '\n') {}
+        c = fgetc(f);
+    }
+    fclose(f);
+    if (c == (unsigned char)LUA_SIGNATURE[0]) {
+        lua_pushfstring(L, "%s: attempt to load a binary chunk (mode is 't')", path);
+        return LUA_ERRSYNTAX;
+    }
+    return luaL_loadfile(L, path);
+}
+
 #define LUA_INSTRUCTION_LIMIT 100000
 #define LUA_HOOK_STEP 1000
 #define LUA_CONVERT_MAX_DEPTH 32
@@ -86,10 +113,21 @@ static void lua_hook(lua_State *L, lua_Debug *ar) {
 }
 
 static void open_safe_libs(lua_State *L) {
-    int libs = LUA_GLIBK | LUA_MATHLIBK | LUA_STRLIBK | LUA_TABLIBK | LUA_UTF8LIBK;
-    luaL_openselectedlibs(L, libs, 0);
+    static const luaL_Reg safe_libs[] = {
+        {"", luaopen_base},
+        {LUA_TABLIBNAME, luaopen_table},
+        {LUA_STRLIBNAME, luaopen_string},
+        {LUA_MATHLIBNAME, luaopen_math},
+        {NULL, NULL},
+    };
+    for (const luaL_Reg *lib = safe_libs; lib->func; lib++) {
+        lua_pushcfunction(L, lib->func);
+        lua_pushstring(L, lib->name);
+        lua_call(L, 1, 0);
+    }
     static const char *blocked[] = {
-        "dofile", "loadfile", "load", "pcall", "xpcall", "coroutine", NULL
+        "dofile", "loadfile", "load", "loadstring", "pcall", "xpcall",
+        "coroutine", "setfenv", "getfenv", NULL
     };
     for (size_t i = 0; blocked[i]; i++) {
         lua_pushnil(L);
@@ -102,7 +140,7 @@ static struct lua_ctx *lua_ctx_create(void) {
     if (!ctx) return NULL;
     ctx->alloc.limit = LUA_MEMORY_LIMIT;
     ctx->alloc.owner = ctx;
-    ctx->L = lua_newstate(lua_limited_alloc, &ctx->alloc, 0);
+    ctx->L = lua_newstate(lua_limited_alloc, &ctx->alloc);
     if (!ctx->L) {
         free(ctx);
         return NULL;
@@ -172,7 +210,7 @@ static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
     if (depth > LUA_CONVERT_MAX_DEPTH || !nodes) return NULL;
     if (++(*nodes) > LUA_CONVERT_MAX_NODES) return NULL;
     if (!lua_checkstack(L, 4)) return NULL;
-    int absidx = lua_absindex(L, idx);
+    int absidx = to_absindex(L, idx);
     int type = lua_type(L, absidx);
     switch (type) {
         case LUA_TNIL:
@@ -250,7 +288,7 @@ static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
 }
 
 static char *get_lua_raw_field_string(lua_State *L, int table_idx, const char *field) {
-    int absidx = lua_absindex(L, table_idx);
+    int absidx = to_absindex(L, table_idx);
     lua_pushstring(L, field);
     lua_rawget(L, absidx);
     char *out = NULL;
@@ -296,7 +334,7 @@ static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error,
     lua_State *L = lctx->L;
     char *result = NULL;
 
-    if (luaL_loadfilex(L, tool->path, "t") != LUA_OK) {
+    if (lua_load_text_file(L, tool->path) != LUA_OK) {
         const char *msg = lua_tostring(L, -1);
         result = tools_make_error_json("lua load error: %s", msg ? msg : "unknown");
         set_error_flag(is_error, 1);
@@ -372,7 +410,7 @@ static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
     cJSON *parameters = NULL;
     struct lua_tool_ctx *tc = NULL;
 
-    if (luaL_loadfilex(L, path, "t") != LUA_OK) {
+    if (lua_load_text_file(L, path) != LUA_OK) {
         fprintf(stderr, "tools: failed to load %s: %s\n", path, lua_tostring(L, -1));
         goto done;
     }

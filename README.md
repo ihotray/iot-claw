@@ -162,7 +162,7 @@ sequenceDiagram
 需要：
 
 - C 编译器（GCC，gnu11）与 `make`
-- Lua 开发头文件和库（`-llua`，参考 iot-rpcd）
+- Lua 5.1 开发头文件和库（`lua5.1` / `-llua5.1`，Makefile 自动通过 `pkg-config` 检测，未安装时回退 `-I/usr/include/lua5.1 -llua5.1`）
 - mbedTLS 开发库（`mbedtls` / `mbedx509` / `mbedcrypto`，Makefile 自动调用 `pkg-config` 获取头文件与链接参数；未安装 pkg-config 时回退 `-lmbedtls -lmbedx509 -lmbedcrypto`）
 - `curl`（天气 skill 执行查询用）
 
@@ -283,7 +283,7 @@ return {
 }
 ```
 
-- 每次调用使用独立 `lua_State`，只开放安全标准库（base/table/string/math/utf8），不开放 `io`、`os`、`package`、`debug`、`coroutine`，并屏蔽 `pcall`、`xpcall`、`load`、`dofile`、`loadfile`，使指令上限错误无法被 Lua 捕获；同时限制 Lua 内存（8 MiB）、指令数（100000）和结果大小（1 MiB）防止死循环或资源耗尽。
+- 每次调用使用独立 `lua_State`（Lua 5.1），只开放安全标准库（base/table/string/math），不开放 `io`、`os`、`package`、`debug`、`coroutine`，并屏蔽 `pcall`、`xpcall`、`load`、`loadstring`、`dofile`、`loadfile`、`setfenv`、`getfenv`，使指令上限错误无法被 Lua 捕获；同时限制 Lua 内存（8 MiB）、指令数（100000）和结果大小（1 MiB）防止死循环或资源耗尽。
 - 语法错误、缺字段、重名脚本会被跳过并记录警告。
 - 示例文件见 `workspace/tools/text_stats.lua`。
 

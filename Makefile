@@ -4,7 +4,9 @@ DEBUG ?= 0
 LTO ?= 0
 MBEDTLS_CFLAGS ?= $(shell pkg-config --cflags mbedtls mbedx509 mbedcrypto 2>/dev/null)
 MBEDTLS_LIBS ?= $(shell pkg-config --libs mbedtls mbedx509 mbedcrypto 2>/dev/null || echo -lmbedtls -lmbedx509 -lmbedcrypto)
-CPPFLAGS ?= -I. -DMG_TLS=MG_TLS_MBED -DMG_MAX_RECV_SIZE=8388608 -DMG_ENABLE_POSIX_FS=0 -DMG_ENABLE_SSI=0 -DMG_ENABLE_DIRECTORY_LISTING=0 -D_GNU_SOURCE $(MBEDTLS_CFLAGS)
+LUA_CFLAGS ?= $(shell pkg-config --cflags lua5.1 2>/dev/null || pkg-config --cflags lua-5.1 2>/dev/null || echo -I/usr/include/lua5.1)
+LUA_LIBS ?= $(shell pkg-config --libs lua5.1 2>/dev/null || pkg-config --libs lua-5.1 2>/dev/null || echo -llua5.1)
+CPPFLAGS ?= -I. -DMG_TLS=MG_TLS_MBED -DMG_MAX_RECV_SIZE=8388608 -DMG_ENABLE_POSIX_FS=0 -DMG_ENABLE_SSI=0 -DMG_ENABLE_DIRECTORY_LISTING=0 -D_GNU_SOURCE $(MBEDTLS_CFLAGS) $(LUA_CFLAGS)
 
 SIZE_CFLAGS := -Os -ffunction-sections -fdata-sections -fvisibility=hidden
 SIZE_LDFLAGS := -Wl,--gc-sections
@@ -23,7 +25,7 @@ endif
 CFLAGS ?= -std=gnu11 $(OPT_CFLAGS) -Wall -Wextra -Werror
 VENDOR_CFLAGS := -std=gnu11 $(OPT_CFLAGS)
 LDFLAGS ?= $(SIZE_LDFLAGS) $(STRIP_LDFLAGS)
-LDLIBS ?= -llua -lpthread -lm $(MBEDTLS_LIBS)
+LDLIBS ?= $(LUA_LIBS) -lpthread -lm $(MBEDTLS_LIBS)
 
 BUILD_DIR := build
 
