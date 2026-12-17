@@ -1150,24 +1150,9 @@ struct agent_session *agent_session_create(struct agent_core *core, struct chann
 void agent_session_cancel(struct agent_session *s) {
     if (!s) return;
     s->turn_id++;
-    cancel_pending_llm(s);
     s->streamed_output = 0;
-    channel_unbind_turn(s->ch);
-    clear_pending_tools(s);
-    if (s->staged) {
-        cJSON_Delete(s->staged);
-        s->staged = NULL;
-    }
-    free(s->active_peer);
-    s->active_peer = NULL;
-    s->compact_split_idx = 0;
-    s->manual_compact = 0;
-    s->emergency_retried = 0;
-    s->is_cron_turn = 0;
-    s->tool_rounds = 0;
-    s->total_tool_calls = 0;
     s->exit_pending = 0;
-    s->state = AGENT_IDLE;
+    session_reset_turn(s);
 }
 
 int agent_session_trigger_prompt(struct agent_session *s, const char *peer, const char *prompt) {

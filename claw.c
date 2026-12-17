@@ -154,14 +154,12 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
     struct claw_option defaults;
     memset(&defaults, 0, sizeof(defaults));
     defaults.config_path = "./config.json";
-    defaults.debug_level = MG_LL_ERROR;
     const struct claw_option *o = opts ? opts : &defaults;
     const char *config_path = o->config_path ? o->config_path : "./config.json";
 
     s_signo = 0;
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
-    mg_log_set(o->debug_level);
 
     struct claw_private *p = (struct claw_private *)calloc(1, sizeof(*p));
     if (!p) return -1;
@@ -334,14 +332,12 @@ static int claw_wechat_login(const struct claw_option *opts) {
     struct claw_option defaults;
     memset(&defaults, 0, sizeof(defaults));
     defaults.config_path = "./config.json";
-    defaults.debug_level = MG_LL_ERROR;
     const struct claw_option *o = opts ? opts : &defaults;
     const char *config_path = o->config_path ? o->config_path : "./config.json";
 
     s_signo = 0;
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
-    mg_log_set(o->debug_level);
 
     struct claw_config cfg;
     config_defaults(&cfg);
