@@ -1,6 +1,8 @@
 #include "extension/cron.h"
 
+#include <ctype.h>
 #include <pthread.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,9 +22,141 @@ struct cron_job {
     char prompt[1024];
     char channel[32];
     char peer[128];
+    char cron_expr[64];
     int every_sec;
     time_t next_run;
 };
+
+static int parse_cron_field(const char *field, int min_v, int max_v, int is_dow, uint64_t *mask) {
+    if (!field || !field[0] || !mask) return -1;
+    uint64_t bits = 0;
+    const char *p = field;
+    for (;;) {
+        int lo = min_v;
+        int hi = max_v;
+        int step = 1;
+        if (*p == '*') {
+            p++;
+        } else {
+            if (!isdigit((unsigned char)*p)) return -1;
+            char *end = NULL;
+            long v1 = strtol(p, &end, 10);
+            if (end == p || v1 < min_v || v1 > (is_dow ? 7 : max_v)) return -1;
+            lo = (int)v1;
+            p = end;
+            if (*p == '-') {
+                p++;
+                if (!isdigit((unsigned char)*p)) return -1;
+                long v2 = strtol(p, &end, 10);
+                if (end == p || v2 < min_v || v2 > (is_dow ? 7 : max_v)) return -1;
+                hi = (int)v2;
+                p = end;
+                if (lo > hi) return -1;
+            } else {
+                hi = lo;
+            }
+        }
+        if (*p == '/') {
+            p++;
+            if (!isdigit((unsigned char)*p)) return -1;
+            char *end = NULL;
+            long st = strtol(p, &end, 10);
+            if (end == p || st < 1 || st > 60) return -1;
+            step = (int)st;
+            p = end;
+        }
+        for (int v = lo; v <= hi; v += step) {
+            int bit = (is_dow && v == 7) ? 0 : v;
+            if (bit < min_v || bit > max_v) return -1;
+            bits |= (1ULL << bit);
+        }
+        if (*p == ',') {
+            p++;
+            if (!*p) return -1;
+            continue;
+        }
+        if (*p != '\0') return -1;
+        break;
+    }
+    if (bits == 0) return -1;
+    *mask = bits;
+    return 0;
+}
+
+time_t cron_expr_next(const char *expr, time_t after) {
+    if (!expr || !expr[0]) return (time_t)-1;
+    char copy[64];
+    if (strlen(expr) >= sizeof(copy)) return (time_t)-1;
+    snprintf(copy, sizeof(copy), "%s", expr);
+
+    char *fields[5];
+    int nf = 0;
+    char *p = copy;
+    while (*p && nf < 5) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        fields[nf++] = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        if (*p) *p++ = '\0';
+    }
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (nf != 5 || *p != '\0') return (time_t)-1;
+
+    uint64_t m_min = 0, m_hour = 0, m_dom = 0, m_mon = 0, m_dow = 0;
+    if (parse_cron_field(fields[0], 0, 59, 0, &m_min) != 0 ||
+        parse_cron_field(fields[1], 0, 23, 0, &m_hour) != 0 ||
+        parse_cron_field(fields[2], 1, 31, 0, &m_dom) != 0 ||
+        parse_cron_field(fields[3], 1, 12, 0, &m_mon) != 0 ||
+        parse_cron_field(fields[4], 0, 6, 1, &m_dow) != 0) {
+        return (time_t)-1;
+    }
+
+    time_t t = ((after / 60) + 1) * 60;
+    time_t limit = after + (time_t)(4 * 366 * 86400);
+    while (t <= limit) {
+        struct tm tm_v;
+        if (!localtime_r(&t, &tm_v)) return (time_t)-1;
+        if (!(m_mon & (1ULL << (tm_v.tm_mon + 1)))) {
+            tm_v.tm_mon += 1;
+            tm_v.tm_mday = 1;
+            tm_v.tm_hour = 0;
+            tm_v.tm_min = 0;
+            tm_v.tm_sec = 0;
+            tm_v.tm_isdst = -1;
+            time_t nt = mktime(&tm_v);
+            if (nt <= t) t += 86400;
+            else t = nt;
+            continue;
+        }
+        if (!(m_dom & (1ULL << tm_v.tm_mday)) || !(m_dow & (1ULL << tm_v.tm_wday))) {
+            tm_v.tm_mday += 1;
+            tm_v.tm_hour = 0;
+            tm_v.tm_min = 0;
+            tm_v.tm_sec = 0;
+            tm_v.tm_isdst = -1;
+            time_t nt = mktime(&tm_v);
+            if (nt <= t) t += 86400;
+            else t = nt;
+            continue;
+        }
+        if (!(m_hour & (1ULL << tm_v.tm_hour))) {
+            tm_v.tm_hour += 1;
+            tm_v.tm_min = 0;
+            tm_v.tm_sec = 0;
+            tm_v.tm_isdst = -1;
+            time_t nt = mktime(&tm_v);
+            if (nt <= t) t += 3600;
+            else t = nt;
+            continue;
+        }
+        if (!(m_min & (1ULL << tm_v.tm_min))) {
+            t += 60;
+            continue;
+        }
+        return t;
+    }
+    return (time_t)-1;
+}
 
 struct cron_store {
     pthread_mutex_t mu;
@@ -45,6 +179,7 @@ static int save_jobs_locked(struct cron_store *s) {
         cJSON_AddStringToObject(obj, "prompt", s->jobs[i].prompt);
         if (s->jobs[i].channel[0]) cJSON_AddStringToObject(obj, "channel", s->jobs[i].channel);
         if (s->jobs[i].peer[0]) cJSON_AddStringToObject(obj, "peer", s->jobs[i].peer);
+        if (s->jobs[i].cron_expr[0]) cJSON_AddStringToObject(obj, "cron_expr", s->jobs[i].cron_expr);
         cJSON_AddNumberToObject(obj, "every_sec", s->jobs[i].every_sec);
         cJSON_AddNumberToObject(obj, "next_run", (double)s->jobs[i].next_run);
         cJSON_AddItemToArray(arr, obj);
@@ -107,6 +242,7 @@ static void load_jobs_locked(struct cron_store *s) {
         const cJSON *prompt = cJSON_GetObjectItemCaseSensitive(item, "prompt");
         const cJSON *ch = cJSON_GetObjectItemCaseSensitive(item, "channel");
         const cJSON *peer = cJSON_GetObjectItemCaseSensitive(item, "peer");
+        const cJSON *cexpr = cJSON_GetObjectItemCaseSensitive(item, "cron_expr");
         const cJSON *every = cJSON_GetObjectItemCaseSensitive(item, "every_sec");
         const cJSON *next_r = cJSON_GetObjectItemCaseSensitive(item, "next_run");
         if (!cJSON_IsString(id) || !id->valuestring || !id->valuestring[0] ||
@@ -126,8 +262,15 @@ static void load_jobs_locked(struct cron_store *s) {
         if (cJSON_IsString(peer) && peer->valuestring) {
             snprintf(j->peer, sizeof(j->peer), "%s", peer->valuestring);
         }
+        if (cJSON_IsString(cexpr) && cexpr->valuestring && cexpr->valuestring[0]) {
+            snprintf(j->cron_expr, sizeof(j->cron_expr), "%s", cexpr->valuestring);
+        }
         j->every_sec = cJSON_IsNumber(every) ? (int)cJSON_GetNumberValue(every) : 0;
         j->next_run = (time_t)cJSON_GetNumberValue(next_r);
+        if (j->cron_expr[0] && j->next_run < time(NULL) - 60) {
+            time_t recomputed = cron_expr_next(j->cron_expr, time(NULL));
+            if (recomputed != (time_t)-1) j->next_run = recomputed;
+        }
 
         if (strncmp(j->id, "job_", 4) == 0) {
             unsigned long seq = strtoul(j->id + 4, NULL, 10);
@@ -173,6 +316,7 @@ int cron_store_peek_due(struct cron_store *store, time_t now, size_t *cursor, st
             snprintf(out->prompt, sizeof(out->prompt), "%s", store->jobs[i].prompt);
             snprintf(out->channel, sizeof(out->channel), "%s", store->jobs[i].channel);
             snprintf(out->peer, sizeof(out->peer), "%s", store->jobs[i].peer);
+            snprintf(out->cron_expr, sizeof(out->cron_expr), "%s", store->jobs[i].cron_expr);
             out->every_sec = store->jobs[i].every_sec;
             if (cursor) *cursor = i + 1;
             found = 1;
@@ -190,7 +334,18 @@ int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t 
     pthread_mutex_lock(&store->mu);
     for (size_t i = 0; i < store->count; i++) {
         if (strcmp(store->jobs[i].id, id) != 0) continue;
-        if (store->jobs[i].every_sec > 0) {
+        if (store->jobs[i].cron_expr[0]) {
+            time_t next = cron_expr_next(store->jobs[i].cron_expr, now);
+            if (next == (time_t)-1) {
+                if (i + 1 < store->count) {
+                    memmove(&store->jobs[i], &store->jobs[i + 1],
+                            (store->count - i - 1) * sizeof(store->jobs[0]));
+                }
+                store->count--;
+            } else {
+                store->jobs[i].next_run = next;
+            }
+        } else if (store->jobs[i].every_sec > 0) {
             time_t next = store->jobs[i].next_run + store->jobs[i].every_sec;
             if (next <= now) next = now + store->jobs[i].every_sec;
             store->jobs[i].next_run = next;
@@ -239,6 +394,10 @@ static cJSON *build_cron_parameters(void) {
     cJSON_AddStringToObject(every_sec, "type", "integer");
     cJSON_AddStringToObject(every_sec, "description", "Run repeatedly every N seconds (>= 5)");
 
+    cJSON *cron_expr = cJSON_AddObjectToObject(props, "cron_expr");
+    cJSON_AddStringToObject(cron_expr, "type", "string");
+    cJSON_AddStringToObject(cron_expr, "description", "5-field cron expression in local time (e.g. '0 9 * * *')");
+
     cJSON *channel = cJSON_AddObjectToObject(props, "channel");
     cJSON_AddStringToObject(channel, "type", "string");
     cJSON_AddStringToObject(channel, "description", "Optional target channel name (wecom, wechat, mqtt, tui)");
@@ -278,6 +437,9 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
             cJSON_AddStringToObject(obj, "id", s->jobs[i].id);
             cJSON_AddStringToObject(obj, "name", s->jobs[i].name);
             cJSON_AddStringToObject(obj, "prompt", s->jobs[i].prompt);
+            if (s->jobs[i].channel[0]) cJSON_AddStringToObject(obj, "channel", s->jobs[i].channel);
+            if (s->jobs[i].peer[0]) cJSON_AddStringToObject(obj, "peer", s->jobs[i].peer);
+            if (s->jobs[i].cron_expr[0]) cJSON_AddStringToObject(obj, "cron_expr", s->jobs[i].cron_expr);
             cJSON_AddNumberToObject(obj, "every_sec", s->jobs[i].every_sec);
             cJSON_AddNumberToObject(obj, "next_run", (double)s->jobs[i].next_run);
             cJSON_AddItemToArray(arr, obj);
@@ -328,6 +490,7 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         const cJSON *prompt_j = cJSON_GetObjectItemCaseSensitive(args, "prompt");
         const cJSON *at_j = cJSON_GetObjectItemCaseSensitive(args, "at_sec");
         const cJSON *every_j = cJSON_GetObjectItemCaseSensitive(args, "every_sec");
+        const cJSON *cexpr_j = cJSON_GetObjectItemCaseSensitive(args, "cron_expr");
         const cJSON *ch_j = cJSON_GetObjectItemCaseSensitive(args, "channel");
         const cJSON *peer_j = cJSON_GetObjectItemCaseSensitive(args, "peer");
 
@@ -336,35 +499,49 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
             if (is_error) *is_error = 1;
             return tools_make_error_json("cron add requires non-empty 'prompt'");
         }
+        const char *cexpr_str = (cJSON_IsString(cexpr_j) && cexpr_j->valuestring && cexpr_j->valuestring[0])
+                                    ? cexpr_j->valuestring
+                                    : NULL;
         int at_sec = 0;
         int every_sec = 0;
-        if (cJSON_IsNumber(at_j)) {
-            double v = cJSON_GetNumberValue(at_j);
-            if (!(v >= 1.0 && v <= (double)CRON_MAX_DELAY_SEC)) {
+        time_t now = time(NULL);
+        time_t first_run = (time_t)-1;
+        if (cexpr_str) {
+            first_run = cron_expr_next(cexpr_str, now);
+            if (first_run == (time_t)-1) {
                 cJSON_Delete(args);
                 if (is_error) *is_error = 1;
-                return tools_make_error_json("at_sec out of range (1..%d)", CRON_MAX_DELAY_SEC);
+                return tools_make_error_json("invalid cron_expr (expected 5 fields: min hour dom mon dow)");
             }
-            at_sec = (int)v;
-        }
-        if (cJSON_IsNumber(every_j)) {
-            double v = cJSON_GetNumberValue(every_j);
-            if (!(v >= (double)CRON_MIN_EVERY_SEC && v <= (double)CRON_MAX_DELAY_SEC)) {
+        } else {
+            if (cJSON_IsNumber(at_j)) {
+                double v = cJSON_GetNumberValue(at_j);
+                if (!(v >= 1.0 && v <= (double)CRON_MAX_DELAY_SEC)) {
+                    cJSON_Delete(args);
+                    if (is_error) *is_error = 1;
+                    return tools_make_error_json("at_sec out of range (1..%d)", CRON_MAX_DELAY_SEC);
+                }
+                at_sec = (int)v;
+            }
+            if (cJSON_IsNumber(every_j)) {
+                double v = cJSON_GetNumberValue(every_j);
+                if (!(v >= (double)CRON_MIN_EVERY_SEC && v <= (double)CRON_MAX_DELAY_SEC)) {
+                    cJSON_Delete(args);
+                    if (is_error) *is_error = 1;
+                    return tools_make_error_json("every_sec out of range (%d..%d)",
+                                                 CRON_MIN_EVERY_SEC, CRON_MAX_DELAY_SEC);
+                }
+                every_sec = (int)v;
+            }
+            if (every_sec <= 0 && at_sec < 1) {
                 cJSON_Delete(args);
                 if (is_error) *is_error = 1;
-                return tools_make_error_json("every_sec out of range (%d..%d)",
-                                             CRON_MIN_EVERY_SEC, CRON_MAX_DELAY_SEC);
+                return tools_make_error_json("cron add requires at_sec (>= 1), every_sec (>= %d), or cron_expr",
+                                             CRON_MIN_EVERY_SEC);
             }
-            every_sec = (int)v;
-        }
-        if (every_sec <= 0 && at_sec < 1) {
-            cJSON_Delete(args);
-            if (is_error) *is_error = 1;
-            return tools_make_error_json("cron add requires at_sec (>= 1) or every_sec (>= %d)",
-                                         CRON_MIN_EVERY_SEC);
+            first_run = now + (every_sec > 0 ? every_sec : at_sec);
         }
 
-        time_t now = time(NULL);
         char new_id[32];
         pthread_mutex_lock(&s->mu);
         if (s->count >= CRON_MAX_JOBS) {
@@ -388,8 +565,11 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         if (cJSON_IsString(peer_j) && peer_j->valuestring) {
             snprintf(j->peer, sizeof(j->peer), "%s", peer_j->valuestring);
         }
+        if (cexpr_str) {
+            snprintf(j->cron_expr, sizeof(j->cron_expr), "%s", cexpr_str);
+        }
         j->every_sec = every_sec > 0 ? every_sec : 0;
-        j->next_run = now + (every_sec > 0 ? every_sec : at_sec);
+        j->next_run = first_run;
         int saved = save_jobs_locked(s);
         pthread_mutex_unlock(&s->mu);
         cJSON_Delete(args);
@@ -417,7 +597,7 @@ int cron_register_tool(struct tool_registry *reg, struct cron_store *store) {
     if (!params) return -1;
     struct tool_def def = {
         .name = "cron",
-        .description = "Schedule one-shot (at_sec) or recurring (every_sec) prompts persisted in workspace/cron/jobs.json.",
+        .description = "Schedule one-shot (at_sec), recurring (every_sec), or calendar (cron_expr like '0 9 * * *') prompts in workspace/cron/jobs.json.",
         .parameters = params,
         .execute = execute_cron_tool,
         .ctx = store,

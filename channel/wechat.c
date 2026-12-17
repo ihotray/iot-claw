@@ -467,6 +467,10 @@ static void fetch_typing_ticket(struct wechat_channel *w) {
 static void wechat_bind_turn(struct channel *ch) {
     struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
     if (!w) return;
+    if (ch->inbound_peer && ch->inbound_peer[0] &&
+        strcmp(ch->inbound_peer, w->inbound_user_id) != 0) {
+        return;
+    }
     if (w->inbound_user_id[0] && w->inbound_context_token[0]) {
         snprintf(w->task_user_id, sizeof(w->task_user_id), "%s", w->inbound_user_id);
         snprintf(w->task_context_token, sizeof(w->task_context_token), "%s", w->inbound_context_token);

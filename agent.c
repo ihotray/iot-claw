@@ -255,6 +255,31 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
         args_json = strdup("{}");
     }
     if (!args_json) args_json = strdup("{}");
+    if (args_json && strcmp(name_str, "cron") == 0) {
+        cJSON *cargs = cJSON_Parse(args_json);
+        if (cJSON_IsObject(cargs)) {
+            const cJSON *act = cJSON_GetObjectItemCaseSensitive(cargs, "action");
+            if (cJSON_IsString(act) && act->valuestring && strcmp(act->valuestring, "add") == 0) {
+                const cJSON *ch_j = cJSON_GetObjectItemCaseSensitive(cargs, "channel");
+                if (!cJSON_IsString(ch_j) || !ch_j->valuestring || !ch_j->valuestring[0]) {
+                    cJSON_DeleteItemFromObjectCaseSensitive(cargs, "channel");
+                    cJSON_AddStringToObject(cargs, "channel", session_ch_name(s));
+                }
+                const cJSON *peer_j = cJSON_GetObjectItemCaseSensitive(cargs, "peer");
+                if ((!cJSON_IsString(peer_j) || !peer_j->valuestring || !peer_j->valuestring[0]) &&
+                    s->active_peer && s->active_peer[0]) {
+                    cJSON_DeleteItemFromObjectCaseSensitive(cargs, "peer");
+                    cJSON_AddStringToObject(cargs, "peer", s->active_peer);
+                }
+                char *updated = cJSON_PrintUnformatted(cargs);
+                if (updated) {
+                    free(args_json);
+                    args_json = updated;
+                }
+            }
+        }
+        cJSON_Delete(cargs);
+    }
     struct turn_cb_ctx *cb = (struct turn_cb_ctx *)malloc(sizeof(*cb));
     if (!args_json || !cb) {
         free(args_json);
@@ -1117,7 +1142,10 @@ void agent_session_cancel(struct agent_session *s) {
 int agent_session_trigger_prompt(struct agent_session *s, const char *peer, const char *prompt) {
     if (!s || !prompt || !prompt[0] || s->state != AGENT_IDLE) return -1;
     if (select_peer_memory(s, peer) != 0) return -1;
+    const char *prev_peer = s->ch ? s->ch->inbound_peer : NULL;
+    if (s->ch) s->ch->inbound_peer = (peer && peer[0]) ? peer : NULL;
     start_task(s, prompt, peer);
+    if (s->ch) s->ch->inbound_peer = prev_peer;
     return 0;
 }
 

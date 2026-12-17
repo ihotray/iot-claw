@@ -512,6 +512,27 @@ static void test_cron_store_and_tool(void) {
     cursor = 0;
     TEST_ASSERT(cron_store_peek_due(store, time(NULL) + 10, &cursor, &due) == 0);
 
+    /* 5-field cron_expr validation and next-run calculation */
+    TEST_ASSERT(cron_expr_next("bad expr", time(NULL)) == (time_t)-1);
+    TEST_ASSERT(cron_expr_next("60 * * * *", time(NULL)) == (time_t)-1);
+    time_t now = time(NULL);
+    time_t next = cron_expr_next("*/5 * * * *", now);
+    TEST_ASSERT(next != (time_t)-1 && next > now && next <= now + 360);
+    struct tm tm_v;
+    TEST_ASSERT(localtime_r(&next, &tm_v) != NULL && (tm_v.tm_min % 5) == 0 && tm_v.tm_sec == 0);
+
+    r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"name\":\"daily\",\"prompt\":\"morning report\",\"cron_expr\":\"0 9 * * *\",\"channel\":\"wecom\",\"peer\":\"alice\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 0 && strstr(r, "job_2") != NULL);
+    free(r);
+
+    r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"name\":\"bad\",\"prompt\":\"x\",\"cron_expr\":\"99 9 * * *\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+
     tools_destroy(reg);
     cron_store_destroy(store);
     test_remove_tree(ws);

@@ -16,12 +16,14 @@ struct cron_due_job {
     char prompt[1024];
     char channel[32];
     char peer[128];
+    char cron_expr[64];
     int every_sec;
 };
 
 struct cron_store *cron_store_create(const char *workspace);
 void cron_store_destroy(struct cron_store *store);
 int cron_register_tool(struct tool_registry *reg, struct cron_store *store);
+time_t cron_expr_next(const char *expr, time_t after);
 
 /* Peek next due job (next_run <= now) starting at *cursor. Advances *cursor past match. Returns 1 if found. */
 int cron_store_peek_due(struct cron_store *store, time_t now, size_t *cursor, struct cron_due_job *out);

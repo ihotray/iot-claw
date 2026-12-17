@@ -582,11 +582,11 @@ static void wecom_destroy(struct channel *ch) {
 
 static void wecom_bind_turn(struct channel *ch) {
     struct wecom_channel *w = (struct wecom_channel *)ch->ctx;
-    if (!w || !w->inbound_req_id[0]) return;
-    snprintf(w->task_req_id, sizeof(w->task_req_id), "%s", w->inbound_req_id);
-    snprintf(w->task_chat_id, sizeof(w->task_chat_id), "%s", w->inbound_chat_id);
-    w->task_chat_type = w->inbound_chat_type;
-    generate_id(w, "st", w->task_stream_id, sizeof(w->task_stream_id));
+    if (!w) return;
+    w->task_req_id[0] = '\0';
+    w->task_chat_id[0] = '\0';
+    w->task_chat_type = 0;
+    w->task_stream_id[0] = '\0';
     w->task_started_at = mg_millis();
     w->task_last_stream_at = 0;
     w->task_stream_opened = 0;
@@ -594,6 +594,23 @@ static void wecom_bind_turn(struct channel *ch) {
     w->task_need_sep = 0;
     w->stream_len = 0;
     if (w->stream_buf) w->stream_buf[0] = '\0';
+
+    if (!w->inbound_req_id[0]) {
+        /* Proactive / cron turn: bind targeted peer for active push delivery. */
+        if (ch->inbound_peer && ch->inbound_peer[0] &&
+            valid_wecom_field(ch->inbound_peer, sizeof(w->task_chat_id))) {
+            snprintf(w->task_chat_id, sizeof(w->task_chat_id), "%s", ch->inbound_peer);
+            w->task_chat_type = (strcmp(ch->inbound_peer, w->last_chat_id) == 0)
+                                    ? w->last_chat_type
+                                    : 0U;
+        }
+        return;
+    }
+
+    snprintf(w->task_req_id, sizeof(w->task_req_id), "%s", w->inbound_req_id);
+    snprintf(w->task_chat_id, sizeof(w->task_chat_id), "%s", w->inbound_chat_id);
+    w->task_chat_type = w->inbound_chat_type;
+    generate_id(w, "st", w->task_stream_id, sizeof(w->task_stream_id));
 
     if (send_stream_frame(w, w->task_req_id, w->task_stream_id, 0, "") == 0) {
         w->task_stream_opened = 1;
