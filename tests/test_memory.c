@@ -474,13 +474,13 @@ static void test_compaction_split_format_and_apply(void) {
         cJSON *turn = make_pair(u, a);
         TEST_ASSERT(memory_append_turn(m, turn) == 0);
         cJSON_Delete(turn);
-        TEST_ASSERT(memory_compaction_split(m, &split) == 0);
+        TEST_ASSERT(memory_compaction_split(m, 32768, &split) == 0);
     }
     /* 4th turn hits high watermark (8 messages). */
     cJSON *t4 = make_pair("u4", "a4");
     TEST_ASSERT(memory_append_turn(m, t4) == 0);
     cJSON_Delete(t4);
-    TEST_ASSERT(memory_compaction_split(m, &split) == 1);
+    TEST_ASSERT(memory_compaction_split(m, 32768, &split) == 1);
     TEST_ASSERT(split == 6);
 
     char *transcript = memory_format_prefix(m, split, 4096);
@@ -490,10 +490,10 @@ static void test_compaction_split_format_and_apply(void) {
     TEST_ASSERT(strstr(transcript, "u4") == NULL);
     free(transcript);
 
-    TEST_ASSERT(memory_apply_compaction(m, split, "Summary of turns 1-3") == 0);
+    TEST_ASSERT(memory_apply_compaction(m, split, "Summary of turns 1-3", 8192) == 0);
     /* 2 summary messages + 2 kept messages (turn 4) = 4 messages (50% low watermark). */
     TEST_ASSERT(memory_history_count(m) == 4);
-    TEST_ASSERT(memory_compaction_split(m, &split) == 0);
+    TEST_ASSERT(memory_compaction_split(m, 32768, &split) == 0);
     memory_destroy(m);
 
     /* Reload from disk must preserve compacted summary + kept turn. */
@@ -515,14 +515,42 @@ static void test_compaction_split_format_and_apply(void) {
         big_utf8[pos++] = (char)0xAD;
     }
     big_utf8[pos] = '\0';
-    TEST_ASSERT(memory_apply_compaction(m, 4, big_utf8) == 0);
+    TEST_ASSERT(memory_apply_compaction(m, 4, big_utf8, 0) == 0);
     const cJSON *h2 = memory_history(m);
     const char *capped = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(h2, 0), "content"));
     TEST_ASSERT(capped != NULL);
     size_t clen = strlen(capped);
-    TEST_ASSERT(clen <= 32 * 1024 + 64);
+    TEST_ASSERT(clen <= 8 * 1024 + 64);
     /* Must end on a complete 3-byte UTF-8 character (0xAD). */
     TEST_ASSERT((unsigned char)capped[clen - 1] == 0xAD);
+    /* Smaller dynamic cap (e.g. max_history_bytes/4 = 1024). */
+    TEST_ASSERT(memory_apply_compaction(m, 2, big_utf8, 1024) == 0);
+    const cJSON *h3 = memory_history(m);
+    const char *capped_small = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(h3, 0), "content"));
+    TEST_ASSERT(capped_small != NULL);
+    size_t slen = strlen(capped_small);
+    TEST_ASSERT(slen <= 1024 + 64);
+    TEST_ASSERT((unsigned char)capped_small[slen - 1] == 0xAD);
+    memory_destroy(m);
+
+    /* Byte-size threshold triggers compaction even with few messages (2 turns < max_history_messages=40). */
+    m = create_mem(ws, "compact-bytes", 40);
+    TEST_ASSERT(m != NULL);
+    char big[3000];
+    memset(big, 'A', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+    cJSON *b1 = make_pair("big-q1", big);
+    TEST_ASSERT(memory_append_turn(m, b1) == 0);
+    cJSON_Delete(b1);
+    TEST_ASSERT(memory_compaction_split(m, 4096, &split) == 0); /* only 2 msgs, < 4 */
+    cJSON *b2 = make_pair("big-q2", big);
+    TEST_ASSERT(memory_append_turn(m, b2) == 0);
+    cJSON_Delete(b2);
+    TEST_ASSERT(memory_compaction_split(m, 4096, &split) == 1);
+    TEST_ASSERT(split == 2);
+    TEST_ASSERT(memory_apply_compaction(m, split, "Summary of big-q1", 1024) == 0);
+    /* Now history is [summary_u, summary_a, big-q2, big]. Must NOT loop re-summarizing only the summary pair. */
+    TEST_ASSERT(memory_compaction_split(m, 2048, &split) == 0);
 
     memory_destroy(m);
     test_remove_tree(ws);

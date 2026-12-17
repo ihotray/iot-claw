@@ -6,6 +6,7 @@
   "sessions_dir": "",
   "max_tool_iterations": 8,
   "max_history_messages": 40,
+  "max_history_bytes": 32768,
   "request_timeout_sec": 60,
   "shell": {
     "enabled": true,

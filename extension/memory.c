@@ -13,7 +13,7 @@
 #define MEMORY_LOAD_TAIL_BYTES (8 * 1024 * 1024)
 #define MEMORY_MAX_MESSAGE_BYTES (8UL * 1024UL * 1024UL)
 #define MEMORY_MAX_HISTORY_BYTES (8UL * 1024UL * 1024UL)
-#define MEMORY_COMPACT_SUMMARY_MAX_BYTES (32UL * 1024UL)
+#define MEMORY_COMPACT_SUMMARY_MAX_BYTES (8UL * 1024UL)
 #define MEMORY_NAME_MAX 200
 
 struct memory {
@@ -524,28 +524,79 @@ int memory_clear(struct memory *mem) {
     return mem->history ? 0 : -1;
 }
 
-int memory_compaction_split(const struct memory *mem, int *out_split_idx) {
-    if (out_split_idx) *out_split_idx = 0;
-    if (!mem || !mem->history || mem->max_history_messages < 6) return 0;
-    int n = cJSON_GetArraySize(mem->history);
-    if (n < mem->max_history_messages) return 0;
+#define MEMORY_SUMMARY_PREFIX "[Conversation summary of earlier turns]\n"
 
+static size_t message_content_bytes(const cJSON *msg) {
+    if (!cJSON_IsObject(msg)) return 0;
+    size_t total = 32; /* role + JSON framing overhead */
+    const cJSON *content = cJSON_GetObjectItemCaseSensitive(msg, "content");
+    if (cJSON_IsString(content) && content->valuestring) {
+        total += strlen(content->valuestring);
+    }
+    const cJSON *tcs = cJSON_GetObjectItemCaseSensitive(msg, "tool_calls");
+    if (cJSON_IsArray(tcs)) {
+        const cJSON *tc = NULL;
+        cJSON_ArrayForEach(tc, tcs) {
+            const cJSON *fn = cJSON_GetObjectItemCaseSensitive(tc, "function");
+            const cJSON *name = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
+            const cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
+            if (cJSON_IsString(name) && name->valuestring) total += strlen(name->valuestring);
+            if (cJSON_IsString(args) && args->valuestring) total += strlen(args->valuestring);
+            total += 32;
+        }
+    }
+    return total;
+}
+
+static int message_is_summary(const cJSON *msg) {
+    if (!role_is(msg, "user")) return 0;
+    const cJSON *content = cJSON_GetObjectItemCaseSensitive(msg, "content");
+    return cJSON_IsString(content) && content->valuestring &&
+           strncmp(content->valuestring, MEMORY_SUMMARY_PREFIX,
+                   sizeof(MEMORY_SUMMARY_PREFIX) - 1) == 0;
+}
+
+int memory_compaction_split(const struct memory *mem, size_t max_history_bytes, int *out_split_idx) {
+    if (out_split_idx) *out_split_idx = 0;
+    if (!mem || !mem->history) return 0;
+    int n = cJSON_GetArraySize(mem->history);
+    if (n < 4) return 0;
+
+    int count_exceeded = (mem->max_history_messages >= 6 && n >= mem->max_history_messages);
+    size_t total_bytes = 0;
+    if (max_history_bytes > 0) {
+        for (int i = 0; i < n; i++) {
+            total_bytes += message_content_bytes(cJSON_GetArrayItem(mem->history, i));
+        }
+    }
+    int bytes_exceeded = (max_history_bytes > 0 && total_bytes >= max_history_bytes);
+    if (!count_exceeded && !bytes_exceeded) return 0;
+
+    int min_split = (count_exceeded && !bytes_exceeded) ? 4
+                    : (message_is_summary(cJSON_GetArrayItem(mem->history, 0)) ? 4 : 2);
     int keep_target = mem->max_history_messages / 2;
     if (keep_target > 2) keep_target -= 2; /* reserve 2 messages for the summary pair */
+    size_t bytes_keep_target = max_history_bytes / 2;
+
     int split_idx = -1;
     int last_user = -1;
-    for (int i = 4; i < n; i++) {
+    size_t prefix_bytes = 0;
+    for (int i = 0; i < n; i++) {
         cJSON *msg = cJSON_GetArrayItem(mem->history, i);
-        if (role_is(msg, "user")) {
+        if (i >= min_split && role_is(msg, "user")) {
             last_user = i;
-            if (n - i <= keep_target) {
+            size_t suffix_bytes = (total_bytes >= prefix_bytes) ? (total_bytes - prefix_bytes) : 0;
+            int count_ok = !count_exceeded || (n - i <= keep_target);
+            int bytes_ok = !bytes_exceeded || (suffix_bytes <= bytes_keep_target);
+            if (count_ok && bytes_ok) {
                 split_idx = i;
                 break;
             }
         }
+        prefix_bytes += message_content_bytes(msg);
     }
     if (split_idx < 0) split_idx = last_user;
-    if (split_idx < 4 || split_idx >= n) return 0;
+    if (split_idx < min_split || split_idx >= n) return 0;
     if (out_split_idx) *out_split_idx = split_idx;
     return 1;
 }
@@ -628,14 +679,22 @@ char *memory_format_prefix(const struct memory *mem, int count, size_t max_bytes
     return buf;
 }
 
-int memory_apply_compaction(struct memory *mem, int split_idx, const char *summary) {
+int memory_apply_compaction(struct memory *mem, int split_idx, const char *summary,
+                            size_t max_summary_bytes) {
     if (!mem || !mem->history || !summary || !summary[0]) return -1;
     int n = cJSON_GetArraySize(mem->history);
     if (split_idx < 2 || split_idx > n) return -1;
 
-    static const char prefix[] = "[Conversation summary of earlier turns]\n";
+    size_t limit = max_summary_bytes;
+    if (limit == 0 || limit > MEMORY_COMPACT_SUMMARY_MAX_BYTES) {
+        limit = MEMORY_COMPACT_SUMMARY_MAX_BYTES;
+    } else if (limit < 256) {
+        limit = 256;
+    }
+
+    static const char prefix[] = MEMORY_SUMMARY_PREFIX;
     size_t plen = sizeof(prefix) - 1;
-    size_t slen = utf8_safe_prefix_len(summary, strlen(summary), MEMORY_COMPACT_SUMMARY_MAX_BYTES);
+    size_t slen = utf8_safe_prefix_len(summary, strlen(summary), limit);
     if (slen == 0) return -1;
     char *ucontent = (char *)malloc(plen + slen + 1);
     if (!ucontent) return -1;

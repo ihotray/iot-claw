@@ -1,9 +1,12 @@
 #include "agent.h"
 
 #include <ctype.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "secret.h"
 
@@ -14,6 +17,7 @@
     "Preserve key facts, user preferences, decisions, file paths, tool outputs, and unresolved tasks. " \
     "Output only the summary text."
 #define AGENT_PROMPT_MAX_BYTES (64L * 1024L)
+#define AGENT_MEMORY_MAX_BYTES (2L * 1024L)
 #define AGENT_COMPACT_INPUT_MAX_BYTES (32 * 1024)
 #define AGENT_MAX_INPUT_BYTES (32 * 1024)
 #define AGENT_MAX_TOOL_CALLS_PER_RESPONSE 16
@@ -26,6 +30,16 @@ struct peer_memory {
     unsigned long last_used;
 };
 
+struct prompt_file_stamp {
+    int exists;
+    time_t mtime_sec;
+    long mtime_nsec;
+    off_t size;
+    ino_t ino;
+};
+
+#define PROMPT_FILE_COUNT 5
+
 struct agent_core {
     const struct claw_config *cfg;
     const struct skills *skills;
@@ -35,6 +49,7 @@ struct agent_core {
     agent_exit_fn request_exit;
     void *exit_ud;
     char *system_prompt;
+    struct prompt_file_stamp prompt_stamps[PROMPT_FILE_COUNT];
 };
 
 struct agent_session {
@@ -369,6 +384,8 @@ static void on_llm_result(void *ud, struct provider_result result) {
     session_finish_turn(s);
 }
 
+static int refresh_system_prompt(struct agent_core *core);
+
 static int start_request(struct agent_session *s) {
     s->state = AGENT_WAIT_LLM;
     cJSON *messages = cJSON_CreateArray();
@@ -381,6 +398,9 @@ static int start_request(struct agent_session *s) {
         cJSON_Delete(messages);
         session_fail(s, "out of memory");
         return -1;
+    }
+    if (s->tool_rounds == 0) {
+        (void)refresh_system_prompt(s->core);
     }
     cJSON_AddStringToObject(sys, "role", "system");
     cJSON_AddStringToObject(sys, "content", s->core->system_prompt);
@@ -457,7 +477,8 @@ static void on_compact_result(void *ud, struct provider_result result) {
         if (cJSON_IsString(content) && content->valuestring && content->valuestring[0]) {
             char *summary = trim_copy(content->valuestring);
             if (summary && summary[0]) {
-                if (memory_apply_compaction(s->mem, split_idx, summary) == 0) {
+                if (memory_apply_compaction(s->mem, split_idx, summary,
+                                            s->core->cfg->max_history_bytes / 4) == 0) {
                     applied = 1;
                 }
             }
@@ -553,7 +574,7 @@ static void start_task(struct agent_session *s, const char *msg, const char *pee
     cJSON_AddStringToObject(user, "content", msg);
     cJSON_AddItemToArray(s->staged, user);
     int split_idx = 0;
-    if (memory_compaction_split(s->mem, &split_idx) &&
+    if (memory_compaction_split(s->mem, s->core->cfg->max_history_bytes, &split_idx) &&
         start_compaction(s, split_idx) == 0) {
         return;
     }
@@ -759,46 +780,190 @@ static void agent_handle_eof(struct channel *ch, void *ud) {
     }
 }
 
-static char *load_agents_prompt(const char *workspace) {
-    if (!workspace || !workspace[0]) return NULL;
+static const char *const PROMPT_RELPATHS[PROMPT_FILE_COUNT] = {
+    "AGENT.md",
+    "SOUL.md",
+    "USER.md",
+    "memory/MEMORY.md",
+    "MEMORY.md",
+};
+
+static char *load_workspace_markdown(const char *workspace, const char *relpath,
+                                     long max_bytes, int keep_tail) {
+    if (!workspace || !workspace[0] || !relpath || !relpath[0] || max_bytes <= 0) return NULL;
     char path[640];
-    int n = snprintf(path, sizeof(path), "%s/AGENTS.md", workspace);
+    int n = snprintf(path, sizeof(path), "%s/%s", workspace, relpath);
     if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
         return NULL;
     }
-    long sz = ftell(f);
-    if (sz <= 0 || sz > AGENT_PROMPT_MAX_BYTES) {
-        if (sz > AGENT_PROMPT_MAX_BYTES) {
-            fprintf(stderr, "agent: %s exceeds %ld bytes; falling back to default prompt\n",
-                    path, AGENT_PROMPT_MAX_BYTES);
+    if (st.st_size <= 0) {
+        close(fd);
+        return NULL;
+    }
+    int truncated = 0;
+    size_t sz = (size_t)st.st_size;
+    if (st.st_size > max_bytes) {
+        if (!keep_tail) {
+            fprintf(stderr, "agent: %s exceeds %ld bytes; ignoring\n", path, max_bytes);
+            close(fd);
+            return NULL;
         }
-        fclose(f);
+        fprintf(stderr, "agent: %s exceeds %ld bytes; keeping latest %ld bytes\n",
+                path, max_bytes, max_bytes);
+        if (lseek(fd, st.st_size - max_bytes, SEEK_SET) < 0) {
+            close(fd);
+            return NULL;
+        }
+        sz = (size_t)max_bytes;
+        truncated = 1;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) {
+        close(fd);
         return NULL;
     }
-    rewind(f);
-    char *raw = (char *)malloc((size_t)sz + 1);
+    char *raw = (char *)malloc(sz + 1);
     if (!raw) {
         fclose(f);
         return NULL;
     }
-    size_t got = fread(raw, 1, (size_t)sz, f);
+    size_t got = fread(raw, 1, sz, f);
     fclose(f);
-    if (got != (size_t)sz) {
+    if (got == 0) {
         free(raw);
         return NULL;
     }
     raw[got] = '\0';
-    char *trimmed = trim_copy(raw);
+    const char *start = raw;
+    if (truncated) {
+        const char *nl = (const char *)memchr(raw, '\n', got);
+        if (nl && (size_t)(nl + 1 - raw) < got) {
+            start = nl + 1;
+        } else {
+            while (*start && ((unsigned char)*start & 0xC0) == 0x80) start++;
+        }
+    }
+    char *trimmed = trim_copy(start);
     free(raw);
     if (!trimmed || trimmed[0] == '\0') {
         free(trimmed);
         return NULL;
     }
     return trimmed;
+}
+
+static int prompt_buf_append(char **buf, size_t *len, size_t *cap, const char *s, size_t slen) {
+    if (slen == 0) return 0;
+    if (*len + slen + 1 > *cap) {
+        size_t ncap = (*cap == 0) ? 1024 : *cap;
+        while (ncap < *len + slen + 1) ncap *= 2;
+        char *nbuf = (char *)realloc(*buf, ncap);
+        if (!nbuf) return -1;
+        *buf = nbuf;
+        *cap = ncap;
+    }
+    memcpy(*buf + *len, s, slen);
+    *len += slen;
+    (*buf)[*len] = '\0';
+    return 0;
+}
+
+static int prompt_append_section(char **buf, size_t *len, size_t *cap,
+                                 const char *heading, const char *content) {
+    if (!content || !content[0]) return 0;
+    if (*len > 0 && prompt_buf_append(buf, len, cap, "\n\n", 2) != 0) return -1;
+    if (heading && heading[0]) {
+        if (prompt_buf_append(buf, len, cap, heading, strlen(heading)) != 0) return -1;
+        if (prompt_buf_append(buf, len, cap, "\n\n", 2) != 0) return -1;
+    }
+    return prompt_buf_append(buf, len, cap, content, strlen(content));
+}
+
+static void collect_prompt_stamps(const char *workspace,
+                                  struct prompt_file_stamp out[PROMPT_FILE_COUNT]) {
+    memset(out, 0, sizeof(*out) * PROMPT_FILE_COUNT);
+    if (!workspace || !workspace[0]) return;
+    for (int i = 0; i < PROMPT_FILE_COUNT; i++) {
+        char path[640];
+        int n = snprintf(path, sizeof(path), "%s/%s", workspace, PROMPT_RELPATHS[i]);
+        if (n < 0 || (size_t)n >= sizeof(path)) continue;
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+            out[i].exists = 1;
+            out[i].mtime_sec = st.st_mtim.tv_sec;
+            out[i].mtime_nsec = st.st_mtim.tv_nsec;
+            out[i].size = st.st_size;
+            out[i].ino = st.st_ino;
+        }
+    }
+}
+
+static int prompt_stamps_equal(const struct prompt_file_stamp a[PROMPT_FILE_COUNT],
+                               const struct prompt_file_stamp b[PROMPT_FILE_COUNT]) {
+    for (int i = 0; i < PROMPT_FILE_COUNT; i++) {
+        if (a[i].exists != b[i].exists ||
+            a[i].mtime_sec != b[i].mtime_sec ||
+            a[i].mtime_nsec != b[i].mtime_nsec ||
+            a[i].size != b[i].size ||
+            a[i].ino != b[i].ino) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int refresh_system_prompt(struct agent_core *core) {
+    if (!core || !core->cfg) return -1;
+    struct prompt_file_stamp stamps[PROMPT_FILE_COUNT];
+    collect_prompt_stamps(core->cfg->workspace, stamps);
+    if (core->system_prompt &&
+        prompt_stamps_equal(stamps, core->prompt_stamps)) {
+        return 0;
+    }
+
+    const char *ws = core->cfg->workspace;
+    char *agent_md = load_workspace_markdown(ws, "AGENT.md", AGENT_PROMPT_MAX_BYTES, 0);
+    char *soul_md = load_workspace_markdown(ws, "SOUL.md", AGENT_PROMPT_MAX_BYTES, 0);
+    char *user_md = load_workspace_markdown(ws, "USER.md", AGENT_PROMPT_MAX_BYTES, 0);
+    char *skills_md = skills_build_prompt(core->skills);
+    char *memory_md = load_workspace_markdown(ws, "memory/MEMORY.md", AGENT_MEMORY_MAX_BYTES, 1);
+    if (!memory_md) memory_md = load_workspace_markdown(ws, "MEMORY.md", AGENT_MEMORY_MAX_BYTES, 1);
+
+    char *buf = NULL;
+    size_t len = 0;
+    size_t cap = 0;
+    int rc = 0;
+
+    if (prompt_append_section(&buf, &len, &cap, NULL,
+                              agent_md ? agent_md : BASE_SYSTEM_PROMPT) != 0) rc = -1;
+    if (rc == 0 && soul_md &&
+        prompt_append_section(&buf, &len, &cap, "## SOUL.md", soul_md) != 0) rc = -1;
+    if (rc == 0 && user_md &&
+        prompt_append_section(&buf, &len, &cap, "## USER.md", user_md) != 0) rc = -1;
+    if (rc == 0 && skills_md && skills_md[0] &&
+        prompt_append_section(&buf, &len, &cap, NULL, skills_md) != 0) rc = -1;
+    if (rc == 0 && memory_md &&
+        prompt_append_section(&buf, &len, &cap, "# Memory", memory_md) != 0) rc = -1;
+
+    free(agent_md);
+    free(soul_md);
+    free(user_md);
+    free(skills_md);
+    free(memory_md);
+
+    if (rc != 0 || !buf) {
+        free(buf);
+        return -1;
+    }
+    free(core->system_prompt);
+    core->system_prompt = buf;
+    memcpy(core->prompt_stamps, stamps, sizeof(stamps));
+    return 0;
 }
 
 struct agent_core *agent_core_create(const struct agent_deps *deps) {
@@ -813,27 +978,10 @@ struct agent_core *agent_core_create(const struct agent_deps *deps) {
     core->request_exit = deps->request_exit;
     core->exit_ud = deps->exit_ud;
 
-    char *agents_prompt = load_agents_prompt(deps->cfg->workspace);
-    const char *base_prompt = agents_prompt ? agents_prompt : BASE_SYSTEM_PROMPT;
-    char *skills_prompt = skills_build_prompt(deps->skills);
-    size_t base_len = strlen(base_prompt);
-    size_t sk_len = skills_prompt ? strlen(skills_prompt) : 0;
-    size_t total = base_len + (sk_len ? sk_len + 2 : 0) + 1;
-    core->system_prompt = (char *)malloc(total);
-    if (!core->system_prompt) {
-        free(agents_prompt);
-        free(skills_prompt);
+    if (refresh_system_prompt(core) != 0) {
         free(core);
         return NULL;
     }
-    memcpy(core->system_prompt, base_prompt, base_len);
-    if (sk_len > 0) {
-        memcpy(core->system_prompt + base_len, "\n\n", 2);
-        memcpy(core->system_prompt + base_len + 2, skills_prompt, sk_len);
-    }
-    core->system_prompt[total - 1] = '\0';
-    free(agents_prompt);
-    free(skills_prompt);
     return core;
 }
 

@@ -117,6 +117,14 @@ static void test_validate(void) {
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
 
     config_defaults(&cfg);
+    cfg.max_history_bytes = 1024;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    cfg.max_history_bytes = 2 * 1024 * 1024;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    cfg.max_history_bytes = 32768;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+
+    config_defaults(&cfg);
     cfg.request_timeout_sec = 0;
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
 

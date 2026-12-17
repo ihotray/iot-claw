@@ -53,6 +53,7 @@ void config_defaults(struct claw_config *cfg) {
     snprintf(cfg->tui.session, sizeof(cfg->tui.session), "%s", "tui");
     cfg->max_tool_iterations = 8;
     cfg->max_history_messages = 40;
+    cfg->max_history_bytes = 32768;
     cfg->request_timeout_sec = 60;
     cfg->shell.enabled = 1;
     cfg->shell.timeout_sec = 15;
@@ -292,6 +293,7 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
     else if (parse_bool_field(root, "tui_enabled", &cfg->tui.enabled, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "max_tool_iterations", &cfg->max_tool_iterations, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "max_history_messages", &cfg->max_history_messages, err, errlen) != 0) rc = -1;
+    else if (parse_size_field(root, "max_history_bytes", &cfg->max_history_bytes, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "request_timeout_sec", &cfg->request_timeout_sec, err, errlen) != 0) rc = -1;
     else if (parse_shell(root, &cfg->shell, err, errlen) != 0) rc = -1;
     else if (parse_tui(root, &cfg->tui, err, errlen) != 0) rc = -1;
@@ -345,6 +347,10 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
     }
     if (cfg->max_history_messages < 1 || cfg->max_history_messages > 1000) {
         set_err(err, errlen, "config 'max_history_messages' must be between 1 and 1000");
+        return -1;
+    }
+    if (cfg->max_history_bytes < 4096 || cfg->max_history_bytes > 1024 * 1024) {
+        set_err(err, errlen, "config 'max_history_bytes' must be between 4096 and 1048576");
         return -1;
     }
     if (cfg->request_timeout_sec < 1 || cfg->request_timeout_sec > 300) {

@@ -2286,22 +2286,65 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("Manual summary: user asked q1 and q2.", m3[1]["content"])
         self.assertEqual(m3[3]["content"], "q3")
 
-    def test_agents_md_system_prompt(self):
-        with open(os.path.join(self.workspace, "AGENTS.md"), "w", encoding="utf-8") as f:
-            f.write("You are CustomDeviceBot from AGENTS.md.\n")
-        self.server.script([text_response("ack")])
-        cw = self.start_session(session="agentsmd")
+    def test_workspace_prompt_files_and_memory_reload(self):
+        with open(os.path.join(self.workspace, "AGENT.md"), "w", encoding="utf-8") as f:
+            f.write("You are CustomDeviceBot from AGENT.md.\n")
+        with open(os.path.join(self.workspace, "SOUL.md"), "w", encoding="utf-8") as f:
+            f.write("Stay calm and concise.\n")
+        with open(os.path.join(self.workspace, "USER.md"), "w", encoding="utf-8") as f:
+            f.write("User prefers Chinese.\n")
+        mem_dir = os.path.join(self.workspace, "memory")
+        os.makedirs(mem_dir, exist_ok=True)
+        mem_path = os.path.join(mem_dir, "MEMORY.md")
+        with open(mem_path, "w", encoding="utf-8") as f:
+            f.write("Device lives in Chengdu.\n")
+
+        self.server.script([text_response("ack1"), text_response("ack2"), text_response("ack3")])
+        cw = self.start_session(session="promptfiles")
         cw.send("hello")
         out = cw.read_prompt()
-        self.assertIn("assistant> ack", out)
+        self.assertIn("assistant> ack1", out)
+
+        # Update memory/MEMORY.md while running; next turn must reload it.
+        with open(mem_path, "w", encoding="utf-8") as f:
+            f.write("Device lives in Chengdu.\nWiFi SSID is LabNet.\n")
+        cw.send("again")
+        out = cw.read_prompt()
+        self.assertIn("assistant> ack2", out)
+
+        # Exceed 2 KiB cap; latest lines must be retained and old prefix trimmed.
+        with open(mem_path, "w", encoding="utf-8") as f:
+            f.write("OLD_PREFIX_SHOULD_BE_DROPPED\n" + ("padding-line-0123456789\n" * 120) + "LATEST_MEMORY_KEEP\n")
+        cw.send("third")
+        out = cw.read_prompt()
+        self.assertIn("assistant> ack3", out)
+
         cw.send("/exit")
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
         reqs = self.server.get_requests()
-        self.assertEqual(len(reqs), 1)
-        sys_msg = reqs[0]["json"]["messages"][0]
-        self.assertEqual(sys_msg["role"], "system")
-        self.assertIn("CustomDeviceBot from AGENTS.md", sys_msg["content"])
+        self.assertEqual(len(reqs), 3)
+        sys1 = reqs[0]["json"]["messages"][0]
+        self.assertEqual(sys1["role"], "system")
+        c1 = sys1["content"]
+        self.assertIn("CustomDeviceBot from AGENT.md", c1)
+        self.assertIn("## SOUL.md\n\nStay calm and concise.", c1)
+        self.assertIn("## USER.md\n\nUser prefers Chinese.", c1)
+        self.assertIn("# Memory\n\nDevice lives in Chengdu.", c1)
+        self.assertLess(c1.index("AGENT.md"), c1.index("## SOUL.md"))
+        self.assertLess(c1.index("## SOUL.md"), c1.index("## USER.md"))
+        self.assertLess(c1.index("## USER.md"), c1.index("# Memory"))
+        self.assertNotIn("WiFi SSID is LabNet", c1)
+
+        sys2 = reqs[1]["json"]["messages"][0]
+        self.assertIn("WiFi SSID is LabNet.", sys2["content"])
+
+        sys3 = reqs[2]["json"]["messages"][0]
+        c3 = sys3["content"]
+        self.assertIn("LATEST_MEMORY_KEEP", c3)
+        self.assertNotIn("OLD_PREFIX_SHOULD_BE_DROPPED", c3)
+        mem_section = c3.split("# Memory\n\n", 1)[1]
+        self.assertLessEqual(len(mem_section.encode("utf-8")), 2048)
 
     def test_wechat_typing_indicator(self):
         lock = threading.Lock()

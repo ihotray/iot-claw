@@ -44,6 +44,7 @@ struct claw_config {
     char sessions_dir[512];
     int max_tool_iterations;
     int max_history_messages;
+    size_t max_history_bytes;
     int request_timeout_sec;
     struct shell_config shell;
     struct tui_config tui;
