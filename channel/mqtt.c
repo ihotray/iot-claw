@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "utils/cJSON.h"
+#include "utils/http_client.h"
 
 #define MQTT_MAX_PAYLOAD_BYTES (32 * 1024)
 #define MQTT_CONNECT_TIMEOUT_MS 15000ULL
@@ -55,7 +56,9 @@ static void mqtt_ev_connect_cb(struct mg_connection *c, struct mqtt_channel *m) 
 }
 
 static void mqtt_ev_error_cb(struct mg_connection *c, void *ev_data) {
-    MG_ERROR(("%lu %s", c->id, ev_data ? (const char *)ev_data : "mqtt error"));
+    const char *msg = ev_data ? (const char *)ev_data : "mqtt error";
+    if (strstr(msg, "DNS timeout") != NULL) http_client_notify_dns_timeout();
+    MG_ERROR(("%lu %s", c->id, msg));
     c->is_closing = 1;
 }
 

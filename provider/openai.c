@@ -451,11 +451,15 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
     pc->conn = NULL;
     MG_DEBUG(("openai: response status=%d streamed=%d bytes=%zu",
               resp ? resp->status : 0, resp ? resp->streamed : 0, resp ? resp->body_len : 0));
-    if (resp && !resp->error && !resp->streamed &&
-        is_retryable_status(resp->status) && pc->retries < OPENAI_MAX_RETRIES) {
+    int dns_retry = (resp && resp->error && !resp->streamed && pc->retries == 0 &&
+                     strstr(resp->error, "DNS timeout") != NULL);
+    int http_retry = (resp && !resp->error && !resp->streamed &&
+                      is_retryable_status(resp->status) && pc->retries < OPENAI_MAX_RETRIES);
+    if (dns_retry || http_retry) {
         unsigned delay_ms = 500U << pc->retries;
         pc->retries++;
-        MG_INFO(("openai: transient HTTP %d, retrying in %u ms (attempt %d/%d)",
+        MG_INFO(("openai: transient %s (status=%d), retrying in %u ms (attempt %d/%d)",
+                 dns_retry ? "DNS timeout" : "HTTP error",
                  resp->status, delay_ms, pc->retries + 1, OPENAI_MAX_RETRIES + 1));
         pc->retry_timer = mg_timer_add(p->mgr, delay_ms, MG_TIMER_ONCE, on_retry_timer, pc);
         if (pc->retry_timer) return;

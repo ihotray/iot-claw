@@ -1049,9 +1049,9 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
     const char *scheme = (strncmp(orig_base, "http://", 7) == 0) ? "http://" : "https://";
 
     struct mg_mgr mgr;
-    char dns4_url[64];
+    struct http_dns_state dns;
     mg_mgr_init(&mgr);
-    http_client_init_dns(&mgr, dns4_url, sizeof(dns4_url));
+    http_client_init_dns(&mgr, &dns);
 
     char poll_base[256];
     snprintf(poll_base, sizeof(poll_base), "%s", orig_base);

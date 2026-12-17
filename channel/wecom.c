@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "utils/cJSON.h"
+#include "utils/http_client.h"
 
 #define WECOM_CONNECT_TIMEOUT_MS 15000ULL
 #define WECOM_SUBSCRIBE_TIMEOUT_MS 10000ULL
@@ -437,7 +438,9 @@ static void wecom_ev_ws_open_cb(struct mg_connection *c, struct wecom_channel *w
 }
 
 static void wecom_ev_error_cb(struct mg_connection *c, void *ev_data) {
-    MG_ERROR(("wecom: %lu %s", c->id, ev_data ? (const char *)ev_data : "ws error"));
+    const char *msg = ev_data ? (const char *)ev_data : "ws error";
+    if (strstr(msg, "DNS timeout") != NULL) http_client_notify_dns_timeout();
+    MG_ERROR(("wecom: %lu %s", c->id, msg));
     c->is_closing = 1;
 }
 

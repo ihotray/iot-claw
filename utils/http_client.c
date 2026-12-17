@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -384,6 +385,9 @@ static void http_ev_http_msg_cb(struct mg_connection *c, struct http_ctx *ctx, v
 static void http_ev_error_cb(struct mg_connection *c, struct http_ctx *ctx, void *ev_data) {
     if (ctx->completed) return;
     const char *msg = (const char *)ev_data;
+    if (msg && strstr(msg, "DNS timeout") != NULL) {
+        http_client_notify_dns_timeout();
+    }
     set_pending_error(c, ctx, msg && msg[0] ? msg : "connection error");
 }
 
@@ -462,13 +466,22 @@ void http_client_init_tls_time(void) {
     if (wall_ms > uptime_ms) mg_boot_timestamp_ms = wall_ms - uptime_ms;
 }
 
-void http_client_init_dns(struct mg_mgr *mgr, char *buf, size_t buflen) {
-    if (!mgr || !buf || buflen < 25) return;
-    int found = 0;
+#define HTTP_DNS_REFRESH_COOLDOWN_MS 10000ULL
+
+static _Atomic int s_dns_timeout_pending = 0;
+
+void http_client_notify_dns_timeout(void) {
+    atomic_store_explicit(&s_dns_timeout_pending, 1, memory_order_relaxed);
+}
+
+static size_t read_resolv_servers(char servers[][64], size_t max_servers) {
+    size_t count = 0;
+    int has_fallback = 0;
     FILE *f = fopen("/etc/resolv.conf", "r");
     if (f) {
         char line[256];
-        while (fgets(line, sizeof(line), f)) {
+        size_t resolv_cap = max_servers > 1 ? max_servers - 1 : max_servers;
+        while (count < resolv_cap && fgets(line, sizeof(line), f)) {
             char *p = line;
             while (*p == ' ' || *p == '\t') p++;
             if (strncmp(p, "nameserver", 10) != 0) continue;
@@ -480,18 +493,70 @@ void http_client_init_dns(struct mg_mgr *mgr, char *buf, size_t buflen) {
             *end = '\0';
             struct in_addr addr;
             if (p[0] && inet_pton(AF_INET, p, &addr) == 1) {
-                snprintf(buf, buflen, "udp://%s:53", p);
-                found = 1;
-                break;
+                char candidate[64];
+                snprintf(candidate, sizeof(candidate), "udp://%s:53", p);
+                int dup = 0;
+                for (size_t i = 0; i < count; i++) {
+                    if (strcmp(servers[i], candidate) == 0) {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    snprintf(servers[count++], 64, "%s", candidate);
+                    if (strcmp(candidate, "udp://223.5.5.5:53") == 0) has_fallback = 1;
+                }
             }
         }
         fclose(f);
     }
-    if (!found) {
-        snprintf(buf, buflen, "%s", "udp://223.5.5.5:53");
+    if (!has_fallback && count < max_servers) {
+        snprintf(servers[count++], 64, "%s", "udp://223.5.5.5:53");
     }
-    mgr->dns4.url = buf;
-    MG_INFO(("dns4 resolver: %s", buf));
+    return count;
+}
+
+static void apply_dns_index(struct mg_mgr *mgr, struct http_dns_state *st) {
+    if (st->count == 0 || st->ns_index >= st->count) return;
+    const char *next_url = st->servers[st->ns_index];
+    if (strcmp(st->active_url, next_url) == 0 && mgr->dns4.url == st->active_url) return;
+    memcpy(st->active_url, next_url, sizeof(st->active_url));
+    st->active_url[sizeof(st->active_url) - 1] = '\0';
+    mgr->dns4.url = st->active_url;
+    if (mgr->dns4.c) {
+        mgr->dns4.c->is_closing = 1;
+        mgr->dns4.c = NULL;
+    }
+    MG_INFO(("dns4 resolver: %s", st->active_url));
+}
+
+void http_client_init_dns(struct mg_mgr *mgr, struct http_dns_state *st) {
+    if (!mgr || !st) return;
+    memset(st, 0, sizeof(*st));
+    atomic_store_explicit(&s_dns_timeout_pending, 0, memory_order_relaxed);
+    st->count = read_resolv_servers(st->servers, HTTP_DNS_MAX_SERVERS);
+    st->ns_index = 0;
+    apply_dns_index(mgr, st);
+}
+
+void http_client_poll_dns(struct mg_mgr *mgr, struct http_dns_state *st) {
+    if (!mgr || !st || mgr->active_dns_requests != NULL) return;
+    if (!atomic_exchange_explicit(&s_dns_timeout_pending, 0, memory_order_relaxed)) return;
+
+    uint64_t now = mg_millis();
+    if (st->last_refresh_ms != 0 && now - st->last_refresh_ms < HTTP_DNS_REFRESH_COOLDOWN_MS) {
+        return;
+    }
+    st->last_refresh_ms = now;
+
+    if (st->ns_index + 1 < st->count) {
+        st->ns_index++;
+    } else {
+        /* Completed a full round: reload /etc/resolv.conf and start from primary. */
+        st->count = read_resolv_servers(st->servers, HTTP_DNS_MAX_SERVERS);
+        st->ns_index = 0;
+    }
+    apply_dns_index(mgr, st);
 }
 
 static char *copy_str_or_empty(const char *s) {
