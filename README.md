@@ -11,10 +11,11 @@ agent.c/.h             agent 状态机与工具调用循环
 config.c/.h            配置加载与校验
 secret.c/.h            API Key 解析与脱敏
 extension/
-  memory.c/.h          JSONL 会话历史（append-only）
+  memory.c/.h          JSONL 会话历史（append-only）、双水位摘要压缩与应急截断
   skills.c/.h          SKILL.md 扫描与提示构建
-  shell.c/.h           受控 shell 子进程执行
-  tools.c/.h           工具注册表、OpenAI schema、Lua 工具
+  shell.c/.h           受控 shell 子进程执行（白名单环境、超时强杀、deny_patterns）
+  tools.c/.h           工具注册表、OpenAI schema、内置 read_file/write_file 与 Lua 工具
+  cron.c/.h            持久化定时任务（at_sec / every_sec，落盘至 cron/jobs.json）
   tool_worker.c/.h     工具子线程 + mongoose mg_wakeup 结果回传
 provider/
   openai.c/.h          OpenAI 兼容 Chat Completions
@@ -59,23 +60,27 @@ flowchart TD
     Channels <-->|"channel_ops / on_message / bind_turn / unbind_turn"| Agent["agent.c (agent_core + 提示词热加载 + 每通道状态机)"]
 
     subgraph Extensions["扩展层 (extension/)"]
-        Memory["memory.c (按 peer 隔离的 JSONL 持久化与双水位摘要压缩)"]
+        Memory["memory.c (按 peer 隔离的 JSONL 持久化、双水位摘要与应急降级)"]
         Skills["skills.c (SKILL.md 解析与系统提示构建)"]
-        Tools["tools.c (工具注册表与 OpenAI Schema)"]
-        Shell["shell.c (进程组隔离 + 白名单环境 + 超时/取消)"]
+        Tools["tools.c (工具注册表 + 沙箱 read_file/write_file + OpenAI Schema)"]
+        Shell["shell.c (进程组隔离 + 白名单环境 + deny_patterns + 超时/取消)"]
         Lua["lua_tool.c (受限 Lua 沙箱 + 内存/指令/深度限制)"]
+        Cron["cron.c (持久化定时任务 + 1s 调度器)"]
         Worker["tool_worker.c (按启用通道数自适应工作池 + mg_wakeup 通知)"]
     end
 
+    Claw -->|"1s 定时触发"| Cron
+    Cron -.->|"空闲时派发提示"| Agent
     Agent --> Memory
     Agent --> Skills
     Agent --> Worker
     Worker --> Tools
     Tools --> Shell
     Tools --> Lua
+    Tools --> Cron
 
     subgraph ProviderNet["模型与网络层 (provider/ & utils/)"]
-        OpenAI["openai.c (Chat Completions + SSE 增量解析)"]
+        OpenAI["openai.c (Chat Completions + SSE 增量解析 + 429/5xx 退避重试)"]
         HTTP["http_client.c (异步 HTTP/HTTPS + Chunked SSE + 系统 DNS)"]
         Mongoose["mongoose.c (事件循环 + mbedTLS + MQTT + WebSocket)"]
     end
@@ -189,7 +194,8 @@ make test
     "enabled": true,
     "timeout_sec": 15,
     "max_output_bytes": 65536,
-    "cwd": ""
+    "cwd": "",
+    "deny_patterns": ["rm -rf", "rm -fr", "mkfs", "dd if=", "/dev/sd", "shutdown", "reboot"]
   },
   "tui": {
     "enabled": true,
@@ -199,15 +205,16 @@ make test
 ```
 
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
-- `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 与企业微信通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。
+- `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 与企业微信通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。对 `429 / 502 / 503 / 504` 瞬态错误在未开始流式输出前自动退避重试最多 2 次。
 - HTTPS 使用 mongoose 的 mbedTLS 后端（`MG_TLS_MBED`）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖 OpenSSL 或系统 CA 文件）。
-- `workspace` 下包含 `AGENT.md`（系统提示词，不存在时回退内置默认提示词）、`SOUL.md`（助手人格与原则，可选）、`USER.md`（用户画像与偏好，可选）、`memory/MEMORY.md`（跨会话长期记忆，可选，上限 2 KB、超限时保留最新内容，也兼容 `workspace/MEMORY.md`，修改后下一轮对话自动热加载）、`skills/`、`tools/` 和运行时自动创建的 `sessions/`（JSONL 会话历史与微信同步游标）；`sessions_dir` 可单独配置会话文件目录，留空时默认 `<workspace>/sessions`。
-- `max_history_messages`（默认 40）与 `max_history_bytes`（默认 32768，范围 4096..1048576）共同作为会话历史高水位阈值：任意一项达到高水位时，下一轮请求前自动调用一次模型将前半段旧轮次摘要压缩为一条摘要对话并落盘，同时保留约 50% 的最新完整轮次作为低水位窗口，使后续多轮保持纯尾部追加以提升大模型 Prompt Cache 命中率；若摘要调用失败则自动回退为按完整轮次滑动裁剪。系统提示词每次固定位于 `messages[0]`，不受压缩影响。磁盘 JSONL 超过阈值（`max_history_messages * 4` 行或 4 MiB）或完成摘要压缩时原子重写，启动时读取尾部 8 MiB（跨边界行向前对齐到行首）；`/clear` 清空当前通道会话文件。
+- `workspace` 下包含 `AGENT.md`（系统提示词，不存在时回退内置默认提示词）、`SOUL.md`（助手人格与原则，可选）、`USER.md`（用户画像与偏好，可选）、`memory/MEMORY.md`（跨会话长期记忆，可选，上限 2 KB、超限时保留最新内容，也兼容 `workspace/MEMORY.md`，修改后下一轮对话自动热加载）、`skills/`、`tools/`、运行时自动创建的 `cron/jobs.json`（持久化定时任务）和 `sessions/`（JSONL 会话历史与微信同步游标）；`sessions_dir` 可单独配置会话文件目录，留空时默认 `<workspace>/sessions`。
+- 内置工具包含受限在 `workspace/` 目录内的 `read_file` / `write_file`（防 `..` 与符号链接逃逸，即使关闭 `shell` 也能安全更新 `USER.md` / `memory/MEMORY.md`）、持久化定时任务 `cron`（支持 `add` 的一次性 `at_sec` 或周期 `every_sec`、`list`、`remove`，由主循环 1 秒定时器在目标通道空闲时触发执行），以及可选的 `shell` 与 Lua 沙箱工具。
+- `max_history_messages`（默认 40）与 `max_history_bytes`（默认 32768，范围 4096..1048576）共同作为会话历史高水位阈值：任意一项达到高水位时，下一轮请求前自动调用一次模型将前半段旧轮次摘要压缩为一条摘要对话并落盘，同时保留约 50% 的最新完整轮次作为低水位窗口，使后续多轮保持纯尾部追加以提升大模型 Prompt Cache 命中率；若摘要调用失败则自动回退为按完整轮次滑动裁剪。单条进入上下文的 `tool_result` 上限为 16 KB（UTF-8 安全截断），若仍遇到模型返回上下文超限错误，会自动按完整轮次应急丢弃前半段旧历史并重试一次。系统提示词每次固定位于 `messages[0]`，不受压缩影响。磁盘 JSONL 超过阈值（`max_history_messages * 4` 行或 4 MiB）或完成摘要压缩时原子重写，启动时读取尾部 8 MiB（跨边界行向前对齐到行首）；`/clear` 清空当前通道会话文件。
 - MQTT 自定义 `reply_topic`、微信 `from_user_id` 与企业微信 `chatid`/`userid` 会作为独立 peer 会话隔离历史（`<sessions_dir>/<session>_<percent-encoded-peer>.jsonl`；超长 peer 名使用 `~<hash>` 独立标记与普通转义隔离，避免跨 peer 碰撞），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线；peer 会话表有界 LRU，空闲只读命令（`/help`、`/skills`、`/tools`、`/stop`）不占用 peer 槽位（`/clear` 会按需打开当前 peer 会话以清空历史）。
-- `shell.cwd` 留空时默认使用 `workspace` 目录。
+- `shell.cwd` 留空时默认使用 `workspace` 目录；`shell.deny_patterns` 支持自定义禁止执行的命令子串列表（不配置时加载默认高危规则，配置为 `[]` 时关闭拦截，详见 `config.example.json`）。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON，非 JSON 或缺少 `prompt`/`text` 的纯文本按原样作为提示词），回复发布到 `resp_topic` 或指定 `reply_topic`；`client_id` 配置为空字符串时启动时生成随机 `iot-claw-...` 客户端 ID。
-- `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息，通过 `ilink/bot/sendmessage` 回复；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`，可通过 `./iot-claw wechat_login` 交互式扫码获取并自动回填到 `config.json`。
-- `wecom` 通道：参考 PicoClaw 企业微信 AI Bot WebSocket 长连接协议（默认 `wss://openws.work.weixin.qq.com`），连接后通过 `aibot_subscribe` 认证并保持 30 秒 `ping` 心跳与指数退避重连；支持文本/语音转写/图文混排/引用消息、按 `chatid`/`userid` 隔离 peer 会话、以及 `aibot_respond_msg` 流式输出（500ms 节流，超时自动回退 `aibot_send_msg`）。Secret 支持配置 `wecom.secret` 或环境变量 `IOT_CLAW_WECOM_SECRET`。
+- `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息（收到图片/文件等非文本消息时回复友好提示），通过 `ilink/bot/sendmessage` 回复并自动维护 `sendtyping` 输入中状态；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`，可通过 `./iot-claw wechat_login` 交互式扫码获取并自动回填到 `config.json`。
+- `wecom` 通道：参考 PicoClaw 企业微信 AI Bot WebSocket 长连接协议（默认 `wss://openws.work.weixin.qq.com`），连接后通过 `aibot_subscribe` 认证并保持 30 秒 `ping` 心跳与指数退避重连；支持文本/语音转写/图文混排/引用消息（非文本消息回复友好提示）、按 `chatid`/`userid` 隔离 peer 会话、以及 `aibot_respond_msg` 跨工具调用多轮持续流式输出（中间轮次保持 `finish: false` 维持输入中状态，整轮结束发单次 `finish: true`，超时或定时推送自动走 `aibot_send_msg`）。Secret 支持配置 `wecom.secret` 或环境变量 `IOT_CLAW_WECOM_SECRET`。
 - 运行模式由命令行决定：默认 daemon 模式不启动 TUI，只运行配置中启用的 MQTT/微信/企业微信通道（若都未启用，会提示需启用后台通道或使用 `tui` 指令）；传 `tui` 指令时只启动 TUI，自动关闭后台通道。配置中的 `tui.session`、`mqtt.session`、`wechat.session`、`wecom.session` 分别对应各通道会话文件。
 
 ### 命令行
@@ -220,7 +227,7 @@ make test
 - `-w DIR`：覆盖 workspace 目录
 - `tui`：进入交互式 TUI 模式（仅启动 TUI，不启动 MQTT/微信等后台通道）；不加 `tui` 时默认为 daemon 模式，不启动 TUI，仅运行配置中启用的后台通道
 - `wechat_login`：执行微信 iLink Bot 扫码绑定流程，打印 `bot_token` 与 `base_url` 并自动回填到配置文件（无需配置模型 API Key）
-- `-v LEVEL`：mongoose 日志级别（0..4）
+- `-v LEVEL`：日志级别（0=关闭, 1=ERROR 默认, 2=INFO 业务轮次/工具/压缩/定时任务, 3=DEBUG 请求/响应/通道收发, 4=VERBOSE 含 Mongoose 底层日志；统一输出到 `stderr`）
 - `-h`：显示帮助
 
 ## 对话命令与 TUI 使用
@@ -291,8 +298,10 @@ return {
 `shell` 工具会把命令执行能力交给模型（`/bin/sh -c`），**请只在可信环境和可信模型配置下使用**。已做的限制：
 
 - 默认 15 秒超时，超时杀死整个子进程组；
-- 输出上限默认 65536 字节，最大 524288 字节，超出截断；
+- 支持通过 `shell.deny_patterns` 拦截高危命令（默认屏蔽 `rm -rf`/`mkfs`/`dd if=`/`shutdown`/`reboot` 等，可在 `config.json` 中自定义）；
+- 输出上限默认 65536 字节，最大 524288 字节，超出截断（进入模型上下文的单条工具结果截断至 16 KB）；
 - 默认工作目录为 workspace；
+- 内置 `read_file` / `write_file` 严格限制在 `workspace/` 目录内（校验 `realpath` 与符号链接，拒绝目录与越界访问），关闭 `shell` 时仍可安全维护 `USER.md` 与 `memory/MEMORY.md`；
 - 子进程使用环境变量白名单，绝不传递 `IOT_CLAW_API_KEY` 或名称含 `KEY`/`SECRET`/`TOKEN` 的变量；程序读取密钥后会擦除自身环境变量中的密钥值；
 - API Key 日志与错误信息脱敏。
 
