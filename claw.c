@@ -265,6 +265,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
     deps.cfg = &p->cfg;
     deps.skills = p->skills;
     deps.tools = p->tools;
+    deps.cron = p->cron;
     deps.executor = p->executor;
     deps.provider = p->provider;
     deps.request_exit = on_request_exit;

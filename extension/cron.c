@@ -364,6 +364,75 @@ int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t 
     return rc;
 }
 
+static int cron_job_matches_scope(const struct cron_job *j, const char *channel, const char *peer) {
+    if (channel && channel[0]) {
+        if (j->channel[0] && strcmp(j->channel, channel) != 0) return 0;
+    }
+    if (peer && peer[0]) {
+        if (strcmp(j->peer, peer) != 0) return 0;
+    } else if (channel && channel[0]) {
+        if (j->peer[0]) return 0;
+    }
+    return 1;
+}
+
+char *cron_store_format_list(struct cron_store *store, const char *channel, const char *peer) {
+    if (!store) return strdup("Cron jobs (0): none");
+    pthread_mutex_lock(&store->mu);
+    size_t matched = 0;
+    for (size_t i = 0; i < store->count; i++) {
+        if (cron_job_matches_scope(&store->jobs[i], channel, peer)) matched++;
+    }
+    size_t cap = 64 + matched * 256;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        pthread_mutex_unlock(&store->mu);
+        return NULL;
+    }
+    size_t len = (size_t)snprintf(out, cap, "Cron jobs (%zu):", matched);
+    if (matched == 0) {
+        snprintf(out + len, cap - len, " none");
+        pthread_mutex_unlock(&store->mu);
+        return out;
+    }
+    for (size_t i = 0; i < store->count; i++) {
+        const struct cron_job *j = &store->jobs[i];
+        if (!cron_job_matches_scope(j, channel, peer)) continue;
+        char sched[96];
+        if (j->cron_expr[0]) {
+            snprintf(sched, sizeof(sched), "cron=%s", j->cron_expr);
+        } else if (j->every_sec > 0) {
+            snprintf(sched, sizeof(sched), "every=%ds", j->every_sec);
+        } else {
+            snprintf(sched, sizeof(sched), "once");
+        }
+        len += (size_t)snprintf(out + len, cap - len, "\n- %s (%s, %s): %s",
+                                j->id, j->name, sched, j->prompt);
+        if (len >= cap) break;
+    }
+    pthread_mutex_unlock(&store->mu);
+    return out;
+}
+
+int cron_store_clear(struct cron_store *store, const char *channel, const char *peer) {
+    if (!store) return -1;
+    pthread_mutex_lock(&store->mu);
+    size_t kept = 0;
+    for (size_t i = 0; i < store->count; i++) {
+        if (!cron_job_matches_scope(&store->jobs[i], channel, peer)) {
+            if (kept != i) store->jobs[kept] = store->jobs[i];
+            kept++;
+        }
+    }
+    size_t removed = store->count - kept;
+    store->count = kept;
+    int rc = (removed > 0) ? save_jobs_locked(store) : 0;
+    pthread_mutex_unlock(&store->mu);
+    MG_INFO(("cron: cleared %zu jobs (ch=%s peer=%s)",
+             removed, channel ? channel : "*", peer ? peer : "-"));
+    return rc;
+}
+
 static cJSON *build_cron_parameters(void) {
     cJSON *params = cJSON_CreateObject();
     if (!params) return NULL;
@@ -430,9 +499,14 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
     const char *action = act_j->valuestring;
 
     if (strcmp(action, "list") == 0) {
+        const cJSON *ch_j = cJSON_GetObjectItemCaseSensitive(args, "channel");
+        const cJSON *peer_j = cJSON_GetObjectItemCaseSensitive(args, "peer");
+        const char *scope_ch = (cJSON_IsString(ch_j) && ch_j->valuestring) ? ch_j->valuestring : NULL;
+        const char *scope_peer = (cJSON_IsString(peer_j) && peer_j->valuestring) ? peer_j->valuestring : NULL;
         cJSON *arr = cJSON_CreateArray();
         pthread_mutex_lock(&s->mu);
         for (size_t i = 0; i < s->count; i++) {
+            if (!cron_job_matches_scope(&s->jobs[i], scope_ch, scope_peer)) continue;
             cJSON *obj = cJSON_CreateObject();
             cJSON_AddStringToObject(obj, "id", s->jobs[i].id);
             cJSON_AddStringToObject(obj, "name", s->jobs[i].name);
@@ -456,6 +530,10 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
 
     if (strcmp(action, "remove") == 0) {
         const cJSON *id_j = cJSON_GetObjectItemCaseSensitive(args, "id");
+        const cJSON *ch_j = cJSON_GetObjectItemCaseSensitive(args, "channel");
+        const cJSON *peer_j = cJSON_GetObjectItemCaseSensitive(args, "peer");
+        const char *scope_ch = (cJSON_IsString(ch_j) && ch_j->valuestring) ? ch_j->valuestring : NULL;
+        const char *scope_peer = (cJSON_IsString(peer_j) && peer_j->valuestring) ? peer_j->valuestring : NULL;
         if (!cJSON_IsString(id_j) || !id_j->valuestring || !id_j->valuestring[0]) {
             cJSON_Delete(args);
             if (is_error) *is_error = 1;
@@ -464,7 +542,8 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         int removed = 0;
         pthread_mutex_lock(&s->mu);
         for (size_t i = 0; i < s->count; i++) {
-            if (strcmp(s->jobs[i].id, id_j->valuestring) == 0) {
+            if (strcmp(s->jobs[i].id, id_j->valuestring) == 0 &&
+                cron_job_matches_scope(&s->jobs[i], scope_ch, scope_peer)) {
                 if (i + 1 < s->count) {
                     memmove(&s->jobs[i], &s->jobs[i + 1],
                             (s->count - i - 1) * sizeof(s->jobs[0]));

@@ -3,6 +3,7 @@
 
 #include "channel/channel.h"
 #include "config.h"
+#include "extension/cron.h"
 #include "extension/memory.h"
 #include "extension/skills.h"
 #include "extension/tool_worker.h"
@@ -25,6 +26,7 @@ struct agent_deps {
     const struct claw_config *cfg;
     const struct skills *skills;
     struct tool_registry *tools;
+    struct cron_store *cron;
     struct tool_executor *executor;
     struct provider *provider;
     agent_exit_fn request_exit;

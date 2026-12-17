@@ -46,6 +46,7 @@ struct agent_core {
     const struct claw_config *cfg;
     const struct skills *skills;
     struct tool_registry *tools;
+    struct cron_store *cron;
     struct tool_executor *executor;
     struct provider *provider;
     agent_exit_fn request_exit;
@@ -79,6 +80,7 @@ struct agent_session {
     int compact_split_idx;
     int manual_compact;
     int emergency_retried;
+    int is_cron_turn;
 };
 
 struct turn_cb_ctx {
@@ -141,6 +143,7 @@ static void session_reset_turn(struct agent_session *s) {
     s->compact_split_idx = 0;
     s->manual_compact = 0;
     s->emergency_retried = 0;
+    s->is_cron_turn = 0;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->state = AGENT_IDLE;
@@ -259,17 +262,22 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
         cJSON *cargs = cJSON_Parse(args_json);
         if (cJSON_IsObject(cargs)) {
             const cJSON *act = cJSON_GetObjectItemCaseSensitive(cargs, "action");
-            if (cJSON_IsString(act) && act->valuestring && strcmp(act->valuestring, "add") == 0) {
+            if (cJSON_IsString(act) && act->valuestring &&
+                (strcmp(act->valuestring, "add") == 0 ||
+                 strcmp(act->valuestring, "list") == 0 ||
+                 strcmp(act->valuestring, "remove") == 0)) {
+                int force_scope = (strcmp(act->valuestring, "add") != 0);
                 const cJSON *ch_j = cJSON_GetObjectItemCaseSensitive(cargs, "channel");
-                if (!cJSON_IsString(ch_j) || !ch_j->valuestring || !ch_j->valuestring[0]) {
+                if (force_scope || !cJSON_IsString(ch_j) || !ch_j->valuestring || !ch_j->valuestring[0]) {
                     cJSON_DeleteItemFromObjectCaseSensitive(cargs, "channel");
                     cJSON_AddStringToObject(cargs, "channel", session_ch_name(s));
                 }
                 const cJSON *peer_j = cJSON_GetObjectItemCaseSensitive(cargs, "peer");
-                if ((!cJSON_IsString(peer_j) || !peer_j->valuestring || !peer_j->valuestring[0]) &&
-                    s->active_peer && s->active_peer[0]) {
+                if (force_scope || !cJSON_IsString(peer_j) || !peer_j->valuestring || !peer_j->valuestring[0]) {
                     cJSON_DeleteItemFromObjectCaseSensitive(cargs, "peer");
-                    cJSON_AddStringToObject(cargs, "peer", s->active_peer);
+                    if (s->active_peer && s->active_peer[0]) {
+                        cJSON_AddStringToObject(cargs, "peer", s->active_peer);
+                    }
                 }
                 char *updated = cJSON_PrintUnformatted(cargs);
                 if (updated) {
@@ -695,6 +703,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
                 "  /help - show this help\n"
                 "  /skills - list available skills\n"
                 "  /tools - list available tools\n"
+                "  /cron [clear] - list or clear scheduled cron jobs\n"
                 "  /stop - stop the current running task\n"
                 "  /compact - compact conversation history into a summary\n"
                 "  /clear - clear conversation history\n"
@@ -706,6 +715,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
                 "  /help - show this help\n"
                 "  /skills - list available skills\n"
                 "  /tools - list available tools\n"
+                "  /cron [clear] - list or clear scheduled cron jobs\n"
                 "  /stop - stop the current running task\n"
                 "  /compact - compact conversation history into a summary\n"
                 "  /clear - clear conversation history",
@@ -721,6 +731,20 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
         char *text = tools_format_list(s->core->tools);
         channel_send(ch, text ? text : "failed to list tools", text ? 0 : 1);
         free(text);
+        channel_prompt(ch);
+    } else if (strcmp(msg, "/cron") == 0 || strcmp(msg, "/cron list") == 0) {
+        const char *peer = s->ch ? s->ch->inbound_peer : NULL;
+        char *text = cron_store_format_list(s->core->cron, session_ch_name(s), peer);
+        channel_send(ch, text ? text : "failed to list cron jobs", text ? 0 : 1);
+        free(text);
+        channel_prompt(ch);
+    } else if (strcmp(msg, "/cron clear") == 0) {
+        const char *peer = s->ch ? s->ch->inbound_peer : NULL;
+        if (s->core->cron && cron_store_clear(s->core->cron, session_ch_name(s), peer) == 0) {
+            channel_send(ch, "cron jobs cleared", 0);
+        } else {
+            channel_send(ch, "failed to clear cron jobs", 1);
+        }
         channel_prompt(ch);
     } else if (strcmp(msg, "/stop") == 0) {
         channel_send(ch, "no active task", 0);
@@ -829,6 +853,11 @@ static void agent_handle_message(struct channel *ch, const char *text, void *ud)
         channel_prompt(s->ch);
         free(msg);
         return;
+    }
+    if (s->state != AGENT_IDLE && s->is_cron_turn && strcmp(msg, "/stop") != 0) {
+        MG_INFO(("agent: preempting cron turn for user input ch=%s", session_ch_name(s)));
+        s->turn_id++;
+        session_reset_turn(s);
     }
     if (s->state != AGENT_IDLE) {
         if (strcmp(msg, "/stop") == 0) {
@@ -1075,6 +1104,7 @@ struct agent_core *agent_core_create(const struct agent_deps *deps) {
     core->cfg = deps->cfg;
     core->skills = deps->skills;
     core->tools = deps->tools;
+    core->cron = deps->cron;
     core->executor = deps->executor;
     core->provider = deps->provider;
     core->request_exit = deps->request_exit;
@@ -1133,6 +1163,7 @@ void agent_session_cancel(struct agent_session *s) {
     s->compact_split_idx = 0;
     s->manual_compact = 0;
     s->emergency_retried = 0;
+    s->is_cron_turn = 0;
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->exit_pending = 0;
@@ -1144,6 +1175,7 @@ int agent_session_trigger_prompt(struct agent_session *s, const char *peer, cons
     if (select_peer_memory(s, peer) != 0) return -1;
     const char *prev_peer = s->ch ? s->ch->inbound_peer : NULL;
     if (s->ch) s->ch->inbound_peer = (peer && peer[0]) ? peer : NULL;
+    s->is_cron_turn = 1;
     start_task(s, prompt, peer);
     if (s->ch) s->ch->inbound_peer = prev_peer;
     return 0;

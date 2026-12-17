@@ -59,5 +59,6 @@ config.json
 /iot-claw
 /build/
 /workspace/sessions/
+/workspace/cron/
 __pycache__/
 *.pyc

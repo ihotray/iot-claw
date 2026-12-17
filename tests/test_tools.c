@@ -528,6 +528,26 @@ static void test_cron_store_and_tool(void) {
     free(r);
 
     r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"name\":\"bob_job\",\"prompt\":\"bob report\",\"cron_expr\":\"0 10 * * *\",\"channel\":\"wecom\",\"peer\":\"bob\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 0 && strstr(r, "job_3") != NULL);
+    free(r);
+
+    /* Session-scoped list & clear must only affect the caller's channel/peer. */
+    char *alice_list = cron_store_format_list(store, "wecom", "alice");
+    TEST_ASSERT(alice_list != NULL && strstr(alice_list, "morning report") != NULL);
+    TEST_ASSERT(strstr(alice_list, "bob report") == NULL);
+    free(alice_list);
+
+    TEST_ASSERT(cron_store_clear(store, "wecom", "alice") == 0);
+    alice_list = cron_store_format_list(store, "wecom", "alice");
+    TEST_ASSERT(alice_list != NULL && strstr(alice_list, "Cron jobs (0): none") != NULL);
+    free(alice_list);
+    char *bob_list = cron_store_format_list(store, "wecom", "bob");
+    TEST_ASSERT(bob_list != NULL && strstr(bob_list, "bob report") != NULL);
+    free(bob_list);
+
+    r = tools_execute_blocking(reg, "cron",
         "{\"action\":\"add\",\"name\":\"bad\",\"prompt\":\"x\",\"cron_expr\":\"99 9 * * *\"}",
         &err);
     TEST_ASSERT(r != NULL && err == 1);

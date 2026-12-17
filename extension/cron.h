@@ -29,5 +29,7 @@ time_t cron_expr_next(const char *expr, time_t after);
 int cron_store_peek_due(struct cron_store *store, time_t now, size_t *cursor, struct cron_due_job *out);
 /* Mark a previously peeked due job as dispatched (deletes one-shot or advances recurring). */
 int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t now);
+char *cron_store_format_list(struct cron_store *store, const char *channel, const char *peer);
+int cron_store_clear(struct cron_store *store, const char *channel, const char *peer);
 
 #endif
