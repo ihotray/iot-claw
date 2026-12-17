@@ -59,6 +59,7 @@ struct wecom_channel {
     uint64_t task_last_stream_at;
     int task_stream_opened;
     int task_stream_finished;
+    int task_need_sep;
 
     char *stream_buf;
     size_t stream_len;
@@ -577,6 +578,7 @@ static void wecom_bind_turn(struct channel *ch) {
     w->task_last_stream_at = 0;
     w->task_stream_opened = 0;
     w->task_stream_finished = 0;
+    w->task_need_sep = 0;
     w->stream_len = 0;
     if (w->stream_buf) w->stream_buf[0] = '\0';
 
@@ -588,9 +590,17 @@ static void wecom_bind_turn(struct channel *ch) {
 static void wecom_unbind_turn(struct channel *ch) {
     struct wecom_channel *w = (struct wecom_channel *)ch->ctx;
     if (!w) return;
-    if (w->task_stream_opened && !w->task_stream_finished && w->task_req_id[0]) {
+    if (!w->task_stream_finished &&
+        (w->task_stream_opened || (w->stream_buf && w->stream_len > 0))) {
         const char *closing = (w->stream_buf && w->stream_len > 0) ? w->stream_buf : "";
-        (void)send_stream_frame(w, w->task_req_id, w->task_stream_id, 1, closing);
+        uint64_t now = mg_millis();
+        int rc = -1;
+        if (w->task_req_id[0] && now - w->task_started_at <= WECOM_STREAM_MAX_DURATION_MS) {
+            rc = send_stream_frame(w, w->task_req_id, w->task_stream_id, 1, closing);
+        }
+        if (rc != 0 && closing[0] && w->task_chat_id[0]) {
+            (void)send_active_push(w, w->task_chat_id, w->task_chat_type, closing);
+        }
     }
     w->task_req_id[0] = '\0';
     w->task_chat_id[0] = '\0';
@@ -600,8 +610,40 @@ static void wecom_unbind_turn(struct channel *ch) {
     w->task_last_stream_at = 0;
     w->task_stream_opened = 0;
     w->task_stream_finished = 0;
+    w->task_need_sep = 0;
     w->stream_len = 0;
     if (w->stream_buf) w->stream_buf[0] = '\0';
+}
+
+static int wecom_stream_append(struct wecom_channel *w, const char *data, size_t len) {
+    if (!data || len == 0) return 0;
+    if (w->stream_len >= WECOM_MAX_STREAM_BYTES) return 0;
+
+    size_t avail = WECOM_MAX_STREAM_BYTES - w->stream_len;
+    size_t take = len;
+    if (take > avail) {
+        take = avail;
+        if (take > 0 && (((unsigned char)data[take]) & 0xC0) == 0x80) {
+            while (take > 0 && (((unsigned char)data[take - 1]) & 0xC0) == 0x80) {
+                take--;
+            }
+            if (take > 0) take--;
+        }
+    }
+    if (take == 0) return 0;
+
+    if (w->stream_len + take + 1 > w->stream_cap) {
+        size_t ncap = w->stream_cap ? w->stream_cap * 2 : 1024;
+        while (ncap < w->stream_len + take + 1) ncap *= 2;
+        char *nb = (char *)realloc(w->stream_buf, ncap);
+        if (!nb) return -1;
+        w->stream_buf = nb;
+        w->stream_cap = ncap;
+    }
+    memcpy(w->stream_buf + w->stream_len, data, take);
+    w->stream_len += take;
+    w->stream_buf[w->stream_len] = '\0';
+    return 0;
 }
 
 static int wecom_send_delta(struct channel *ch, const char *delta, size_t len) {
@@ -609,32 +651,13 @@ static int wecom_send_delta(struct channel *ch, const char *delta, size_t len) {
     if (!w || w->stopped || !delta || len == 0) return -1;
     if (!w->task_req_id[0] || w->task_stream_finished) return -1;
 
-    if (w->stream_len < WECOM_MAX_STREAM_BYTES) {
-        size_t avail = WECOM_MAX_STREAM_BYTES - w->stream_len;
-        size_t take = len;
-        if (take > avail) {
-            take = avail;
-            if (take > 0 && (((unsigned char)delta[take]) & 0xC0) == 0x80) {
-                while (take > 0 && (((unsigned char)delta[take - 1]) & 0xC0) == 0x80) {
-                    take--;
-                }
-                if (take > 0) take--;
-            }
-        }
-        if (take > 0) {
-            if (w->stream_len + take + 1 > w->stream_cap) {
-                size_t ncap = w->stream_cap ? w->stream_cap * 2 : 1024;
-                while (ncap < w->stream_len + take + 1) ncap *= 2;
-                char *nb = (char *)realloc(w->stream_buf, ncap);
-                if (!nb) return -1;
-                w->stream_buf = nb;
-                w->stream_cap = ncap;
-            }
-            memcpy(w->stream_buf + w->stream_len, delta, take);
-            w->stream_len += take;
-            w->stream_buf[w->stream_len] = '\0';
+    if (w->task_need_sep) {
+        w->task_need_sep = 0;
+        if (w->stream_len > 0) {
+            (void)wecom_stream_append(w, "\n\n", 2);
         }
     }
+    if (wecom_stream_append(w, delta, len) != 0) return -1;
 
     uint64_t now = mg_millis();
     if (now - w->task_started_at <= WECOM_STREAM_MAX_DURATION_MS &&
@@ -651,16 +674,19 @@ static void wecom_send_end(struct channel *ch) {
     struct wecom_channel *w = (struct wecom_channel *)ch->ctx;
     if (!w || w->stopped || w->task_stream_finished) return;
 
-    const char *content = (w->stream_buf && w->stream_len > 0) ? w->stream_buf : "";
-    uint64_t now = mg_millis();
-    int rc = -1;
-    if (w->task_req_id[0] && now - w->task_started_at <= WECOM_STREAM_MAX_DURATION_MS) {
-        rc = send_stream_frame(w, w->task_req_id, w->task_stream_id, 1, content);
+    /* Flush accumulated content with finish=false so WeCom keeps the
+     * streaming/typing indicator active across tool-call rounds. The final
+     * finish=true frame is emitted once in wecom_unbind_turn(). */
+    if (w->stream_buf && w->stream_len > 0) {
+        uint64_t now = mg_millis();
+        if (w->task_req_id[0] && now - w->task_started_at <= WECOM_STREAM_MAX_DURATION_MS) {
+            if (send_stream_frame(w, w->task_req_id, w->task_stream_id, 0, w->stream_buf) == 0) {
+                w->task_stream_opened = 1;
+                w->task_last_stream_at = now;
+            }
+        }
+        w->task_need_sep = 1;
     }
-    if (rc != 0 && content[0] && w->task_chat_id[0]) {
-        (void)send_active_push(w, w->task_chat_id, w->task_chat_type, content);
-    }
-    w->task_stream_finished = 1;
 }
 
 static int wecom_send(struct channel *ch, const char *text, int is_error) {
@@ -690,6 +716,9 @@ static int wecom_send(struct channel *ch, const char *text, int is_error) {
     const char *chat_id = w->task_chat_id[0] ? w->task_chat_id : w->inbound_chat_id;
     unsigned int chat_type = w->task_chat_id[0] ? w->task_chat_type : w->inbound_chat_type;
     if (chat_id && chat_id[0]) {
+        if (!w->ch.in_inbound && w->task_chat_id[0]) {
+            w->task_stream_finished = 1;
+        }
         return send_active_push(w, chat_id, chat_type, text);
     }
     return -1;

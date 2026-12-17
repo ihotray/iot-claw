@@ -2609,6 +2609,33 @@ class IntegrationTests(unittest.TestCase):
                                 frame["headers"]["req_id"] == "req-voice" and
                                 frame["body"]["stream"]["finish"]):
                             break
+
+                    # 5. Multi-round turn (preamble + tool_call + final reply):
+                    #    intermediate preamble must stay finish=False so WeCom
+                    #    keeps the typing/streaming indicator alive across rounds.
+                    ws_send_text(conn, {
+                        "cmd": "aibot_msg_callback",
+                        "headers": {"req_id": "req-multi"},
+                        "body": {
+                            "msgid": "mid-multi",
+                            "aibotid": "bot-wecom",
+                            "from": {"userid": "alice"},
+                            "msgtype": "text",
+                            "text": {"content": "check date"},
+                        },
+                    })
+                    while True:
+                        frame = json.loads(ws_read_text(conn))
+                        respond_frames.append(frame)
+                        ws_send_text(conn, {
+                            "headers": {"req_id": frame["headers"]["req_id"]},
+                            "errcode": 0,
+                            "errmsg": "ok",
+                        })
+                        if (frame.get("cmd") == "aibot_respond_msg" and
+                                frame["headers"]["req_id"] == "req-multi" and
+                                frame["body"]["stream"]["finish"]):
+                            break
                     all_done.set()
             except Exception as e:
                 server_err.append(e)
@@ -2631,6 +2658,21 @@ class IntegrationTests(unittest.TestCase):
                 "sse_chunks": [
                     'data: {"choices":[{"delta":{"role":"assistant","content":"Voice "}}]}\n\n',
                     'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n',
+                    "data: [DONE]\n\n",
+                ],
+            },
+            {
+                "status": 200,
+                "sse_chunks": [
+                    'data: {"choices":[{"delta":{"role":"assistant","content":"Checking..."}}]}\n\n',
+                    'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_m1","type":"function","function":{"name":"shell","arguments":"{\\"cmd\\":\\"echo ok\\"}"}}]}}]}\n\n',
+                    "data: [DONE]\n\n",
+                ],
+            },
+            {
+                "status": 200,
+                "sse_chunks": [
+                    'data: {"choices":[{"delta":{"role":"assistant","content":"All done."}}]}\n\n',
                     "data: [DONE]\n\n",
                 ],
             },
@@ -2676,8 +2718,19 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(rv_frames[-1]["body"]["stream"]["finish"])
         self.assertEqual(rv_frames[-1]["body"]["stream"]["content"], "Voice OK")
 
-        # Duplicate msgid was ignored: only 2 LLM calls total (hello wecom + voice prompt)
-        self.assertEqual(len(self.server.get_requests()), 2)
+        # Multi-round tool call reply: preamble flushed with finish=False, single finish=True at end
+        rm_frames = [f for f in respond_frames if f["headers"]["req_id"] == "req-multi"]
+        self.assertGreaterEqual(len(rm_frames), 3)
+        self.assertTrue(all(not f["body"]["stream"]["finish"] for f in rm_frames[:-1]))
+        self.assertTrue(any(
+            not f["body"]["stream"]["finish"] and f["body"]["stream"].get("content") == "Checking..."
+            for f in rm_frames[:-1]
+        ))
+        self.assertTrue(rm_frames[-1]["body"]["stream"]["finish"])
+        self.assertEqual(rm_frames[-1]["body"]["stream"]["content"], "Checking...\n\nAll done.")
+
+        # Duplicate msgid was ignored: 4 LLM calls total (hello + voice + 2 rounds for multi)
+        self.assertEqual(len(self.server.get_requests()), 4)
 
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
