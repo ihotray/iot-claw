@@ -744,19 +744,19 @@ static void wechat_stop(struct channel *ch) {
         w->poll_timer = NULL;
     }
     if (w->poll_conn) {
-        w->poll_conn->is_closing = 1;
+        http_client_abort(w->poll_conn);
         w->poll_conn = NULL;
     }
     stop_typing_timer(w);
     if (w->getconfig_conn) {
-        w->getconfig_conn->is_closing = 1;
+        http_client_abort(w->getconfig_conn);
         w->getconfig_conn = NULL;
     }
     w->typing_active = 0;
     w->typing_sent = 0;
     for (struct wechat_send_job *job = w->send_jobs; job; job = job->next) {
         if (job->conn) {
-            job->conn->is_closing = 1;
+            http_client_abort(job->conn);
             job->conn = NULL;
         }
         if (job->retry_timer) {

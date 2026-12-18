@@ -650,6 +650,9 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         j->every_sec = every_sec > 0 ? every_sec : 0;
         j->next_run = first_run;
         int saved = save_jobs_locked(s);
+        if (saved != 0 && s->count > 0) {
+            s->count--;
+        }
         pthread_mutex_unlock(&s->mu);
         cJSON_Delete(args);
         if (saved != 0) {

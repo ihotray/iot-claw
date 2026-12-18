@@ -42,6 +42,7 @@ struct provider_call {
     size_t req_body_len;
     char *req_headers;
     int retries;
+    int cancelled;
     provider_delta_fn on_delta;
     provider_done_fn done;
     void *userdata;
@@ -430,15 +431,12 @@ static int start_call_http(struct provider_call *pc) {
 static void on_retry_timer(void *arg) {
     struct provider_call *pc = (struct provider_call *)arg;
     if (!pc || !pc->p) return;
-    if (pc->retry_timer) {
-        mg_timer_free(&pc->p->mgr->timers, pc->retry_timer);
-        mg_free(pc->retry_timer);
-        pc->retry_timer = NULL;
-    }
-    if (start_call_http(pc) != 0) {
+    /* MG_TIMER_ONCE timers are auto-deleted by mg_timer_poll() after this callback returns. */
+    pc->retry_timer = NULL;
+    if (pc->cancelled || start_call_http(pc) != 0) {
         struct provider_result res;
         memset(&res, 0, sizeof(res));
-        res.error = strdup("failed to start HTTP retry");
+        res.error = strdup(pc->cancelled ? "request cancelled" : "failed to start HTTP retry");
         unlink_call(pc->p, pc);
         pc->done(pc->userdata, res);
         provider_call_free(pc);
@@ -451,9 +449,9 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
     pc->conn = NULL;
     MG_DEBUG(("openai: response status=%d streamed=%d bytes=%zu",
               resp ? resp->status : 0, resp ? resp->streamed : 0, resp ? resp->body_len : 0));
-    int dns_retry = (resp && resp->error && !resp->streamed && pc->retries == 0 &&
+    int dns_retry = (!pc->cancelled && resp && resp->error && !resp->streamed && pc->retries == 0 &&
                      strstr(resp->error, "DNS timeout") != NULL);
-    int http_retry = (resp && !resp->error && !resp->streamed &&
+    int http_retry = (!pc->cancelled && resp && !resp->error && !resp->streamed &&
                       is_retryable_status(resp->status) && pc->retries < OPENAI_MAX_RETRIES);
     if (dns_retry || http_retry) {
         unsigned delay_ms = 500U << pc->retries;
@@ -556,11 +554,20 @@ static void openai_cancel_op(struct provider *base, void *userdata) {
     if (!p) return;
     for (struct provider_call *pc = p->calls; pc; pc = pc->next) {
         if (pc->userdata == userdata) {
+            pc->cancelled = 1;
             if (pc->conn) {
                 pc->conn->is_closing = 1;
             } else if (pc->retry_timer) {
+                provider_done_fn done = pc->done;
+                void *ud = pc->userdata;
                 unlink_call(p, pc);
                 provider_call_free(pc);
+                if (done) {
+                    struct provider_result res;
+                    memset(&res, 0, sizeof(res));
+                    res.error = strdup("request cancelled");
+                    done(ud, res);
+                }
             }
             return;
         }
@@ -573,8 +580,19 @@ static void openai_destroy_op(struct provider *base) {
     while (p->calls) {
         struct provider_call *pc = p->calls;
         p->calls = pc->next;
-        if (pc->conn) pc->conn->is_closing = 1;
+        if (pc->conn) {
+            http_client_abort(pc->conn);
+            pc->conn = NULL;
+        }
+        provider_done_fn done = pc->done;
+        void *ud = pc->userdata;
         provider_call_free(pc);
+        if (done) {
+            struct provider_result res;
+            memset(&res, 0, sizeof(res));
+            res.error = strdup("provider destroyed");
+            done(ud, res);
+        }
     }
     free(p->chat_url);
     free(p->api_key);

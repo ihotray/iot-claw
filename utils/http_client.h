@@ -35,6 +35,9 @@ int http_request_async_conn(struct mg_mgr *mgr, const struct http_request *req,
                             http_done_fn done, void *userdata,
                             struct mg_connection **out_conn);
 
+/* Detach callbacks and close an in-flight HTTP connection without invoking done/on_chunk. */
+void http_client_abort(struct mg_connection *c);
+
 /* Reset the streaming idle deadline only after real parsed output activity. */
 void http_client_extend_timeout(struct mg_connection *c, int timeout_sec);
 

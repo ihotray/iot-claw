@@ -2735,6 +2735,37 @@ class IntegrationTests(unittest.TestCase):
         # Duplicate msgid was ignored: 4 LLM calls total (hello + voice + 2 rounds for multi)
         self.assertEqual(len(self.server.get_requests()), 4)
 
+    def test_provider_retry_and_cancel_during_retry_backoff(self):
+        self.server.script([
+            {"status": 503, "body": {"error": {"message": "temporary unavailable"}}},
+            text_response("Recovered after retry"),
+            {"status": 503, "body": {"error": {"message": "temporary unavailable 2"}}},
+        ])
+        cw = self.start_session()
+
+        # 1) 503 -> retry_timer fires -> 200 succeeds cleanly (regression for MG_TIMER_ONCE UAF/double-free)
+        cw.send("trigger retry")
+        out = cw.read_prompt(timeout=8)
+        self.assertIn("Recovered after retry", out)
+        self.assertEqual(len(self.server.get_requests()), 2)
+
+        # 2) 503 -> /stop during 500ms retry backoff -> no retry fires and no turn_cb_ctx leak
+        cw.send("cancel during backoff")
+        deadline = time.time() + 5.0
+        while len(self.server.get_requests()) < 3 and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(self.server.get_requests()), 3)
+        time.sleep(0.08)
+        cw.send("/stop")
+        out2 = cw.read_prompt(timeout=5)
+        self.assertIn("stopped", out2)
+        time.sleep(0.7)
+        self.assertEqual(len(self.server.get_requests()), 3)
+
+        cw.send("/exit")
+        code, _ = cw.wait_and_read(timeout=5)
+        self.assertEqual(code, 0)
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)

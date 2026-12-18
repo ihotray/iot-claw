@@ -616,6 +616,18 @@ int http_request_async(struct mg_mgr *mgr, const struct http_request *req,
     return http_request_async_conn(mgr, req, done, userdata, NULL);
 }
 
+void http_client_abort(struct mg_connection *c) {
+    if (!c) return;
+    struct http_ctx *ctx = (struct http_ctx *)c->fn_data;
+    if (ctx) {
+        ctx->on_chunk = NULL;
+        ctx->done = NULL;
+        ctx->userdata = NULL;
+        ctx->completed = 1;
+    }
+    c->is_closing = 1;
+}
+
 void http_client_extend_timeout(struct mg_connection *c, int timeout_sec) {
     if (!c || !c->fn_data) return;
     struct http_ctx *ctx = (struct http_ctx *)c->fn_data;
