@@ -9,7 +9,7 @@ LTO ?= 0
 TLS ?= wolfssl
 
 IS_CROSS := $(if $(or $(CROSS_COMPILE),$(PKG_CONFIG_SYSROOT_DIR),$(STAGING_DIR)),1,0)
-USE_PKG_CONFIG := $(if $(filter 0,$(IS_CROSS)),1,$(if $(or $(PKG_CONFIG_LIBDIR),$(PKG_CONFIG_SYSROOT_DIR),$(filter-out pkg-config,$(PKG_CONFIG))),1,0))
+USE_PKG_CONFIG := $(if $(filter 0,$(IS_CROSS)),1,$(if $(or $(PKG_CONFIG_LIBDIR),$(PKG_CONFIG_SYSROOT_DIR),$(PKG_CONFIG_PATH),$(filter-out pkg-config,$(PKG_CONFIG))),1,0))
 
 ifeq ($(TLS),wolfssl)
 ifeq ($(USE_PKG_CONFIG),1)
@@ -18,7 +18,8 @@ WOLFSSL_INCLUDEDIR := $(shell $(WOLFSSL_PC) --variable=includedir wolfssl 2>/dev
 WOLFSSL_PC_CFLAGS := $(shell $(WOLFSSL_PC) --cflags wolfssl 2>/dev/null)
 WOLFSSL_PC_LIBS := $(shell $(WOLFSSL_PC) --libs wolfssl 2>/dev/null)
 endif
-WOLFSSL_INC_FLAG := $(if $(WOLFSSL_INCLUDEDIR),-I$(PKG_CONFIG_SYSROOT_DIR)$(WOLFSSL_INCLUDEDIR)/wolfssl,$(if $(filter 0,$(IS_CROSS)),-I/usr/include/wolfssl,))
+WOLFSSL_INC_DIR := $(if $(and $(PKG_CONFIG_SYSROOT_DIR),$(filter $(PKG_CONFIG_SYSROOT_DIR)%,$(WOLFSSL_INCLUDEDIR))),$(WOLFSSL_INCLUDEDIR),$(PKG_CONFIG_SYSROOT_DIR)$(WOLFSSL_INCLUDEDIR))
+WOLFSSL_INC_FLAG := $(if $(WOLFSSL_INCLUDEDIR),-I$(WOLFSSL_INC_DIR)/wolfssl,$(if $(STAGING_DIR),-I$(STAGING_DIR)/usr/include/wolfssl,$(if $(filter 0,$(IS_CROSS)),-I/usr/include/wolfssl,)))
 WOLFSSL_CFLAGS ?= $(strip $(WOLFSSL_INC_FLAG) $(WOLFSSL_PC_CFLAGS) -include wolfssl/options.h)
 WOLFSSL_LIBS ?= $(if $(WOLFSSL_PC_LIBS),$(WOLFSSL_PC_LIBS),-lwolfssl)
 TLS_CPPFLAGS := -DMG_TLS=MG_TLS_WOLFSSL -DOPENSSL_VERSION_NUMBER=0x10100000L $(WOLFSSL_CFLAGS)
@@ -49,12 +50,12 @@ $(error Unsupported TLS=$(TLS) (expected: wolfssl, mbedtls, openssl, builtin))
 endif
 
 ifeq ($(USE_PKG_CONFIG),1)
-LUA_PC_CFLAGS := $(shell $(PKG_CONFIG) --cflags lua5.1 2>/dev/null || $(PKG_CONFIG) --cflags lua-5.1 2>/dev/null)
-LUA_PC_LIBS := $(shell $(PKG_CONFIG) --libs lua5.1 2>/dev/null || $(PKG_CONFIG) --libs lua-5.1 2>/dev/null)
+LUA_PC_PKG := $(shell if $(PKG_CONFIG) --exists lua5.1 2>/dev/null; then echo lua5.1; elif $(PKG_CONFIG) --exists lua-5.1 2>/dev/null; then echo lua-5.1; elif $(PKG_CONFIG) --exists 'lua >= 5.1' 'lua < 5.2' 2>/dev/null; then echo lua; fi)
+LUA_PC_CFLAGS := $(if $(LUA_PC_PKG),$(shell $(PKG_CONFIG) --cflags $(LUA_PC_PKG) 2>/dev/null))
+LUA_PC_LIBS := $(if $(LUA_PC_PKG),$(shell $(PKG_CONFIG) --libs $(LUA_PC_PKG) 2>/dev/null))
 endif
 LUA_CFLAGS ?= $(if $(LUA_PC_CFLAGS),$(LUA_PC_CFLAGS),$(if $(filter 0,$(IS_CROSS)),-I/usr/include/lua5.1,))
 LUA_LIBS ?= $(if $(LUA_PC_LIBS),$(LUA_PC_LIBS),-llua5.1)
-CPPFLAGS ?= -I. $(TLS_CPPFLAGS) -DMG_MAX_RECV_SIZE=8388608 -DMG_ENABLE_POSIX_FS=0 -DMG_ENABLE_SSI=0 -DMG_ENABLE_DIRECTORY_LISTING=0 -D_GNU_SOURCE $(LUA_CFLAGS)
 
 SIZE_CFLAGS := -Os -ffunction-sections -fdata-sections -fvisibility=hidden
 SIZE_LDFLAGS := -Wl,--gc-sections
@@ -70,10 +71,15 @@ OPT_CFLAGS += -flto
 SIZE_LDFLAGS += -flto
 endif
 
-CFLAGS ?= -std=gnu11 $(OPT_CFLAGS) -Wall -Wextra -Werror
-VENDOR_CFLAGS := -std=gnu11 $(OPT_CFLAGS)
-LDFLAGS ?= $(SIZE_LDFLAGS) $(STRIP_LDFLAGS)
-LDLIBS ?= $(LUA_LIBS) -lpthread -lm $(TLS_LIBS)
+CFLAGS ?= $(OPT_CFLAGS) -Wall -Wextra -Werror
+LDFLAGS ?= $(STRIP_LDFLAGS)
+LDLIBS ?=
+
+ALL_CPPFLAGS := -I. $(TLS_CPPFLAGS) -DMG_MAX_RECV_SIZE=8388608 -DMG_ENABLE_POSIX_FS=0 -DMG_ENABLE_SSI=0 -DMG_ENABLE_DIRECTORY_LISTING=0 -D_GNU_SOURCE $(LUA_CFLAGS) $(CPPFLAGS)
+ALL_CFLAGS := -std=gnu11 $(CFLAGS)
+ALL_VENDOR_CFLAGS := -std=gnu11 $(if $(filter-out file default undefined,$(origin CFLAGS)),$(CFLAGS),$(OPT_CFLAGS))
+ALL_LDFLAGS := $(SIZE_LDFLAGS) $(LDFLAGS)
+ALL_LDLIBS := $(LUA_LIBS) -lpthread -lm $(TLS_LIBS) $(LDLIBS)
 
 BUILD_DIR := build
 
@@ -89,25 +95,25 @@ TEST_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/%,$(TEST_SRCS))
 all: $(PROG)
 
 $(PROG): $(APP_OBJS) $(LIB_OBJS)
-	$(CC) $(APP_OBJS) $(LIB_OBJS) $(LDFLAGS) $(LDLIBS) -o $@
+	$(CC) $(APP_OBJS) $(LIB_OBJS) $(ALL_LDFLAGS) $(ALL_LDLIBS) -o $@
 
 $(BUILD_DIR)/utils/cJSON.o: utils/cJSON.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(VENDOR_CFLAGS) -c $< -o $@
+	$(CC) $(ALL_CPPFLAGS) $(ALL_VENDOR_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/utils/mongoose.o: utils/mongoose.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(VENDOR_CFLAGS) -c $< -o $@
+	$(CC) $(ALL_CPPFLAGS) $(ALL_VENDOR_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) -MMD -MP -c $< -o $@
 
 -include $(DEPS)
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_OBJS)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB_OBJS) $(LDFLAGS) $(LDLIBS) -o $@
+	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) $< $(LIB_OBJS) $(ALL_LDFLAGS) $(ALL_LDLIBS) -o $@
 
 test-unit: $(TEST_BINS)
 	@set -e; for t in $(TEST_BINS); do echo "RUN $$t"; $$t; done
