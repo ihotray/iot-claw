@@ -41,6 +41,9 @@ void http_client_abort(struct mg_connection *c);
 /* Reset the streaming idle deadline only after real parsed output activity. */
 void http_client_extend_timeout(struct mg_connection *c, int timeout_sec);
 
+/* Initialize client TLS on a connected socket, setting SNI only for DNS hostnames (RFC 6066). */
+void http_client_tls_init(struct mg_connection *c, const char *url);
+
 /* Seed mongoose built-in TLS time from the host clock so HTTPS does not depend on SNTP. */
 void http_client_init_tls_time(void);
 

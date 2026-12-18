@@ -48,11 +48,7 @@ static void mqtt_ev_open_cb(struct mg_connection *c, struct mqtt_channel *m) {
 
 static void mqtt_ev_connect_cb(struct mg_connection *c, struct mqtt_channel *m) {
     if (!c->is_tls) return;
-    struct mg_tls_opts opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.name = mg_url_host(m->cfg.url);
-    //opts.skip_verification = true;
-    mg_tls_init(c, &opts);
+    http_client_tls_init(c, m->cfg.url);
 }
 
 static void mqtt_ev_error_cb(struct mg_connection *c, void *ev_data) {

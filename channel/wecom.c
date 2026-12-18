@@ -421,10 +421,7 @@ static void handle_ws_frame(struct wecom_channel *w, struct mg_connection *c,
 
 static void wecom_ev_connect_cb(struct mg_connection *c, struct wecom_channel *w) {
     if (!c->is_tls) return;
-    struct mg_tls_opts opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.name = mg_url_host(w->cfg.url);
-    mg_tls_init(c, &opts);
+    http_client_tls_init(c, w->cfg.url);
 }
 
 static void wecom_ev_ws_open_cb(struct mg_connection *c, struct wecom_channel *w) {

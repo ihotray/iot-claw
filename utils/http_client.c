@@ -244,16 +244,40 @@ static void drain_stream(struct mg_connection *c, struct http_ctx *ctx) {
     }
 }
 
+static int host_is_ip_literal(struct mg_str host) {
+    if (!host.buf || host.len == 0 || host.len >= 64) return 0;
+    char tmp[64];
+    size_t len = host.len;
+    const char *src = host.buf;
+    if (len >= 2 && src[0] == '[' && src[len - 1] == ']') {
+        src++;
+        len -= 2;
+    }
+    memcpy(tmp, src, len);
+    tmp[len] = '\0';
+    struct in_addr v4;
+    struct in6_addr v6;
+    return inet_pton(AF_INET, tmp, &v4) == 1 || inet_pton(AF_INET6, tmp, &v6) == 1;
+}
+
+void http_client_tls_init(struct mg_connection *c, const char *url) {
+    if (!c || !url) return;
+    struct mg_tls_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    struct mg_str host = mg_url_host(url);
+    /* RFC 6066 §3 forbids literal IP addresses in TLS SNI (and wolfSSL_set1_host rejects IP SANs). */
+    if (host.len > 0 && !host_is_ip_literal(host)) {
+        opts.name = host;
+    }
+    mg_tls_init(c, &opts);
+}
+
 static void http_ev_connect_cb(struct mg_connection *c, struct http_ctx *ctx) {
     if (!c->is_tls) {
         send_request(c, ctx);
         return;
     }
-    struct mg_tls_opts opts;
-    memset(&opts, 0, sizeof(opts));
-    opts.name = mg_url_host(ctx->url);
-    //opts.skip_verification = true;
-    mg_tls_init(c, &opts);
+    http_client_tls_init(c, ctx->url);
 }
 
 static void http_ev_tls_hs_cb(struct mg_connection *c, struct http_ctx *ctx) {
