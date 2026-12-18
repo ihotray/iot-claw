@@ -162,7 +162,7 @@ sequenceDiagram
 需要：
 
 - C 编译器（GCC，gnu11）与 `make`
-- Lua 5.1 开发头文件和库（`lua5.1` / `-llua5.1`，Makefile 自动通过 `pkg-config` 检测，未安装时回退 `-I/usr/include/lua5.1 -llua5.1`）
+- Lua 5.1 开发头文件和库（默认 `ENABLE_LUA=1` 开启，`lua5.1` / `-llua5.1`，Makefile 自动通过 `pkg-config` 检测，也可通过 `make ENABLE_LUA=0` 关闭 Lua 工具并移除 Lua 依赖）
 - TLS 后端（通过 `TLS=` 选择，默认 `wolfssl`）：
   - `TLS=wolfssl`（默认）：wolfSSL 开发库（需启用 `--enable-opensslextra` 兼容层，自动通过 `pkg-config` 获取并补充 `-I<includedir>/wolfssl -include wolfssl/options.h`）
   - `TLS=mbedtls`：mbedTLS 开发库（`mbedtls` / `mbedx509` / `mbedcrypto`）
@@ -171,7 +171,8 @@ sequenceDiagram
 - `curl`（天气 skill 执行查询用）
 
 ```bash
-make                        # 默认 TLS=wolfssl
+make                        # 默认 TLS=wolfssl, ENABLE_LUA=1
+make ENABLE_LUA=0           # 关闭 Lua 工具（不依赖 liblua5.1）
 make TLS=mbedtls test       # 使用 mbedTLS 后端构建并测试
 make TLS=builtin test       # 使用内置 TLS 后端构建并测试
 make test-unit

@@ -5,6 +5,11 @@
 
 #include <time.h>
 
+#ifndef CLAW_ENABLE_LUA
+#define CLAW_ENABLE_LUA 1
+#endif
+
+#if CLAW_ENABLE_LUA
 static double now_sec(void) {
     struct timespec ts;
     TEST_ASSERT(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
@@ -37,6 +42,7 @@ static void write_tool_file(const char *ws, const char *filename, const char *co
     snprintf(path, sizeof(path), "%s/%s", dir, filename);
     test_write_file(path, content);
 }
+#endif
 
 static void setup_cfg(struct claw_config *cfg, const char *ws) {
     config_defaults(cfg);
@@ -66,26 +72,36 @@ static void test_list_text(void) {
     free(text);
     tools_destroy(empty);
 
+#if CLAW_ENABLE_LUA
     install_repo_tool(ws, "text_stats");
+#endif
     struct claw_config cfg;
     setup_cfg(&cfg, ws);
     struct tool_registry *reg = tools_load(&cfg);
     TEST_ASSERT(reg != NULL);
     text = tools_format_list(reg);
     TEST_ASSERT(text != NULL);
+#if CLAW_ENABLE_LUA
     TEST_ASSERT(strstr(text, "Tools (4):\n") != NULL);
+    TEST_ASSERT(strstr(text, "- text_stats: Count words and characters") != NULL);
+#else
+    TEST_ASSERT(strstr(text, "Tools (3):\n") != NULL);
+#endif
     TEST_ASSERT(strstr(text, "- shell:") != NULL);
     TEST_ASSERT(strstr(text, "- read_file:") != NULL);
     TEST_ASSERT(strstr(text, "- write_file:") != NULL);
-    TEST_ASSERT(strstr(text, "- text_stats: Count words and characters") != NULL);
 
     cfg.shell.enabled = 0;
     struct tool_registry *reg2 = tools_load(&cfg);
     TEST_ASSERT(reg2 != NULL);
     char *text2 = tools_format_list(reg2);
     TEST_ASSERT(text2 != NULL);
+#if CLAW_ENABLE_LUA
     TEST_ASSERT(strstr(text2, "Tools (3):\n") != NULL);
     TEST_ASSERT(strstr(text2, "text_stats") != NULL);
+#else
+    TEST_ASSERT(strstr(text2, "Tools (2):\n") != NULL);
+#endif
     TEST_ASSERT(strstr(text2, "- shell:") == NULL);
     free(text2);
     free(text);
@@ -97,21 +113,32 @@ static void test_list_text(void) {
 static void test_registry_and_schema(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
+#if CLAW_ENABLE_LUA
     install_repo_tool(ws, "text_stats");
+#endif
     struct claw_config cfg;
     setup_cfg(&cfg, ws);
     struct tool_registry *reg = tools_load(&cfg);
     TEST_ASSERT(reg != NULL);
+#if CLAW_ENABLE_LUA
     TEST_ASSERT(tools_count(reg) == 4);
+    TEST_ASSERT(tools_has(reg, "text_stats") == 1);
+#else
+    TEST_ASSERT(tools_count(reg) == 3);
+    TEST_ASSERT(tools_has(reg, "text_stats") == 0);
+#endif
     TEST_ASSERT(tools_has(reg, "shell") == 1);
     TEST_ASSERT(tools_has(reg, "read_file") == 1);
     TEST_ASSERT(tools_has(reg, "write_file") == 1);
-    TEST_ASSERT(tools_has(reg, "text_stats") == 1);
     TEST_ASSERT(tools_has(reg, "missing") == 0);
 
     cJSON *schema = tools_openai_schema(reg);
     TEST_ASSERT(cJSON_IsArray(schema));
+#if CLAW_ENABLE_LUA
     TEST_ASSERT(cJSON_GetArraySize(schema) == 4);
+#else
+    TEST_ASSERT(cJSON_GetArraySize(schema) == 3);
+#endif
     cJSON *shell = find_function(schema, "shell");
     TEST_ASSERT(shell != NULL);
     cJSON *sh_params = cJSON_GetObjectItemCaseSensitive(shell, "parameters");
@@ -120,11 +147,13 @@ static void test_registry_and_schema(void) {
     TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cmd, "type")), "string") == 0);
     cJSON *addl = cJSON_GetObjectItemCaseSensitive(sh_params, "additionalProperties");
     TEST_ASSERT(cJSON_IsFalse(addl));
+#if CLAW_ENABLE_LUA
     cJSON *ts = find_function(schema, "text_stats");
     TEST_ASSERT(ts != NULL);
     cJSON *ts_props = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(ts, "parameters"), "properties");
     cJSON *text_param = cJSON_GetObjectItemCaseSensitive(ts_props, "text");
     TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(text_param, "type")), "string") == 0);
+#endif
     cJSON_Delete(schema);
 
     /* Shell disabled: hidden from schema and execution. */
@@ -132,10 +161,18 @@ static void test_registry_and_schema(void) {
     struct tool_registry *reg2 = tools_load(&cfg);
     TEST_ASSERT(reg2 != NULL);
     TEST_ASSERT(tools_has(reg2, "shell") == 0);
+#if CLAW_ENABLE_LUA
     TEST_ASSERT(tools_count(reg2) == 3);
+#else
+    TEST_ASSERT(tools_count(reg2) == 2);
+#endif
     cJSON *schema2 = tools_openai_schema(reg2);
     TEST_ASSERT(find_function(schema2, "shell") == NULL);
+#if CLAW_ENABLE_LUA
     TEST_ASSERT(find_function(schema2, "text_stats") != NULL);
+#else
+    TEST_ASSERT(find_function(schema2, "text_stats") == NULL);
+#endif
     cJSON_Delete(schema2);
     int is_error = 0;
     char *res = tools_execute_blocking(reg2, "shell", "{\"command\":\"printf ok\"}", &is_error);
@@ -149,6 +186,7 @@ static void test_registry_and_schema(void) {
     test_remove_tree(ws);
 }
 
+#if CLAW_ENABLE_LUA
 static void test_invalid_and_duplicate_lua_skipped(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
@@ -256,6 +294,7 @@ static void test_text_stats_and_errors(void) {
     tools_destroy(reg);
     test_remove_tree(ws);
 }
+#endif
 
 static void test_shell_blocking(void) {
     char ws[512];
@@ -289,6 +328,7 @@ static void test_shell_blocking(void) {
     test_remove_tree(ws);
 }
 
+#if CLAW_ENABLE_LUA
 static void test_hostile_lua_limits(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
@@ -342,6 +382,7 @@ static void test_hostile_lua_limits(void) {
     tools_destroy(reg);
     test_remove_tree(ws);
 }
+#endif
 
 static int s_custom_ctx_destroyed = 0;
 
@@ -405,6 +446,7 @@ static void test_custom_c_tool_registration(void) {
     TEST_ASSERT(s_custom_ctx_destroyed == 1);
 }
 
+#if CLAW_ENABLE_LUA
 static void test_deep_nested_args_and_bytecode_rejected(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
@@ -445,6 +487,7 @@ static void test_deep_nested_args_and_bytecode_rejected(void) {
     tools_destroy(reg);
     test_remove_tree(ws);
 }
+#endif
 
 static void test_fs_tools_and_sandbox(void) {
     char ws[512];
@@ -561,12 +604,18 @@ static void test_cron_store_and_tool(void) {
 int main(void) {
     test_list_text();
     test_registry_and_schema();
+#if CLAW_ENABLE_LUA
     test_invalid_and_duplicate_lua_skipped();
     test_text_stats_and_errors();
+#endif
     test_shell_blocking();
+#if CLAW_ENABLE_LUA
     test_hostile_lua_limits();
+#endif
     test_custom_c_tool_registration();
+#if CLAW_ENABLE_LUA
     test_deep_nested_args_and_bytecode_rejected();
+#endif
     test_fs_tools_and_sandbox();
     test_cron_store_and_tool();
     printf("test_tools: OK\n");

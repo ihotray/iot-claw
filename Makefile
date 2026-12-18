@@ -7,6 +7,7 @@ PROG ?= iot-claw
 DEBUG ?= 0
 LTO ?= 0
 TLS ?= wolfssl
+ENABLE_LUA ?= 1
 
 IS_CROSS := $(if $(or $(CROSS_COMPILE),$(PKG_CONFIG_SYSROOT_DIR),$(STAGING_DIR)),1,0)
 USE_PKG_CONFIG := $(if $(filter 0,$(IS_CROSS)),1,$(if $(or $(PKG_CONFIG_LIBDIR),$(PKG_CONFIG_SYSROOT_DIR),$(PKG_CONFIG_PATH),$(filter-out pkg-config,$(PKG_CONFIG))),1,0))
@@ -49,6 +50,7 @@ else
 $(error Unsupported TLS=$(TLS) (expected: wolfssl, mbedtls, openssl, builtin))
 endif
 
+ifeq ($(ENABLE_LUA),1)
 ifeq ($(USE_PKG_CONFIG),1)
 LUA_PC_PKG := $(shell if $(PKG_CONFIG) --exists lua5.1 2>/dev/null; then echo lua5.1; elif $(PKG_CONFIG) --exists lua-5.1 2>/dev/null; then echo lua-5.1; elif $(PKG_CONFIG) --exists 'lua >= 5.1' 'lua < 5.2' 2>/dev/null; then echo lua; fi)
 LUA_PC_CFLAGS := $(if $(LUA_PC_PKG),$(shell $(PKG_CONFIG) --cflags $(LUA_PC_PKG) 2>/dev/null))
@@ -56,6 +58,15 @@ LUA_PC_LIBS := $(if $(LUA_PC_PKG),$(shell $(PKG_CONFIG) --libs $(LUA_PC_PKG) 2>/
 endif
 LUA_CFLAGS ?= $(if $(LUA_PC_CFLAGS),$(LUA_PC_CFLAGS),$(if $(filter 0,$(IS_CROSS)),-I/usr/include/lua5.1,))
 LUA_LIBS ?= $(if $(LUA_PC_LIBS),$(LUA_PC_LIBS),-llua5.1)
+LUA_CPPFLAGS := -DCLAW_ENABLE_LUA=1 $(LUA_CFLAGS)
+LUA_SRCS := extension/lua_tool.c
+else ifeq ($(ENABLE_LUA),0)
+LUA_CPPFLAGS := -DCLAW_ENABLE_LUA=0
+LUA_LIBS :=
+LUA_SRCS :=
+else
+$(error Unsupported ENABLE_LUA=$(ENABLE_LUA) (expected: 0 or 1))
+endif
 
 SIZE_CFLAGS := -Os -ffunction-sections -fdata-sections -fvisibility=hidden
 SIZE_LDFLAGS := -Wl,--gc-sections
@@ -75,7 +86,7 @@ CFLAGS ?= $(OPT_CFLAGS) -Wall -Wextra -Werror
 LDFLAGS ?= $(STRIP_LDFLAGS)
 LDLIBS ?=
 
-ALL_CPPFLAGS := -I. $(TLS_CPPFLAGS) -DMG_MAX_RECV_SIZE=8388608 -DMG_ENABLE_POSIX_FS=0 -DMG_ENABLE_SSI=0 -DMG_ENABLE_DIRECTORY_LISTING=0 -D_GNU_SOURCE $(LUA_CFLAGS) $(CPPFLAGS)
+ALL_CPPFLAGS := -I. $(TLS_CPPFLAGS) -DMG_MAX_RECV_SIZE=8388608 -DMG_ENABLE_POSIX_FS=0 -DMG_ENABLE_SSI=0 -DMG_ENABLE_DIRECTORY_LISTING=0 -D_GNU_SOURCE $(LUA_CPPFLAGS) $(CPPFLAGS)
 ALL_CFLAGS := -std=gnu11 $(CFLAGS)
 ALL_VENDOR_CFLAGS := -std=gnu11 $(if $(filter-out file default undefined,$(origin CFLAGS)),$(CFLAGS),$(OPT_CFLAGS))
 ALL_LDFLAGS := $(SIZE_LDFLAGS) $(LDFLAGS)
@@ -83,7 +94,7 @@ ALL_LDLIBS := $(LUA_LIBS) -lpthread -lm $(TLS_LIBS) $(LDLIBS)
 
 BUILD_DIR := build
 
-LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c utils/mongoose.c utils/http_client.c provider/provider.c provider/openai.c extension/memory.c extension/skills.c extension/shell.c extension/lua_tool.c extension/tools.c extension/tool_worker.c extension/cron.c
+LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c utils/mongoose.c utils/http_client.c provider/provider.c provider/openai.c extension/memory.c extension/skills.c extension/shell.c $(LUA_SRCS) extension/tools.c extension/tool_worker.c extension/cron.c
 APP_SRCS = main.c claw.c agent.c channel/channel.c channel/tui.c channel/wechat.c channel/wecom.c channel/mqtt.c
 
 LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SRCS))

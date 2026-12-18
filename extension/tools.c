@@ -10,7 +10,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef CLAW_ENABLE_LUA
+#define CLAW_ENABLE_LUA 1
+#endif
+
+#if CLAW_ENABLE_LUA
 #include "extension/lua_tool.h"
+#endif
 #include "extension/shell.h"
 #include "utils/fs_util.h"
 
@@ -519,9 +525,11 @@ struct tool_registry *tools_load(const struct claw_config *cfg) {
         tools_destroy(reg);
         return NULL;
     }
+#if CLAW_ENABLE_LUA
     char dirpath[1300];
     snprintf(dirpath, sizeof(dirpath), "%s/tools", cfg->workspace);
     (void)lua_tools_register_dir(reg, dirpath);
+#endif
     return reg;
 }
 

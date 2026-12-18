@@ -13,6 +13,11 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+#ifndef CLAW_ENABLE_LUA
+#define CLAW_ENABLE_LUA 1
+#endif
+
+#if CLAW_ENABLE_LUA
 static void install_repo_tool(const char *ws, const char *name) {
     char dir[700], src[700], dst[800];
     snprintf(dir, sizeof(dir), "%s/tools", ws);
@@ -31,6 +36,7 @@ static void install_repo_tool(const char *ws, const char *name) {
     fclose(in);
     fclose(out);
 }
+#endif
 
 static void setup_cfg(struct claw_config *cfg, const char *ws) {
     config_defaults(cfg);
@@ -78,7 +84,9 @@ static int run_until(struct mg_mgr *mgr, struct cb_state *st, int target, double
 static void test_text_stats_and_shell(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
+#if CLAW_ENABLE_LUA
     install_repo_tool(ws, "text_stats");
+#endif
     struct claw_config cfg;
     setup_cfg(&cfg, ws);
     struct tool_registry *reg = tools_load(&cfg);
@@ -90,13 +98,15 @@ static void test_text_stats_and_shell(void) {
     TEST_ASSERT(ex != NULL);
 
     struct cb_state st;
+    cJSON *parsed = NULL;
+#if CLAW_ENABLE_LUA
     init_state(&st);
     TEST_ASSERT(tool_executor_run(ex, "text_stats", "{\"text\":\"hello\"}", on_done, &st) == 0);
     TEST_ASSERT(run_until(&mgr, &st, 1, 3000) == 1);
     TEST_ASSERT(st.calls == 1);
     TEST_ASSERT(st.on_main_thread == 1);
     TEST_ASSERT(st.is_error == 0);
-    cJSON *parsed = cJSON_Parse(st.result);
+    parsed = cJSON_Parse(st.result);
     TEST_ASSERT(parsed != NULL);
     TEST_ASSERT(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(parsed, "words")) == 1);
     TEST_ASSERT(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(parsed, "chars")) == 5);
@@ -104,6 +114,7 @@ static void test_text_stats_and_shell(void) {
     mg_mgr_poll(&mgr, 20);
     TEST_ASSERT(st.calls == 1);
     free_state(&st);
+#endif
 
     init_state(&st);
     TEST_ASSERT(tool_executor_run(ex, "shell", "{\"command\":\"printf ok\"}", on_done, &st) == 0);
