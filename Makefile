@@ -1,12 +1,60 @@
-CC ?= cc
+CROSS_COMPILE ?=
+ifeq ($(origin CC),default)
+CC := $(if $(CROSS_COMPILE),$(CROSS_COMPILE)gcc,cc)
+endif
+PKG_CONFIG ?= pkg-config
 PROG ?= iot-claw
 DEBUG ?= 0
 LTO ?= 0
-MBEDTLS_CFLAGS ?= $(shell pkg-config --cflags mbedtls mbedx509 mbedcrypto 2>/dev/null)
-MBEDTLS_LIBS ?= $(shell pkg-config --libs mbedtls mbedx509 mbedcrypto 2>/dev/null || echo -lmbedtls -lmbedx509 -lmbedcrypto)
-LUA_CFLAGS ?= $(shell pkg-config --cflags lua5.1 2>/dev/null || pkg-config --cflags lua-5.1 2>/dev/null || echo -I/usr/include/lua5.1)
-LUA_LIBS ?= $(shell pkg-config --libs lua5.1 2>/dev/null || pkg-config --libs lua-5.1 2>/dev/null || echo -llua5.1)
-CPPFLAGS ?= -I. -DMG_TLS=MG_TLS_MBED -DMG_MAX_RECV_SIZE=8388608 -DMG_ENABLE_POSIX_FS=0 -DMG_ENABLE_SSI=0 -DMG_ENABLE_DIRECTORY_LISTING=0 -D_GNU_SOURCE $(MBEDTLS_CFLAGS) $(LUA_CFLAGS)
+TLS ?= wolfssl
+
+IS_CROSS := $(if $(or $(CROSS_COMPILE),$(PKG_CONFIG_SYSROOT_DIR),$(STAGING_DIR)),1,0)
+USE_PKG_CONFIG := $(if $(filter 0,$(IS_CROSS)),1,$(if $(or $(PKG_CONFIG_LIBDIR),$(PKG_CONFIG_SYSROOT_DIR),$(filter-out pkg-config,$(PKG_CONFIG))),1,0))
+
+ifeq ($(TLS),wolfssl)
+ifeq ($(USE_PKG_CONFIG),1)
+WOLFSSL_PC := $(if $(filter 0,$(IS_CROSS)),PKG_CONFIG_PATH="$${PKG_CONFIG_PATH:+$${PKG_CONFIG_PATH}:}/usr/local/lib/pkgconfig" $(PKG_CONFIG),$(PKG_CONFIG))
+WOLFSSL_INCLUDEDIR := $(shell $(WOLFSSL_PC) --variable=includedir wolfssl 2>/dev/null)
+WOLFSSL_PC_CFLAGS := $(shell $(WOLFSSL_PC) --cflags wolfssl 2>/dev/null)
+WOLFSSL_PC_LIBS := $(shell $(WOLFSSL_PC) --libs wolfssl 2>/dev/null)
+endif
+WOLFSSL_INC_FLAG := $(if $(WOLFSSL_INCLUDEDIR),-I$(PKG_CONFIG_SYSROOT_DIR)$(WOLFSSL_INCLUDEDIR)/wolfssl,$(if $(filter 0,$(IS_CROSS)),-I/usr/include/wolfssl,))
+WOLFSSL_CFLAGS ?= $(strip $(WOLFSSL_INC_FLAG) $(WOLFSSL_PC_CFLAGS) -include wolfssl/options.h)
+WOLFSSL_LIBS ?= $(if $(WOLFSSL_PC_LIBS),$(WOLFSSL_PC_LIBS),-lwolfssl)
+TLS_CPPFLAGS := -DMG_TLS=MG_TLS_WOLFSSL $(WOLFSSL_CFLAGS)
+TLS_LIBS := $(WOLFSSL_LIBS)
+else ifeq ($(TLS),mbedtls)
+ifeq ($(USE_PKG_CONFIG),1)
+MBEDTLS_PC_CFLAGS := $(shell $(PKG_CONFIG) --cflags mbedtls mbedx509 mbedcrypto 2>/dev/null)
+MBEDTLS_PC_LIBS := $(shell $(PKG_CONFIG) --libs mbedtls mbedx509 mbedcrypto 2>/dev/null)
+endif
+MBEDTLS_CFLAGS ?= $(MBEDTLS_PC_CFLAGS)
+MBEDTLS_LIBS ?= $(if $(MBEDTLS_PC_LIBS),$(MBEDTLS_PC_LIBS),-lmbedtls -lmbedx509 -lmbedcrypto)
+TLS_CPPFLAGS := -DMG_TLS=MG_TLS_MBED $(MBEDTLS_CFLAGS)
+TLS_LIBS := $(MBEDTLS_LIBS)
+else ifeq ($(TLS),openssl)
+ifeq ($(USE_PKG_CONFIG),1)
+OPENSSL_PC_CFLAGS := $(shell $(PKG_CONFIG) --cflags openssl 2>/dev/null)
+OPENSSL_PC_LIBS := $(shell $(PKG_CONFIG) --libs openssl 2>/dev/null)
+endif
+OPENSSL_CFLAGS ?= $(OPENSSL_PC_CFLAGS)
+OPENSSL_LIBS ?= $(if $(OPENSSL_PC_LIBS),$(OPENSSL_PC_LIBS),-lssl -lcrypto)
+TLS_CPPFLAGS := -DMG_TLS=MG_TLS_OPENSSL $(OPENSSL_CFLAGS)
+TLS_LIBS := $(OPENSSL_LIBS)
+else ifeq ($(TLS),builtin)
+TLS_CPPFLAGS := -DMG_TLS=MG_TLS_BUILTIN
+TLS_LIBS :=
+else
+$(error Unsupported TLS=$(TLS) (expected: wolfssl, mbedtls, openssl, builtin))
+endif
+
+ifeq ($(USE_PKG_CONFIG),1)
+LUA_PC_CFLAGS := $(shell $(PKG_CONFIG) --cflags lua5.1 2>/dev/null || $(PKG_CONFIG) --cflags lua-5.1 2>/dev/null)
+LUA_PC_LIBS := $(shell $(PKG_CONFIG) --libs lua5.1 2>/dev/null || $(PKG_CONFIG) --libs lua-5.1 2>/dev/null)
+endif
+LUA_CFLAGS ?= $(if $(LUA_PC_CFLAGS),$(LUA_PC_CFLAGS),$(if $(filter 0,$(IS_CROSS)),-I/usr/include/lua5.1,))
+LUA_LIBS ?= $(if $(LUA_PC_LIBS),$(LUA_PC_LIBS),-llua5.1)
+CPPFLAGS ?= -I. $(TLS_CPPFLAGS) -DMG_MAX_RECV_SIZE=8388608 -DMG_ENABLE_POSIX_FS=0 -DMG_ENABLE_SSI=0 -DMG_ENABLE_DIRECTORY_LISTING=0 -D_GNU_SOURCE $(LUA_CFLAGS)
 
 SIZE_CFLAGS := -Os -ffunction-sections -fdata-sections -fvisibility=hidden
 SIZE_LDFLAGS := -Wl,--gc-sections
@@ -25,7 +73,7 @@ endif
 CFLAGS ?= -std=gnu11 $(OPT_CFLAGS) -Wall -Wextra -Werror
 VENDOR_CFLAGS := -std=gnu11 $(OPT_CFLAGS)
 LDFLAGS ?= $(SIZE_LDFLAGS) $(STRIP_LDFLAGS)
-LDLIBS ?= $(LUA_LIBS) -lpthread -lm $(MBEDTLS_LIBS)
+LDLIBS ?= $(LUA_LIBS) -lpthread -lm $(TLS_LIBS)
 
 BUILD_DIR := build
 

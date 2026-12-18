@@ -27,7 +27,7 @@ channel/
   wecom.c/.h           企业微信 AI Bot WebSocket 长连接通道（aibot_subscribe + 流式回复）
 utils/
   cJSON.c/.h           JSON 库
-  mongoose.c/.h        网络/事件/TLS（mbedTLS，MG_TLS_MBED）
+  mongoose.c/.h        网络/事件/TLS（默认 wolfSSL，支持 TLS=wolfssl|mbedtls|openssl|builtin）
   http_client.c/.h     异步 HTTP(S) 客户端
   fs_util.c/.h         目录创建工具
 workspace/
@@ -163,14 +163,29 @@ sequenceDiagram
 
 - C 编译器（GCC，gnu11）与 `make`
 - Lua 5.1 开发头文件和库（`lua5.1` / `-llua5.1`，Makefile 自动通过 `pkg-config` 检测，未安装时回退 `-I/usr/include/lua5.1 -llua5.1`）
-- mbedTLS 开发库（`mbedtls` / `mbedx509` / `mbedcrypto`，Makefile 自动调用 `pkg-config` 获取头文件与链接参数；未安装 pkg-config 时回退 `-lmbedtls -lmbedx509 -lmbedcrypto`）
+- TLS 后端（通过 `TLS=` 选择，默认 `wolfssl`）：
+  - `TLS=wolfssl`（默认）：wolfSSL 开发库（需启用 `--enable-opensslextra` 兼容层，自动通过 `pkg-config` 获取并补充 `-I<includedir>/wolfssl -include wolfssl/options.h`）
+  - `TLS=mbedtls`：mbedTLS 开发库（`mbedtls` / `mbedx509` / `mbedcrypto`）
+  - `TLS=openssl`：OpenSSL 开发库（`libssl` / `libcrypto`）
+  - `TLS=builtin`：mongoose 内置 TLS（无外部 TLS 库依赖）
 - `curl`（天气 skill 执行查询用）
 
 ```bash
-make
+make                        # 默认 TLS=wolfssl
+make TLS=mbedtls test       # 使用 mbedTLS 后端构建并测试
+make TLS=builtin test       # 使用内置 TLS 后端构建并测试
 make test-unit
 make test-integration
 make test
+```
+
+交叉编译示例（传入 `CROSS_COMPILE` / `STAGING_DIR` / `PKG_CONFIG_SYSROOT_DIR` 时自动禁用宿主机 `/usr/include` 与 `/usr/local` 路径探测）：
+
+```bash
+STAGING_DIR=/path/to/staging_dir \
+PKG_CONFIG_SYSROOT_DIR=/path/to/staging_dir/target-xxx \
+PKG_CONFIG_LIBDIR=/path/to/staging_dir/target-xxx/usr/lib/pkgconfig \
+make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfssl
 ```
 
 > 仓库中的 `utils/cJSON.*` 与 `utils/mongoose.*` 是随项目提供的基础库源码，构建直接编译它们，不依赖 libiot。
@@ -206,7 +221,7 @@ make test
 
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 与企业微信通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。对 `429 / 502 / 503 / 504` 瞬态错误在未开始流式输出前自动退避重试最多 2 次。
-- HTTPS 使用 mongoose 的 mbedTLS 后端（`MG_TLS_MBED`）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖 OpenSSL 或系统 CA 文件）。
+- HTTPS 默认使用 mongoose 的 wolfSSL 后端（`MG_TLS_WOLFSSL`，也可通过 `make TLS=mbedtls|openssl|builtin` 切换）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖系统 CA 文件）。
 - `workspace` 下包含 `AGENT.md`（系统提示词，不存在时回退内置默认提示词）、`SOUL.md`（助手人格与原则，可选）、`USER.md`（用户画像与偏好，可选）、`memory/MEMORY.md`（跨会话长期记忆，可选，上限 2 KB、超限时保留最新内容，也兼容 `workspace/MEMORY.md`，修改后下一轮对话自动热加载）、`skills/`、`tools/`、运行时自动创建的 `cron/jobs.json`（持久化定时任务）和 `sessions/`（JSONL 会话历史与微信同步游标）；`sessions_dir` 可单独配置会话文件目录，留空时默认 `<workspace>/sessions`。
 - 内置工具包含受限在 `workspace/` 目录内的 `read_file` / `write_file`（防 `..` 与符号链接逃逸，即使关闭 `shell` 也能安全更新 `USER.md` / `memory/MEMORY.md`）、持久化定时任务 `cron`（支持 `add` 的一次性 `at_sec`、周期 `every_sec` 与 5 字段日历表达式 `cron_expr` 如 `"0 9 * * *"`，自动绑定当前会话 `channel`/`peer` 并在到期时定向推送；支持 `list`、`remove`，由主循环 1 秒定时器在目标通道空闲时触发执行），以及可选的 `shell` 与 Lua 沙箱工具。
 - `max_history_messages`（默认 40）与 `max_history_bytes`（默认 32768，范围 4096..1048576）共同作为会话历史高水位阈值：任意一项达到高水位时，下一轮请求前自动调用一次模型将前半段旧轮次摘要压缩为一条摘要对话并落盘，同时保留约 50% 的最新完整轮次作为低水位窗口，使后续多轮保持纯尾部追加以提升大模型 Prompt Cache 命中率；若摘要调用失败则自动回退为按完整轮次滑动裁剪。单条进入上下文的 `tool_result` 上限为 16 KB（UTF-8 安全截断），若仍遇到模型返回上下文超限错误，会自动按完整轮次应急丢弃前半段旧历史并重试一次。系统提示词每次固定位于 `messages[0]`，不受压缩影响。磁盘 JSONL 超过阈值（`max_history_messages * 4` 行或 4 MiB）或完成摘要压缩时原子重写，启动时读取尾部 8 MiB（跨边界行向前对齐到行首）；`/clear` 清空当前通道会话文件。
