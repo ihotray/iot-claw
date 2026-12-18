@@ -12,9 +12,9 @@ static void test_defaults_then_overrides(void) {
     TEST_ASSERT(strcmp(cfg.tui.session, "tui") == 0);
     TEST_ASSERT(cfg.tui.enabled == 1);
     TEST_ASSERT(cfg.api_key[0] == '\0');
-    TEST_ASSERT(cfg.max_tool_iterations == 8 && cfg.max_history_messages == 40 &&
-                cfg.request_timeout_sec == 60);
-    TEST_ASSERT(cfg.shell.enabled == 1 && cfg.shell.timeout_sec == 15 &&
+    TEST_ASSERT(cfg.max_tool_iterations == 128 && cfg.max_history_messages == 128 &&
+                cfg.max_history_bytes == 65536 && cfg.request_timeout_sec == 60);
+    TEST_ASSERT(cfg.shell.enabled == 1 && cfg.shell.timeout_sec == 600 &&
                 cfg.shell.max_output_bytes == 65536);
     TEST_ASSERT(cfg.shell.cwd[0] == '\0');
 
@@ -148,11 +148,15 @@ static void test_validate(void) {
     cfg.sessions_dir[0] = '\0';
 
     config_defaults(&cfg);
-    cfg.max_tool_iterations = 1000;
+    cfg.max_tool_iterations = 256;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+    cfg.max_tool_iterations = 257;
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
 
     config_defaults(&cfg);
-    cfg.shell.timeout_sec = 999;
+    cfg.shell.timeout_sec = 1800;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+    cfg.shell.timeout_sec = 1801;
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
 
     config_defaults(&cfg);

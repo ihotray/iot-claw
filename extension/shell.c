@@ -120,7 +120,7 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
     }
 
     const char *cwd = (opts && opts->cwd && opts->cwd[0]) ? opts->cwd : ".";
-    int timeout_sec = (opts && opts->timeout_sec > 0) ? opts->timeout_sec : 15;
+    int timeout_sec = (opts && opts->timeout_sec > 0) ? opts->timeout_sec : 600;
     size_t max_output = (opts && opts->max_output_bytes > 0) ? opts->max_output_bytes : 65536;
 
     struct stat st;

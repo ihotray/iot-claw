@@ -4,13 +4,13 @@
   "api_key": "",
   "workspace": "./workspace",
   "sessions_dir": "",
-  "max_tool_iterations": 8,
-  "max_history_messages": 40,
-  "max_history_bytes": 32768,
+  "max_tool_iterations": 128,
+  "max_history_messages": 128,
+  "max_history_bytes": 65536,
   "request_timeout_sec": 60,
   "shell": {
     "enabled": true,
-    "timeout_sec": 15,
+    "timeout_sec": 600,
     "max_output_bytes": 65536,
     "cwd": "",
     "deny_patterns": [

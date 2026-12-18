@@ -51,12 +51,12 @@ void config_defaults(struct claw_config *cfg) {
     snprintf(cfg->workspace, sizeof(cfg->workspace), "%s", "./workspace");
     cfg->tui.enabled = 1;
     snprintf(cfg->tui.session, sizeof(cfg->tui.session), "%s", "tui");
-    cfg->max_tool_iterations = 8;
-    cfg->max_history_messages = 40;
-    cfg->max_history_bytes = 32768;
+    cfg->max_tool_iterations = 128;
+    cfg->max_history_messages = 128;
+    cfg->max_history_bytes = 65536;
     cfg->request_timeout_sec = 60;
     cfg->shell.enabled = 1;
-    cfg->shell.timeout_sec = 15;
+    cfg->shell.timeout_sec = 600;
     cfg->shell.max_output_bytes = 65536;
     static const char *const default_deny[] = {
         "rm -rf", "rm -fr", "mkfs", "dd if=",
@@ -395,8 +395,8 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "config 'tui.session' must not be empty");
         return -1;
     }
-    if (cfg->max_tool_iterations < 1 || cfg->max_tool_iterations > 64) {
-        set_err(err, errlen, "config 'max_tool_iterations' must be between 1 and 64");
+    if (cfg->max_tool_iterations < 1 || cfg->max_tool_iterations > 256) {
+        set_err(err, errlen, "config 'max_tool_iterations' must be between 1 and 256");
         return -1;
     }
     if (cfg->max_history_messages < 1 || cfg->max_history_messages > 1000) {
@@ -411,8 +411,8 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "config 'request_timeout_sec' must be between 1 and 300");
         return -1;
     }
-    if (cfg->shell.timeout_sec < 1 || cfg->shell.timeout_sec > 60) {
-        set_err(err, errlen, "config 'shell.timeout_sec' must be between 1 and 60");
+    if (cfg->shell.timeout_sec < 1 || cfg->shell.timeout_sec > 1800) {
+        set_err(err, errlen, "config 'shell.timeout_sec' must be between 1 and 1800");
         return -1;
     }
     if (cfg->shell.max_output_bytes < 1 || cfg->shell.max_output_bytes > 512 * 1024) {

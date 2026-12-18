@@ -13,6 +13,8 @@
 #define WECOM_HEARTBEAT_INTERVAL_MS 30000ULL
 #define WECOM_HEARTBEAT_TIMEOUT_MS 15000ULL
 #define WECOM_STREAM_MAX_DURATION_MS (5ULL * 60ULL * 1000ULL + 30ULL * 1000ULL)
+#define WECOM_STREAM_GRACEFUL_CLOSE_MS (5ULL * 60ULL * 1000ULL)
+#define WECOM_STREAM_KEEPALIVE_MS 20000ULL
 #define WECOM_STREAM_MIN_INTERVAL_MS 500ULL
 #define WECOM_BACKOFF_INITIAL_MS 1000ULL
 #define WECOM_BACKOFF_MAX_MS 60000ULL
@@ -62,6 +64,7 @@ struct wecom_channel {
     uint64_t task_last_stream_at;
     int task_stream_opened;
     int task_stream_finished;
+    int task_mid_stream;
     int task_need_sep;
 
     char *stream_buf;
@@ -536,6 +539,29 @@ static void wecom_timer_cb(void *arg) {
     if (!w->ping_sent_at && now >= w->last_ping_at + WECOM_HEARTBEAT_INTERVAL_MS) {
         (void)send_ping(w);
     }
+
+    /* Keep an open stream alive during long tool runs, and close it gracefully
+     * before WeCom's server-side stream timeout replaces it with an error bubble. */
+    if (w->task_stream_opened && !w->task_stream_finished && w->task_req_id[0]) {
+        if (now > w->task_started_at &&
+            now - w->task_started_at >= WECOM_STREAM_GRACEFUL_CLOSE_MS) {
+            const char *closing = (w->stream_buf && w->stream_len > 0)
+                                      ? w->stream_buf
+                                      : "正在处理中，完成后将推送结果...";
+            (void)send_stream_frame(w, w->task_req_id, w->task_stream_id, 1, closing);
+            w->task_req_id[0] = '\0';
+            w->task_stream_opened = 0;
+            w->task_need_sep = 0;
+            w->stream_len = 0;
+            if (w->stream_buf) w->stream_buf[0] = '\0';
+        } else if (now > w->task_last_stream_at &&
+                   now - w->task_last_stream_at >= WECOM_STREAM_KEEPALIVE_MS) {
+            const char *content = (w->stream_buf && w->stream_len > 0) ? w->stream_buf : "";
+            if (send_stream_frame(w, w->task_req_id, w->task_stream_id, 0, content) == 0) {
+                w->task_last_stream_at = now;
+            }
+        }
+    }
 }
 
 static int wecom_start(struct channel *ch) {
@@ -591,6 +617,7 @@ static void wecom_bind_turn(struct channel *ch) {
     w->task_last_stream_at = 0;
     w->task_stream_opened = 0;
     w->task_stream_finished = 0;
+    w->task_mid_stream = 0;
     w->task_need_sep = 0;
     w->stream_len = 0;
     if (w->stream_buf) w->stream_buf[0] = '\0';
@@ -614,6 +641,7 @@ static void wecom_bind_turn(struct channel *ch) {
 
     if (send_stream_frame(w, w->task_req_id, w->task_stream_id, 0, "") == 0) {
         w->task_stream_opened = 1;
+        w->task_last_stream_at = w->task_started_at;
     }
 }
 
@@ -640,6 +668,7 @@ static void wecom_unbind_turn(struct channel *ch) {
     w->task_last_stream_at = 0;
     w->task_stream_opened = 0;
     w->task_stream_finished = 0;
+    w->task_mid_stream = 0;
     w->task_need_sep = 0;
     w->stream_len = 0;
     if (w->stream_buf) w->stream_buf[0] = '\0';
@@ -679,7 +708,8 @@ static int wecom_stream_append(struct wecom_channel *w, const char *data, size_t
 static int wecom_send_delta(struct channel *ch, const char *delta, size_t len) {
     struct wecom_channel *w = (struct wecom_channel *)ch->ctx;
     if (!w || w->stopped || !delta || len == 0) return -1;
-    if (!w->task_req_id[0] || w->task_stream_finished) return -1;
+    if (w->task_stream_finished) return -1;
+    if (!w->task_req_id[0] && !w->task_mid_stream) return -1;
 
     if (w->task_need_sep) {
         w->task_need_sep = 0;
@@ -688,7 +718,9 @@ static int wecom_send_delta(struct channel *ch, const char *delta, size_t len) {
         }
     }
     if (wecom_stream_append(w, delta, len) != 0) return -1;
+    w->task_mid_stream = 1;
 
+    if (!w->task_req_id[0]) return 0;
     uint64_t now = mg_millis();
     if (now - w->task_started_at <= WECOM_STREAM_MAX_DURATION_MS &&
         (w->task_last_stream_at == 0 || now - w->task_last_stream_at >= WECOM_STREAM_MIN_INTERVAL_MS)) {
@@ -703,6 +735,7 @@ static int wecom_send_delta(struct channel *ch, const char *delta, size_t len) {
 static void wecom_send_end(struct channel *ch) {
     struct wecom_channel *w = (struct wecom_channel *)ch->ctx;
     if (!w || w->stopped || w->task_stream_finished) return;
+    w->task_mid_stream = 0;
 
     /* Flush accumulated content with finish=false so WeCom keeps the
      * streaming/typing indicator active across tool-call rounds. The final
