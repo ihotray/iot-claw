@@ -224,6 +224,7 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
         return -1;
     }
     p->cfg = next_cfg;
+    tools_update_security(p->tools, &p->cfg.security);
     struct skills *old_skills = p->skills;
     p->skills = new_skills;
     agent_core_set_skills(p->agent_core, p->skills);
@@ -231,6 +232,36 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
     MG_INFO(("gateway: reloaded config and skills (model=%s skills=%zu)",
              p->cfg.model, skills_count(p->skills)));
     return 0;
+}
+
+static int gw_on_skills_changed(void *ud, char *err, size_t errlen) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p) return -1;
+    struct skills *new_skills = skills_load(p->cfg.workspace);
+    if (!new_skills) {
+        if (err && errlen > 0) snprintf(err, errlen, "failed to reload skills");
+        return -1;
+    }
+    struct skills *old_skills = p->skills;
+    p->skills = new_skills;
+    agent_core_set_skills(p->agent_core, p->skills);
+    skills_destroy(old_skills);
+    MG_INFO(("gateway: skills reloaded (count=%zu)", skills_count(p->skills)));
+    return 0;
+}
+
+static void gw_on_prompt_changed(void *ud) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p || !p->agent_core) return;
+    agent_core_invalidate_prompt(p->agent_core);
+    MG_INFO(("gateway: system prompt reloaded"));
+}
+
+static void gw_on_security_changed(void *ud) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p || !p->tools) return;
+    tools_update_security(p->tools, &p->cfg.security);
+    MG_INFO(("gateway: security policy updated"));
 }
 
 static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *res) {
@@ -502,6 +533,9 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         gw_hooks.on_reload = gw_on_reload;
         gw_hooks.on_wechat_confirmed = gw_on_wechat_confirmed;
         gw_hooks.on_wechat_unbind = gw_on_wechat_unbind;
+        gw_hooks.on_skills_changed = gw_on_skills_changed;
+        gw_hooks.on_prompt_changed = gw_on_prompt_changed;
+        gw_hooks.on_security_changed = gw_on_security_changed;
         p->gateway = gateway_create(&p->mgr, &gw_hooks);
         if (!p->gateway) {
             fprintf(stderr, "iot-claw: error: cannot start gateway on %s\n", p->cfg.gateway.listen);

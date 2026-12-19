@@ -94,6 +94,65 @@ static int contains_substr_ci(const char *s, const char *needle) {
     return 0;
 }
 
+static int shell_cmd_allowed(const char *command, const char *const *allow_patterns, size_t count) {
+    if (!allow_patterns || count == 0) return 1;
+    /* When allowlist is active, forbid shell chaining/subshell/redirection metacharacters. */
+    for (const char *p = command; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == ';' || ch == '|' || ch == '&' || ch == '`' || ch == '>' || ch == '<' ||
+            ch == '\n' || ch == '\r' || (ch == '$' && p[1] == '(')) {
+            return 0;
+        }
+    }
+    const char *s = command;
+    while (*s && isspace((unsigned char)*s)) s++;
+    const char *e = s;
+    while (*e && !isspace((unsigned char)*e)) e++;
+    size_t tlen = (size_t)(e - s);
+    if (tlen == 0) return 0;
+
+    /* 1) Exact match against allowlist (covers bare commands and explicit full paths). */
+    for (size_t i = 0; i < count; i++) {
+        const char *pat = allow_patterns[i];
+        if (pat && strlen(pat) == tlen && memcmp(s, pat, tlen) == 0) {
+            return 1;
+        }
+    }
+
+    /* 2) If token contains '/', only allow standard system bin prefixes with a plain basename. */
+    const char *has_slash = (const char *)memchr(s, '/', tlen);
+    if (!has_slash) return 0;
+
+    static const char *const SYS_PREFIXES[] = {
+        "/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"
+    };
+    const char *base = NULL;
+    size_t base_len = 0;
+    for (size_t i = 0; i < sizeof(SYS_PREFIXES) / sizeof(SYS_PREFIXES[0]); i++) {
+        size_t plen = strlen(SYS_PREFIXES[i]);
+        if (tlen > plen && memcmp(s, SYS_PREFIXES[i], plen) == 0) {
+            const char *rem = s + plen;
+            size_t rlen = tlen - plen;
+            if (!memchr(rem, '/', rlen) &&
+                !(rlen == 1 && rem[0] == '.') &&
+                !(rlen == 2 && rem[0] == '.' && rem[1] == '.')) {
+                base = rem;
+                base_len = rlen;
+            }
+            break;
+        }
+    }
+    if (!base || base_len == 0) return 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *pat = allow_patterns[i];
+        if (pat && !strchr(pat, '/') && strlen(pat) == base_len &&
+            memcmp(base, pat, base_len) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int shell_exec(const char *command, const struct shell_options *opts, struct shell_result *res) {
     if (!res) return -1;
     memset(res, 0, sizeof(*res));
@@ -111,6 +170,13 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
                 return -1;
             }
         }
+    }
+
+    if (opts && opts->allow_patterns && opts->allow_pattern_count > 0 &&
+        !shell_cmd_allowed(command, opts->allow_patterns, opts->allow_pattern_count)) {
+        res->exit_code = -1;
+        set_error(res, "command not in allowlist");
+        return -1;
     }
 
     if (opts && opts->cancel && atomic_load_explicit(opts->cancel, memory_order_relaxed)) {

@@ -61,10 +61,29 @@ struct model_config {
     int enabled;
 };
 
+#define SECURITY_MAX_RULES 64
+#define SECURITY_RULE_MAX 128
+#define SECURITY_MAX_ROLES 16
+
+struct security_config {
+    char commands_allow[SECURITY_MAX_RULES][SHELL_DENY_PATTERN_MAX];
+    size_t commands_allow_count;
+    char commands_user_allow[SECURITY_MAX_RULES][SHELL_DENY_PATTERN_MAX];
+    size_t commands_user_allow_count;
+    char commands_deny[SECURITY_MAX_RULES][SHELL_DENY_PATTERN_MAX];
+    size_t commands_deny_count;
+    char prompt_guard[SECURITY_MAX_RULES][SECURITY_RULE_MAX];
+    size_t prompt_guard_count;
+    char channels_role[SECURITY_MAX_ROLES][SHELL_DENY_PATTERN_MAX];
+    size_t channels_role_count;
+};
+
 struct gateway_config {
     int enabled;
     char listen[128];
     char auth_token[256];
+    char skill_signing_key[256];
+    char prompt_signing_key[256];
 };
 
 struct claw_config {
@@ -75,11 +94,13 @@ struct claw_config {
     size_t model_count;
     char workspace[512];
     char sessions_dir[512];
+    char system_prompt_path[512];
     int max_tool_iterations;
     int max_history_messages;
     size_t max_history_bytes;
     int request_timeout_sec;
     struct shell_config shell;
+    struct security_config security;
     struct tui_config tui;
     struct mqtt_config mqtt;
     struct wechat_config wechat;
@@ -95,6 +116,7 @@ int config_save_wechat_binding(const char *path, int enabled, const char *token,
                                const char *base_url, const char *account_id,
                                char *err, size_t errlen);
 int config_save_models(const char *path, const struct claw_config *cfg, char *err, size_t errlen);
+int config_save_security(const char *path, const struct security_config *sec, char *err, size_t errlen);
 size_t config_active_model_index(const struct claw_config *cfg);
 void config_sync_active_model(struct claw_config *cfg);
 int config_has_enabled_model(const struct claw_config *cfg);

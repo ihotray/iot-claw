@@ -35,6 +35,7 @@ struct agent_deps {
 
 struct agent_core *agent_core_create(const struct agent_deps *deps);
 void agent_core_set_skills(struct agent_core *core, const struct skills *skills);
+void agent_core_invalidate_prompt(struct agent_core *core);
 void agent_core_destroy(struct agent_core *core);
 
 struct agent_session *agent_session_create(struct agent_core *core, struct channel *ch,

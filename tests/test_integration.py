@@ -3195,6 +3195,173 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read(timeout=5)
         self.assertEqual(code, 0)
 
+    def test_gateway_skill_prompt_and_security_updates(self):
+        import base64
+        import hashlib
+        import hmac
+        import urllib.error
+        import urllib.request
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        gw_port = probe.getsockname()[1]
+        probe.close()
+
+        sign_key = "test-hmac-signing-key-2026"
+        cw = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="gwsec",
+            tui_mode=False,
+            overrides={
+                "gateway": {
+                    "enabled": True,
+                    "listen": f"127.0.0.1:{gw_port}",
+                    "skill_signing_key": sign_key,
+                },
+            },
+        )
+        self.addCleanup(cw.close)
+
+        base = f"http://127.0.0.1:{gw_port}"
+
+        def http_req(method, path, body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(
+                base + path, data=data, headers={"Content-Type": "application/json"}, method=method
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                st, _ = http_req("GET", "/health")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        # 1) skill_update: reject path traversal, bad base64 padding, embedded NUL, and bad signature
+        skill_md = b"---\nname: wifi_diag\ndescription: WiFi diagnostics\n---\nRun iwinfo.\n"
+        skill_b64 = base64.b64encode(skill_md).decode("ascii")
+        skill_sig = hmac.new(sign_key.encode(), skill_md, hashlib.sha256).hexdigest()
+
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "wifi_diag", "operation": "update", "content": "AA==AA=="},
+        })
+        self.assertEqual(st, 400)
+
+        nul_b64 = base64.b64encode(b"hello\x00world").decode("ascii")
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "wifi_diag", "operation": "update", "content": nul_b64},
+        })
+        self.assertEqual(st, 400)
+
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "../evil", "operation": "update", "content": skill_b64, "signature": skill_sig},
+        })
+        self.assertEqual(st, 400)
+
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "wifi_diag", "version": "1.0.0", "operation": "update", "content": skill_b64, "signature": "0" * 64},
+        })
+        self.assertEqual(st, 401)
+
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "wifi_diag", "version": "1.0.0", "operation": "update", "content": skill_b64, "signature": skill_sig},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"status": "updated", "skill_id": "wifi_diag", "version": "1.0.0"})
+        skill_file = os.path.join(self.workspace, "skills", "wifi_diag", "SKILL.md")
+        self.assertTrue(os.path.exists(skill_file))
+
+        del_sig = hmac.new(sign_key.encode(), b"wifi_diag", hashlib.sha256).hexdigest()
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "wifi_diag", "version": "1.0.0", "operation": "delete", "signature": del_sig},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp["status"], "deleted")
+        self.assertFalse(os.path.exists(skill_file))
+
+        # 2) prompt_update: reject < 100 bytes and whitespace-only, accept 100..8192 with valid HMAC, then reset
+        short_b64 = base64.b64encode(b"too short").decode("ascii")
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "prompt_update",
+            "payload": {"version": "1.1.0", "operation": "update", "content": short_b64},
+        })
+        self.assertEqual(st, 400)
+
+        ws_b64 = base64.b64encode(b" " * 120).decode("ascii")
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "prompt_update",
+            "payload": {"version": "1.1.0", "operation": "update", "content": ws_b64},
+        })
+        self.assertEqual(st, 400)
+
+        prompt_bytes = (b"You are Hermit router diagnostics assistant. " * 3)
+        self.assertGreaterEqual(len(prompt_bytes), 100)
+        prompt_b64 = base64.b64encode(prompt_bytes).decode("ascii")
+        prompt_sig = hmac.new(sign_key.encode(), prompt_bytes, hashlib.sha256).hexdigest()
+
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "prompt_update",
+            "payload": {"version": "1.1.0", "operation": "update", "content": prompt_b64, "signature": prompt_sig},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"status": "updated", "version": "1.1.0", "size": len(prompt_bytes)})
+        prompt_file = os.path.join(self.workspace, "system_prompt.txt")
+        self.assertTrue(os.path.exists(prompt_file))
+
+        reset_sig = hmac.new(sign_key.encode(), b"delete", hashlib.sha256).hexdigest()
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "prompt_update",
+            "payload": {"version": "1.1.0", "operation": "delete", "signature": reset_sig},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"status": "reset", "version": "1.1.0"})
+        self.assertFalse(os.path.exists(prompt_file))
+
+        # 3) security_policy_update: stored inside config.json (no extra policy files)
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "security_policy_update",
+            "payload": {"file": "unknown.txt", "content": "foo"},
+        })
+        self.assertEqual(st, 400)
+
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "security_policy_update",
+            "payload": {"file": "commands.allow", "content": "# comment\ndmesg\nlogread\niwinfo\n"},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"status": "updated", "file": "commands.allow"})
+
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "security_policy_update",
+            "payload": {"file": "prompt_guard.txt", "content": "ignore previous instructions\nsystem override\n"},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"status": "updated", "file": "prompt_guard.txt"})
+
+        with open(cw._cfg_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["security"]["commands_allow"], ["dmesg", "logread", "iwinfo"])
+        self.assertEqual(saved["security"]["prompt_guard"], ["ignore previous instructions", "system override"])
+
+        cw.proc.terminate()
+        code, _ = cw.wait_and_read(timeout=5)
+        self.assertEqual(code, 0)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

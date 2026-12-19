@@ -322,6 +322,61 @@ static int parse_gateway(cJSON *root, struct gateway_config *gw, char *err, size
     if (parse_bool_field(obj, "enabled", &gw->enabled, err, errlen) != 0) return -1;
     if (parse_string_field(obj, "listen", gw->listen, sizeof(gw->listen), err, errlen) != 0) return -1;
     if (parse_string_field(obj, "auth_token", gw->auth_token, sizeof(gw->auth_token), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "skill_signing_key", gw->skill_signing_key,
+                           sizeof(gw->skill_signing_key), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "prompt_signing_key", gw->prompt_signing_key,
+                           sizeof(gw->prompt_signing_key), err, errlen) != 0) return -1;
+    return 0;
+}
+
+static int parse_str_array(cJSON *obj, const char *key, char *dst, size_t stride,
+                           size_t max_items, size_t *out_count, char *err, size_t errlen) {
+    cJSON *arr = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!arr) return 0;
+    if (!cJSON_IsArray(arr)) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "config field 'security.%s' must be an array", key);
+        set_err(err, errlen, msg);
+        return -1;
+    }
+    *out_count = 0;
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, arr) {
+        if (!cJSON_IsString(item) || !item->valuestring || !item->valuestring[0]) continue;
+        if (strlen(item->valuestring) >= stride || *out_count >= max_items) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "config field 'security.%s' entry too long or too many", key);
+            set_err(err, errlen, msg);
+            return -1;
+        }
+        snprintf(dst + (*out_count) * stride, stride, "%s", item->valuestring);
+        (*out_count)++;
+    }
+    return 0;
+}
+
+static int parse_security(cJSON *root, struct security_config *sec, char *err, size_t errlen) {
+    cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "security");
+    if (!obj) return 0;
+    if (!cJSON_IsObject(obj)) {
+        set_err(err, errlen, "config field 'security' must be an object");
+        return -1;
+    }
+    if (parse_str_array(obj, "commands_allow", &sec->commands_allow[0][0],
+                        SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                        &sec->commands_allow_count, err, errlen) != 0) return -1;
+    if (parse_str_array(obj, "commands_user_allow", &sec->commands_user_allow[0][0],
+                        SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                        &sec->commands_user_allow_count, err, errlen) != 0) return -1;
+    if (parse_str_array(obj, "commands_deny", &sec->commands_deny[0][0],
+                        SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                        &sec->commands_deny_count, err, errlen) != 0) return -1;
+    if (parse_str_array(obj, "prompt_guard", &sec->prompt_guard[0][0],
+                        SECURITY_RULE_MAX, SECURITY_MAX_RULES,
+                        &sec->prompt_guard_count, err, errlen) != 0) return -1;
+    if (parse_str_array(obj, "channels_role", &sec->channels_role[0][0],
+                        SHELL_DENY_PATTERN_MAX, SECURITY_MAX_ROLES,
+                        &sec->channels_role_count, err, errlen) != 0) return -1;
     return 0;
 }
 
@@ -451,6 +506,7 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
     else if (parse_string_field(root, "api_key", cfg->api_key, sizeof(cfg->api_key), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "workspace", cfg->workspace, sizeof(cfg->workspace), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "sessions_dir", cfg->sessions_dir, sizeof(cfg->sessions_dir), err, errlen) != 0) rc = -1;
+    else if (parse_string_field(root, "system_prompt_path", cfg->system_prompt_path, sizeof(cfg->system_prompt_path), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "session", cfg->tui.session, sizeof(cfg->tui.session), err, errlen) != 0) rc = -1;
     else if (parse_bool_field(root, "tui_enabled", &cfg->tui.enabled, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "max_tool_iterations", &cfg->max_tool_iterations, err, errlen) != 0) rc = -1;
@@ -463,6 +519,7 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
     else if (parse_wechat(root, &cfg->wechat, err, errlen) != 0) rc = -1;
     else if (parse_wecom(root, &cfg->wecom, err, errlen) != 0) rc = -1;
     else if (parse_gateway(root, &cfg->gateway, err, errlen) != 0) rc = -1;
+    else if (parse_security(root, &cfg->security, err, errlen) != 0) rc = -1;
     else if (parse_model_list(root, cfg, err, errlen) != 0) rc = -1;
 
     cJSON_Delete(root);
@@ -896,6 +953,79 @@ int config_save_models(const char *path, const struct claw_config *cfg, char *er
         set_json_string(root, "api_key", cfg->api_key) != 0) {
         cJSON_Delete(root);
         set_err(err, errlen, "out of memory updating active model fields");
+        return -1;
+    }
+
+    int rc = save_json_atomic(path, root, err, errlen);
+    cJSON_Delete(root);
+    return rc;
+}
+
+static int add_str_array_to_json(cJSON *obj, const char *key, const char *src,
+                                 size_t stride, size_t count) {
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) return -1;
+    for (size_t i = 0; i < count; i++) {
+        cJSON *s = cJSON_CreateString(src + i * stride);
+        if (!s || !cJSON_AddItemToArray(arr, s)) {
+            cJSON_Delete(s);
+            cJSON_Delete(arr);
+            return -1;
+        }
+    }
+    if (cJSON_GetObjectItemCaseSensitive(obj, key)) {
+        if (!cJSON_ReplaceItemInObjectCaseSensitive(obj, key, arr)) {
+            cJSON_Delete(arr);
+            return -1;
+        }
+    } else if (!cJSON_AddItemToObject(obj, key, arr)) {
+        cJSON_Delete(arr);
+        return -1;
+    }
+    return 0;
+}
+
+int config_save_security(const char *path, const struct security_config *sec, char *err, size_t errlen) {
+    if (!path || !path[0] || !sec) {
+        set_err(err, errlen, "invalid security save arguments");
+        return -1;
+    }
+    cJSON *root = load_or_create_config_json(path, err, errlen);
+    if (!root) return -1;
+
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory creating security object");
+        return -1;
+    }
+    if (add_str_array_to_json(obj, "commands_allow", &sec->commands_allow[0][0],
+                              SHELL_DENY_PATTERN_MAX, sec->commands_allow_count) != 0 ||
+        add_str_array_to_json(obj, "commands_user_allow", &sec->commands_user_allow[0][0],
+                              SHELL_DENY_PATTERN_MAX, sec->commands_user_allow_count) != 0 ||
+        add_str_array_to_json(obj, "commands_deny", &sec->commands_deny[0][0],
+                              SHELL_DENY_PATTERN_MAX, sec->commands_deny_count) != 0 ||
+        add_str_array_to_json(obj, "prompt_guard", &sec->prompt_guard[0][0],
+                              SECURITY_RULE_MAX, sec->prompt_guard_count) != 0 ||
+        add_str_array_to_json(obj, "channels_role", &sec->channels_role[0][0],
+                              SHELL_DENY_PATTERN_MAX, sec->channels_role_count) != 0) {
+        cJSON_Delete(obj);
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory building security JSON");
+        return -1;
+    }
+
+    if (cJSON_GetObjectItemCaseSensitive(root, "security")) {
+        if (!cJSON_ReplaceItemInObjectCaseSensitive(root, "security", obj)) {
+            cJSON_Delete(obj);
+            cJSON_Delete(root);
+            set_err(err, errlen, "out of memory updating security config");
+            return -1;
+        }
+    } else if (!cJSON_AddItemToObject(root, "security", obj)) {
+        cJSON_Delete(obj);
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory adding security config");
         return -1;
     }
 

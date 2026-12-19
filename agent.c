@@ -40,7 +40,7 @@ struct prompt_file_stamp {
     ino_t ino;
 };
 
-#define PROMPT_FILE_COUNT 5
+#define PROMPT_FILE_COUNT 6
 
 struct agent_core {
     const struct claw_config *cfg;
@@ -853,6 +853,31 @@ static int select_peer_memory(struct agent_session *s, const char *peer) {
     return 0;
 }
 
+static int contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int prompt_guard_blocked(const struct claw_config *cfg, const char *msg) {
+    if (!cfg || !msg || cfg->security.prompt_guard_count == 0) return 0;
+    for (size_t i = 0; i < cfg->security.prompt_guard_count; i++) {
+        if (cfg->security.prompt_guard[i][0] &&
+            contains_ci(msg, cfg->security.prompt_guard[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void agent_handle_message(struct channel *ch, const char *text, void *ud) {
     (void)ch;
     struct agent_session *s = (struct agent_session *)ud;
@@ -904,6 +929,13 @@ static void agent_handle_message(struct channel *ch, const char *text, void *ud)
         free(msg);
         return;
     }
+    if (prompt_guard_blocked(s->core->cfg, msg)) {
+        MG_INFO(("agent: blocked message by prompt_guard ch=%s", session_ch_name(s)));
+        channel_send(s->ch, "request blocked by prompt guard policy", 1);
+        channel_prompt(s->ch);
+        free(msg);
+        return;
+    }
     const char *peer = s->ch ? s->ch->inbound_peer : NULL;
     if (select_peer_memory(s, peer) != 0) {
         channel_send(s->ch, "failed to open peer session history", 1);
@@ -926,7 +958,7 @@ static void agent_handle_eof(struct channel *ch, void *ud) {
     }
 }
 
-static const char *const PROMPT_RELPATHS[PROMPT_FILE_COUNT] = {
+static const char *const PROMPT_RELPATHS[PROMPT_FILE_COUNT - 1] = {
     "AGENT.md",
     "SOUL.md",
     "USER.md",
@@ -1030,13 +1062,49 @@ static int prompt_append_section(char **buf, size_t *len, size_t *cap,
     return prompt_buf_append(buf, len, cap, content, strlen(content));
 }
 
-static void collect_prompt_stamps(const char *workspace,
+static void resolve_custom_prompt_path(const struct claw_config *cfg, char *out, size_t outlen) {
+    if (!out || outlen == 0) return;
+    out[0] = '\0';
+    if (!cfg) return;
+    if (cfg->system_prompt_path[0]) {
+        snprintf(out, outlen, "%s", cfg->system_prompt_path);
+    } else if (cfg->workspace[0]) {
+        snprintf(out, outlen, "%s/system_prompt.txt", cfg->workspace);
+    }
+}
+
+static char *load_text_file_bounded(const char *path, size_t max_bytes) {
+    if (!path || !path[0]) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        return NULL;
+    }
+    char *buf = (char *)malloc(max_bytes + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t n = fread(buf, 1, max_bytes, f);
+    fclose(f);
+    buf[n] = '\0';
+    while (n > 0 && isspace((unsigned char)buf[n - 1])) buf[--n] = '\0';
+    if (n == 0) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static void collect_prompt_stamps(const struct claw_config *cfg,
                                   struct prompt_file_stamp out[PROMPT_FILE_COUNT]) {
     memset(out, 0, sizeof(*out) * PROMPT_FILE_COUNT);
-    if (!workspace || !workspace[0]) return;
-    for (int i = 0; i < PROMPT_FILE_COUNT; i++) {
+    if (!cfg || !cfg->workspace[0]) return;
+    for (int i = 0; i < PROMPT_FILE_COUNT - 1; i++) {
         char path[640];
-        int n = snprintf(path, sizeof(path), "%s/%s", workspace, PROMPT_RELPATHS[i]);
+        int n = snprintf(path, sizeof(path), "%s/%s", cfg->workspace, PROMPT_RELPATHS[i]);
         if (n < 0 || (size_t)n >= sizeof(path)) continue;
         struct stat st;
         if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
@@ -1045,6 +1113,19 @@ static void collect_prompt_stamps(const char *workspace,
             out[i].mtime_nsec = st.st_mtim.tv_nsec;
             out[i].size = st.st_size;
             out[i].ino = st.st_ino;
+        }
+    }
+    char custom_path[640];
+    resolve_custom_prompt_path(cfg, custom_path, sizeof(custom_path));
+    if (custom_path[0]) {
+        struct stat st;
+        if (stat(custom_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            int idx = PROMPT_FILE_COUNT - 1;
+            out[idx].exists = 1;
+            out[idx].mtime_sec = st.st_mtim.tv_sec;
+            out[idx].mtime_nsec = st.st_mtim.tv_nsec;
+            out[idx].size = st.st_size;
+            out[idx].ino = st.st_ino;
         }
     }
 }
@@ -1066,14 +1147,17 @@ static int prompt_stamps_equal(const struct prompt_file_stamp a[PROMPT_FILE_COUN
 static int refresh_system_prompt(struct agent_core *core) {
     if (!core || !core->cfg) return -1;
     struct prompt_file_stamp stamps[PROMPT_FILE_COUNT];
-    collect_prompt_stamps(core->cfg->workspace, stamps);
+    collect_prompt_stamps(core->cfg, stamps);
     if (!core->prompt_dirty && core->system_prompt &&
         prompt_stamps_equal(stamps, core->prompt_stamps)) {
         return 0;
     }
 
     const char *ws = core->cfg->workspace;
-    char *agent_md = load_workspace_markdown(ws, "AGENT.md", AGENT_PROMPT_MAX_BYTES, 0);
+    char custom_path[640];
+    resolve_custom_prompt_path(core->cfg, custom_path, sizeof(custom_path));
+    char *custom_prompt = load_text_file_bounded(custom_path, AGENT_PROMPT_MAX_BYTES);
+    char *agent_md = custom_prompt ? NULL : load_workspace_markdown(ws, "AGENT.md", AGENT_PROMPT_MAX_BYTES, 0);
     char *soul_md = load_workspace_markdown(ws, "SOUL.md", AGENT_PROMPT_MAX_BYTES, 0);
     char *user_md = load_workspace_markdown(ws, "USER.md", AGENT_PROMPT_MAX_BYTES, 0);
     char *skills_md = skills_build_prompt(core->skills);
@@ -1085,8 +1169,8 @@ static int refresh_system_prompt(struct agent_core *core) {
     size_t cap = 0;
     int rc = 0;
 
-    if (prompt_append_section(&buf, &len, &cap, NULL,
-                              agent_md ? agent_md : BASE_SYSTEM_PROMPT) != 0) rc = -1;
+    const char *base_prompt = custom_prompt ? custom_prompt : (agent_md ? agent_md : BASE_SYSTEM_PROMPT);
+    if (prompt_append_section(&buf, &len, &cap, NULL, base_prompt) != 0) rc = -1;
     if (rc == 0 && soul_md &&
         prompt_append_section(&buf, &len, &cap, "## SOUL.md", soul_md) != 0) rc = -1;
     if (rc == 0 && user_md &&
@@ -1096,6 +1180,7 @@ static int refresh_system_prompt(struct agent_core *core) {
     if (rc == 0 && memory_md &&
         prompt_append_section(&buf, &len, &cap, "# Memory", memory_md) != 0) rc = -1;
 
+    free(custom_prompt);
     free(agent_md);
     free(soul_md);
     free(user_md);
@@ -1136,6 +1221,12 @@ struct agent_core *agent_core_create(const struct agent_deps *deps) {
 void agent_core_set_skills(struct agent_core *core, const struct skills *skills) {
     if (!core) return;
     core->skills = skills;
+    core->prompt_dirty = 1;
+    (void)refresh_system_prompt(core);
+}
+
+void agent_core_invalidate_prompt(struct agent_core *core) {
+    if (!core) return;
     core->prompt_dirty = 1;
     (void)refresh_system_prompt(core);
 }

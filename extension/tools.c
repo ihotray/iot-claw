@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,8 +39,17 @@ struct tool_registry {
 };
 
 struct shell_tool_ctx {
+    pthread_mutex_t mu;
     struct shell_config cfg;
+    struct security_config sec;
 };
+
+static void shell_tool_ctx_destroy(void *ctx) {
+    struct shell_tool_ctx *sctx = (struct shell_tool_ctx *)ctx;
+    if (!sctx) return;
+    pthread_mutex_destroy(&sctx->mu);
+    free(sctx);
+}
 
 static void set_error_flag(int *is_error, int value) {
     if (is_error) *is_error = value;
@@ -130,7 +140,7 @@ static cJSON *build_shell_parameters(void) {
 
 static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
                                 const _Atomic int *cancel) {
-    const struct shell_tool_ctx *sctx = (const struct shell_tool_ctx *)ctx;
+    struct shell_tool_ctx *sctx = (struct shell_tool_ctx *)ctx;
     cJSON *args = NULL;
     if (!args_json || args_json[0] == '\0') {
         args = cJSON_CreateObject();
@@ -147,22 +157,61 @@ static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
         set_error_flag(is_error, 1);
         return tools_make_error_json("shell tool requires a non-empty string 'command'");
     }
-    const char *deny_ptrs[SHELL_MAX_DENY_PATTERNS];
-    size_t deny_count = sctx->cfg.deny_pattern_count;
-    if (deny_count > SHELL_MAX_DENY_PATTERNS) deny_count = SHELL_MAX_DENY_PATTERNS;
-    for (size_t i = 0; i < deny_count; i++) {
-        deny_ptrs[i] = sctx->cfg.deny_patterns[i];
+    struct shell_exec_snapshot {
+        struct shell_config cfg;
+        char commands_allow[SECURITY_MAX_RULES][SHELL_DENY_PATTERN_MAX];
+        size_t commands_allow_count;
+        char commands_deny[SECURITY_MAX_RULES][SHELL_DENY_PATTERN_MAX];
+        size_t commands_deny_count;
+    };
+    struct shell_exec_snapshot *snap = (struct shell_exec_snapshot *)malloc(sizeof(*snap));
+    if (!snap) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("out of memory");
     }
+    pthread_mutex_lock(&sctx->mu);
+    snap->cfg = sctx->cfg;
+    snap->commands_allow_count = sctx->sec.commands_allow_count;
+    if (snap->commands_allow_count > SECURITY_MAX_RULES) snap->commands_allow_count = SECURITY_MAX_RULES;
+    memcpy(snap->commands_allow, sctx->sec.commands_allow,
+           snap->commands_allow_count * sizeof(snap->commands_allow[0]));
+    snap->commands_deny_count = sctx->sec.commands_deny_count;
+    if (snap->commands_deny_count > SECURITY_MAX_RULES) snap->commands_deny_count = SECURITY_MAX_RULES;
+    memcpy(snap->commands_deny, sctx->sec.commands_deny,
+           snap->commands_deny_count * sizeof(snap->commands_deny[0]));
+    pthread_mutex_unlock(&sctx->mu);
+
+    const char *deny_ptrs[SHELL_MAX_DENY_PATTERNS + SECURITY_MAX_RULES];
+    size_t deny_count = 0;
+    size_t base_deny = snap->cfg.deny_pattern_count;
+    if (base_deny > SHELL_MAX_DENY_PATTERNS) base_deny = SHELL_MAX_DENY_PATTERNS;
+    for (size_t i = 0; i < base_deny; i++) {
+        deny_ptrs[deny_count++] = snap->cfg.deny_patterns[i];
+    }
+    for (size_t i = 0; i < snap->commands_deny_count; i++) {
+        deny_ptrs[deny_count++] = snap->commands_deny[i];
+    }
+
+    const char *allow_ptrs[SECURITY_MAX_RULES];
+    size_t allow_count = snap->commands_allow_count;
+    for (size_t i = 0; i < allow_count; i++) {
+        allow_ptrs[i] = snap->commands_allow[i];
+    }
+
     struct shell_options opts;
-    opts.cwd = sctx->cfg.cwd;
-    opts.timeout_sec = sctx->cfg.timeout_sec;
-    opts.max_output_bytes = sctx->cfg.max_output_bytes;
+    opts.cwd = snap->cfg.cwd;
+    opts.timeout_sec = snap->cfg.timeout_sec;
+    opts.max_output_bytes = snap->cfg.max_output_bytes;
     opts.cancel = cancel;
     opts.deny_patterns = deny_count > 0 ? deny_ptrs : NULL;
     opts.deny_pattern_count = deny_count;
+    opts.allow_patterns = allow_count > 0 ? allow_ptrs : NULL;
+    opts.allow_pattern_count = allow_count;
     struct shell_result sr;
     memset(&sr, 0, sizeof(sr));
     int rc = shell_exec(cmd->valuestring, &opts, &sr);
+    free(snap);
     cJSON_Delete(args);
     if (rc != 0) {
         char *out = tools_make_error_json("%s", sr.error ? sr.error : "shell execution failed");
@@ -186,13 +235,18 @@ static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
 static int register_builtin_shell(struct tool_registry *reg, const struct claw_config *cfg) {
     struct shell_tool_ctx *sctx = (struct shell_tool_ctx *)calloc(1, sizeof(*sctx));
     if (!sctx) return -1;
+    if (pthread_mutex_init(&sctx->mu, NULL) != 0) {
+        free(sctx);
+        return -1;
+    }
     sctx->cfg = cfg->shell;
+    sctx->sec = cfg->security;
     if (sctx->cfg.cwd[0] == '\0') {
         snprintf(sctx->cfg.cwd, sizeof(sctx->cfg.cwd), "%s", cfg->workspace);
     }
     cJSON *params = build_shell_parameters();
     if (!params) {
-        free(sctx);
+        shell_tool_ctx_destroy(sctx);
         return -1;
     }
     struct tool_def def;
@@ -202,13 +256,26 @@ static int register_builtin_shell(struct tool_registry *reg, const struct claw_c
     def.parameters = params;
     def.execute = execute_shell_tool;
     def.ctx = sctx;
-    def.destroy_ctx = free;
+    def.destroy_ctx = shell_tool_ctx_destroy;
     if (tools_register(reg, &def) != 0) {
         cJSON_Delete(params);
-        free(sctx);
+        shell_tool_ctx_destroy(sctx);
         return -1;
     }
     return 0;
+}
+
+void tools_update_security(struct tool_registry *reg, const struct security_config *sec) {
+    if (!reg || !sec) return;
+    for (size_t i = 0; i < reg->count; i++) {
+        if (strcmp(reg->entries[i].name, "shell") == 0 && reg->entries[i].ctx) {
+            struct shell_tool_ctx *sctx = (struct shell_tool_ctx *)reg->entries[i].ctx;
+            pthread_mutex_lock(&sctx->mu);
+            sctx->sec = *sec;
+            pthread_mutex_unlock(&sctx->mu);
+            return;
+        }
+    }
 }
 
 static int path_has_dotdot(const char *rel) {

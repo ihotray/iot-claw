@@ -1,12 +1,17 @@
 #include "gateway.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "provider/openai.h"
 #include "secret.h"
 #include "utils/cJSON.h"
+#include "utils/fs_util.h"
 #include "utils/http_client.h"
 
 #define GW_MAX_BODY_BYTES (256 * 1024)
@@ -18,6 +23,9 @@
 #define GW_LOG_DEFAULT_DURATION_SEC 1800
 #define GW_LOG_MAX_DURATION_SEC 86400
 #define GW_LOG_REASON_MAX 256
+#define GW_SKILL_MAX_BYTES (64 * 1024)
+#define GW_PROMPT_MIN_BYTES 100
+#define GW_PROMPT_MAX_BYTES 8192
 
 struct gw_ping_req {
     struct gateway *gw;
@@ -730,6 +738,454 @@ static void handle_weixin_unbind(struct gateway *gw, struct mg_connection *c) {
     cJSON_Delete(res);
 }
 
+static void hmac_sha256(const unsigned char *key, size_t key_len,
+                        const unsigned char *data, size_t data_len,
+                        unsigned char out[32]) {
+    unsigned char k_pad[64];
+    unsigned char tk[32];
+    if (key_len > 64) {
+        mg_sha256_ctx ctx;
+        mg_sha256_init(&ctx);
+        mg_sha256_update(&ctx, key, key_len);
+        mg_sha256_final(tk, &ctx);
+        key = tk;
+        key_len = 32;
+    }
+    memset(k_pad, 0, sizeof(k_pad));
+    memcpy(k_pad, key, key_len);
+
+    unsigned char ipad[64];
+    unsigned char opad[64];
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = k_pad[i] ^ 0x36;
+        opad[i] = k_pad[i] ^ 0x5c;
+    }
+    unsigned char inner[32];
+    mg_sha256_ctx ictx;
+    mg_sha256_init(&ictx);
+    mg_sha256_update(&ictx, ipad, 64);
+    if (data_len > 0) mg_sha256_update(&ictx, data, data_len);
+    mg_sha256_final(inner, &ictx);
+
+    mg_sha256_ctx octx;
+    mg_sha256_init(&octx);
+    mg_sha256_update(&octx, opad, 64);
+    mg_sha256_update(&octx, inner, 32);
+    mg_sha256_final(out, &octx);
+}
+
+static int verify_hmac_hex(const char *key, const char *data, size_t data_len, const char *sig_hex) {
+    if (!key || !key[0] || !sig_hex || strlen(sig_hex) != 64) return 0;
+    unsigned char mac[32];
+    hmac_sha256((const unsigned char *)key, strlen(key),
+                (const unsigned char *)(data ? data : ""), data_len, mac);
+    static const char hex[] = "0123456789abcdef";
+    char expected[65];
+    for (int i = 0; i < 32; i++) {
+        expected[i * 2] = hex[(mac[i] >> 4) & 0x0f];
+        expected[i * 2 + 1] = hex[mac[i] & 0x0f];
+    }
+    expected[64] = '\0';
+    char norm[65];
+    for (int i = 0; i < 64; i++) {
+        norm[i] = (char)tolower((unsigned char)sig_hex[i]);
+    }
+    norm[64] = '\0';
+    return const_time_eq(expected, 64, norm, 64);
+}
+
+static int decode_base64_alloc(const char *b64, size_t max_decoded, char **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!b64 || !b64[0]) return -1;
+    size_t slen = strlen(b64);
+    if (slen % 4 != 0) return -1;
+    /* Reject '=' padding anywhere except the last 1 or 2 characters. */
+    for (size_t i = 0; i < slen; i++) {
+        if (b64[i] == '=') {
+            if (i < slen - 2) return -1;
+            if (i == slen - 2 && b64[slen - 1] != '=') return -1;
+        }
+    }
+    size_t cap = (slen / 4) * 3 + 1;
+    if (cap > max_decoded + 4) return -1;
+    char *buf = (char *)malloc(cap);
+    if (!buf) return -1;
+    size_t dlen = mg_base64_decode(b64, slen, buf, cap);
+    if (dlen == 0 || dlen > max_decoded || memchr(buf, '\0', dlen) != NULL) {
+        free(buf);
+        return -1;
+    }
+    buf[dlen] = '\0';
+    *out_buf = buf;
+    *out_len = dlen;
+    return 0;
+}
+
+static int write_file_atomic(const char *path, const char *data, size_t len) {
+    char tmp[768];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    int err = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            err = 1;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (!err && (fchmod(fd, 0644) != 0 || fsync(fd) != 0)) err = 1;
+    if (close(fd) != 0) err = 1;
+    if (err || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static int valid_skill_id(const char *id) {
+    if (!id || !id[0] || strlen(id) > 64) return 0;
+    for (const unsigned char *p = (const unsigned char *)id; *p; p++) {
+        if (!(isalnum(*p) || *p == '_' || *p == '-')) return 0;
+    }
+    return 1;
+}
+
+static void handle_skill_update(struct gateway *gw, struct mg_connection *c, const cJSON *payload) {
+    struct claw_config *cfg = gw->hooks.cfg;
+    if (!cfg || !cJSON_IsObject(payload)) {
+        reply_error(c, 400, "missing payload");
+        return;
+    }
+    const char *skill_id = NULL;
+    const char *version = NULL;
+    const char *operation = NULL;
+    const char *signature = NULL;
+    char err[256];
+    if (valid_opt_string(payload, "skill_id", 65, &skill_id, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "version", 64, &version, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "operation", 32, &operation, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "signature", 128, &signature, err, sizeof(err)) != 0) {
+        reply_error(c, 400, err);
+        return;
+    }
+    if (!valid_skill_id(skill_id)) {
+        reply_error(c, 400, "invalid payload.skill_id (expected [A-Za-z0-9_-]{1,64})");
+        return;
+    }
+    if (!operation) operation = "update";
+    int is_delete = (strcmp(operation, "delete") == 0);
+    int is_add = (strcmp(operation, "add") == 0);
+    int is_update = (strcmp(operation, "update") == 0);
+    if (!is_delete && !is_add && !is_update) {
+        reply_error(c, 400, "invalid payload.operation (expected add, update, delete)");
+        return;
+    }
+
+    char dir_path[640];
+    char file_path[700];
+    int dn = snprintf(dir_path, sizeof(dir_path), "%s/skills/%s", cfg->workspace, skill_id);
+    int fn = snprintf(file_path, sizeof(file_path), "%s/skills/%s/SKILL.md", cfg->workspace, skill_id);
+    if (dn < 0 || (size_t)dn >= sizeof(dir_path) || fn < 0 || (size_t)fn >= sizeof(file_path)) {
+        reply_error(c, 500, "skill path too long");
+        return;
+    }
+
+    const char *sign_key = cfg->gateway.skill_signing_key;
+    if (is_delete) {
+        if (sign_key[0] != '\0' && !verify_hmac_hex(sign_key, skill_id, strlen(skill_id), signature)) {
+            reply_error(c, 401, "invalid signature");
+            return;
+        }
+        if (unlink(file_path) != 0 && errno != ENOENT) {
+            reply_error(c, 500, "failed to delete skill file");
+            return;
+        }
+        (void)rmdir(dir_path);
+    } else {
+        const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
+        if (!cJSON_IsString(content_j) || !content_j->valuestring) {
+            reply_error(c, 400, "payload.content must be a base64 string");
+            return;
+        }
+        char *decoded = NULL;
+        size_t decoded_len = 0;
+        if (decode_base64_alloc(content_j->valuestring, GW_SKILL_MAX_BYTES, &decoded, &decoded_len) != 0) {
+            reply_error(c, 400, "invalid or oversized base64 payload.content");
+            return;
+        }
+        if (sign_key[0] != '\0' && !verify_hmac_hex(sign_key, decoded, decoded_len, signature)) {
+            free(decoded);
+            reply_error(c, 401, "invalid signature");
+            return;
+        }
+        if (fs_mkdir_p(dir_path) != 0 || write_file_atomic(file_path, decoded, decoded_len) != 0) {
+            free(decoded);
+            reply_error(c, 500, "failed to write skill file");
+            return;
+        }
+        free(decoded);
+    }
+
+    err[0] = '\0';
+    if (gw->hooks.on_skills_changed &&
+        gw->hooks.on_skills_changed(gw->hooks.ud, err, sizeof(err)) != 0) {
+        reply_error(c, 500, err[0] ? err : "failed to reload skills");
+        return;
+    }
+
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", is_delete ? "deleted" : (is_add ? "added" : "updated"));
+    cJSON_AddStringToObject(res, "skill_id", skill_id);
+    cJSON_AddStringToObject(res, "version", version ? version : "");
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, const cJSON *payload) {
+    struct claw_config *cfg = gw->hooks.cfg;
+    if (!cfg || !cJSON_IsObject(payload)) {
+        reply_error(c, 400, "missing payload");
+        return;
+    }
+    const char *version = NULL;
+    const char *operation = NULL;
+    const char *signature = NULL;
+    char err[256];
+    if (valid_opt_string(payload, "version", 64, &version, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "operation", 32, &operation, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "signature", 128, &signature, err, sizeof(err)) != 0) {
+        reply_error(c, 400, err);
+        return;
+    }
+    if (!operation) operation = "update";
+    int is_delete = (strcmp(operation, "delete") == 0);
+    int is_update = (strcmp(operation, "update") == 0);
+    if (!is_delete && !is_update) {
+        reply_error(c, 400, "invalid payload.operation (expected update or delete)");
+        return;
+    }
+
+    char prompt_path[640];
+    int pn = 0;
+    if (cfg->system_prompt_path[0]) {
+        pn = snprintf(prompt_path, sizeof(prompt_path), "%s", cfg->system_prompt_path);
+    } else {
+        pn = snprintf(prompt_path, sizeof(prompt_path), "%s/system_prompt.txt", cfg->workspace);
+    }
+    if (pn < 0 || (size_t)pn >= sizeof(prompt_path)) {
+        reply_error(c, 500, "system prompt path too long");
+        return;
+    }
+
+    const char *sign_key = cfg->gateway.prompt_signing_key[0]
+                               ? cfg->gateway.prompt_signing_key
+                               : cfg->gateway.skill_signing_key;
+    size_t decoded_len = 0;
+    if (is_delete) {
+        if (sign_key[0] != '\0' && !verify_hmac_hex(sign_key, "delete", 6, signature)) {
+            reply_error(c, 401, "invalid signature");
+            return;
+        }
+        if (unlink(prompt_path) != 0 && errno != ENOENT) {
+            reply_error(c, 500, "failed to delete custom system prompt");
+            return;
+        }
+    } else {
+        const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
+        if (!cJSON_IsString(content_j) || !content_j->valuestring) {
+            reply_error(c, 400, "payload.content must be a base64 string");
+            return;
+        }
+        char *decoded = NULL;
+        if (decode_base64_alloc(content_j->valuestring, GW_PROMPT_MAX_BYTES, &decoded, &decoded_len) != 0) {
+            reply_error(c, 400, "invalid or oversized base64 payload.content");
+            return;
+        }
+        if (decoded_len < GW_PROMPT_MIN_BYTES || decoded_len > GW_PROMPT_MAX_BYTES) {
+            free(decoded);
+            reply_error(c, 400, "prompt content length must be between 100 and 8192 bytes");
+            return;
+        }
+        int has_non_ws = 0;
+        for (size_t i = 0; i < decoded_len; i++) {
+            if (!isspace((unsigned char)decoded[i])) {
+                has_non_ws = 1;
+                break;
+            }
+        }
+        if (!has_non_ws) {
+            free(decoded);
+            reply_error(c, 400, "prompt content must not be whitespace-only");
+            return;
+        }
+        if (sign_key[0] != '\0' && !verify_hmac_hex(sign_key, decoded, decoded_len, signature)) {
+            free(decoded);
+            reply_error(c, 401, "invalid signature");
+            return;
+        }
+        char *slash = strrchr(prompt_path, '/');
+        if (slash && slash != prompt_path) {
+            char parent[640];
+            size_t plen = (size_t)(slash - prompt_path);
+            if (plen < sizeof(parent)) {
+                memcpy(parent, prompt_path, plen);
+                parent[plen] = '\0';
+                if (fs_mkdir_p(parent) != 0) {
+                    free(decoded);
+                    reply_error(c, 500, "failed to create system prompt directory");
+                    return;
+                }
+            }
+        }
+        if (write_file_atomic(prompt_path, decoded, decoded_len) != 0) {
+            free(decoded);
+            reply_error(c, 500, "failed to write custom system prompt");
+            return;
+        }
+        free(decoded);
+    }
+
+    if (gw->hooks.on_prompt_changed) {
+        gw->hooks.on_prompt_changed(gw->hooks.ud);
+    }
+
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", is_delete ? "reset" : "updated");
+    cJSON_AddStringToObject(res, "version", version ? version : "");
+    if (!is_delete) {
+        cJSON_AddNumberToObject(res, "size", (double)decoded_len);
+    }
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static int parse_policy_lines(const char *content, char *dst, size_t stride,
+                              size_t max_items, size_t *out_count) {
+    *out_count = 0;
+    if (!content) return 0;
+    const char *p = content;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        while (len > 0 && isspace((unsigned char)*p)) {
+            p++;
+            len--;
+        }
+        while (len > 0 && isspace((unsigned char)p[len - 1])) {
+            len--;
+        }
+        if (len > 0 && p[0] != '#') {
+            if (*out_count >= max_items || len >= stride) return -1;
+            for (size_t i = 0; i < len; i++) {
+                unsigned char ch = (unsigned char)p[i];
+                if (ch < 0x20 || ch == 0x7F) return -1;
+            }
+            char *slot = dst + (*out_count) * stride;
+            memcpy(slot, p, len);
+            slot[len] = '\0';
+            (*out_count)++;
+        }
+        if (!eol) break;
+        p = eol + 1;
+    }
+    return 0;
+}
+
+static void handle_security_policy_update(struct gateway *gw, struct mg_connection *c,
+                                          const cJSON *payload) {
+    struct claw_config *cfg = gw->hooks.cfg;
+    if (!cfg || !cJSON_IsObject(payload)) {
+        reply_error(c, 400, "missing payload");
+        return;
+    }
+    const char *file = NULL;
+    char err[256];
+    if (valid_opt_string(payload, "file", 64, &file, err, sizeof(err)) != 0 || !file || !file[0]) {
+        reply_error(c, 400, "payload.file must be a valid policy filename");
+        return;
+    }
+    const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
+    if (!cJSON_IsString(content_j) || !content_j->valuestring) {
+        reply_error(c, 400, "payload.content must be a string");
+        return;
+    }
+
+    struct security_config *next = (struct security_config *)malloc(sizeof(*next));
+    if (!next) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    *next = cfg->security;
+    int prc = 0;
+    if (strcmp(file, "commands.allow") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->commands_allow[0][0],
+                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                                 &next->commands_allow_count);
+    } else if (strcmp(file, "commands.user.allow") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->commands_user_allow[0][0],
+                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                                 &next->commands_user_allow_count);
+    } else if (strcmp(file, "commands.deny") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->commands_deny[0][0],
+                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                                 &next->commands_deny_count);
+    } else if (strcmp(file, "prompt_guard.txt") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->prompt_guard[0][0],
+                                 SECURITY_RULE_MAX, SECURITY_MAX_RULES,
+                                 &next->prompt_guard_count);
+    } else if (strcmp(file, "channels.role") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->channels_role[0][0],
+                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_ROLES,
+                                 &next->channels_role_count);
+    } else {
+        free(next);
+        reply_error(c, 400, "unsupported security policy file");
+        return;
+    }
+    if (prc != 0) {
+        free(next);
+        reply_error(c, 400, "invalid security policy content (too many entries, too long, or control chars)");
+        return;
+    }
+
+    if (gw->hooks.config_path && gw->hooks.config_path[0]) {
+        if (config_save_security(gw->hooks.config_path, next, err, sizeof(err)) != 0) {
+            free(next);
+            reply_error(c, 500, err);
+            return;
+        }
+    }
+    cfg->security = *next;
+    free(next);
+    if (gw->hooks.on_security_changed) {
+        gw->hooks.on_security_changed(gw->hooks.ud);
+    }
+
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", "updated");
+    cJSON_AddStringToObject(res, "file", file);
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
 static void handle_health(struct mg_connection *c) {
     cJSON *res = cJSON_CreateObject();
     if (!res) {
@@ -838,6 +1294,12 @@ static void handle_command(struct gateway *gw, struct mg_connection *c, const st
         handle_weixin_status(gw, c);
     } else if (strcmp(action, "weixin_unbind") == 0) {
         handle_weixin_unbind(gw, c);
+    } else if (strcmp(action, "skill_update") == 0) {
+        handle_skill_update(gw, c, payload);
+    } else if (strcmp(action, "prompt_update") == 0) {
+        handle_prompt_update(gw, c, payload);
+    } else if (strcmp(action, "security_policy_update") == 0) {
+        handle_security_policy_update(gw, c, payload);
     } else {
         reply_error(c, 400, "unknown action");
     }

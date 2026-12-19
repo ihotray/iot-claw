@@ -11,6 +11,8 @@ struct shell_options {
     const _Atomic int *cancel;
     const char *const *deny_patterns;
     size_t deny_pattern_count;
+    const char *const *allow_patterns;
+    size_t allow_pattern_count;
 };
 
 struct shell_result {
