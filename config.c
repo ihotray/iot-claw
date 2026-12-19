@@ -291,6 +291,7 @@ static int parse_wechat(cJSON *root, struct wechat_config *wechat, char *err, si
     if (parse_bool_field(obj, "enabled", &wechat->enabled, err, errlen) != 0) return -1;
     if (parse_string_field(obj, "base_url", wechat->base_url, sizeof(wechat->base_url), err, errlen) != 0) return -1;
     if (parse_string_field(obj, "token", wechat->token, sizeof(wechat->token), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "account_id", wechat->account_id, sizeof(wechat->account_id), err, errlen) != 0) return -1;
     if (parse_int_field(obj, "poll_timeout_sec", &wechat->poll_timeout_sec, err, errlen) != 0) return -1;
     if (parse_string_field(obj, "session", wechat->session, sizeof(wechat->session), err, errlen) != 0) return -1;
     return 0;
@@ -638,6 +639,21 @@ static int set_json_string(cJSON *obj, const char *key, const char *val) {
     return 0;
 }
 
+static int set_json_bool(cJSON *obj, const char *key, int val) {
+    cJSON *b = cJSON_CreateBool(val ? 1 : 0);
+    if (!b) return -1;
+    if (cJSON_GetObjectItemCaseSensitive(obj, key)) {
+        if (!cJSON_ReplaceItemInObjectCaseSensitive(obj, key, b)) {
+            cJSON_Delete(b);
+            return -1;
+        }
+    } else if (!cJSON_AddItemToObject(obj, key, b)) {
+        cJSON_Delete(b);
+        return -1;
+    }
+    return 0;
+}
+
 static int write_all_fd(int fd, const char *data, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -762,6 +778,65 @@ int config_save_wechat_credentials(const char *path, const char *token, const ch
         (base_url && base_url[0] && set_json_string(wx, "base_url", base_url) != 0)) {
         cJSON_Delete(root);
         set_err(err, errlen, "out of memory setting wechat credentials");
+        return -1;
+    }
+
+    int rc = save_json_atomic(path, root, err, errlen);
+    cJSON_Delete(root);
+    return rc;
+}
+
+int config_save_wechat_binding(const char *path, int enabled, const char *token,
+                               const char *base_url, const char *account_id,
+                               char *err, size_t errlen) {
+    if (!path || !path[0]) {
+        set_err(err, errlen, "config path is empty");
+        return -1;
+    }
+    if (token && strlen(token) >= sizeof(((struct wechat_config *)0)->token)) {
+        set_err(err, errlen, "wechat token is too long");
+        return -1;
+    }
+    if (account_id && strlen(account_id) >= sizeof(((struct wechat_config *)0)->account_id)) {
+        set_err(err, errlen, "wechat account_id is too long");
+        return -1;
+    }
+    if (base_url && base_url[0]) {
+        if (strlen(base_url) >= sizeof(((struct wechat_config *)0)->base_url)) {
+            set_err(err, errlen, "wechat base_url is too long");
+            return -1;
+        }
+        if (strncmp(base_url, "http://", 7) != 0 &&
+            strncmp(base_url, "https://", 8) != 0) {
+            set_err(err, errlen, "wechat base_url must start with http:// or https://");
+            return -1;
+        }
+    }
+
+    cJSON *root = load_or_create_config_json(path, err, errlen);
+    if (!root) return -1;
+
+    cJSON *wx = cJSON_GetObjectItemCaseSensitive(root, "wechat");
+    if (!wx) {
+        wx = cJSON_CreateObject();
+        if (!wx || !cJSON_AddItemToObject(root, "wechat", wx)) {
+            cJSON_Delete(wx);
+            cJSON_Delete(root);
+            set_err(err, errlen, "out of memory updating wechat config");
+            return -1;
+        }
+    } else if (!cJSON_IsObject(wx)) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "config 'wechat' must be a JSON object");
+        return -1;
+    }
+
+    if (set_json_bool(wx, "enabled", enabled ? 1 : 0) != 0 ||
+        set_json_string(wx, "token", token ? token : "") != 0 ||
+        set_json_string(wx, "account_id", account_id ? account_id : "") != 0 ||
+        (base_url && base_url[0] && set_json_string(wx, "base_url", base_url) != 0)) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory setting wechat binding");
         return -1;
     }
 

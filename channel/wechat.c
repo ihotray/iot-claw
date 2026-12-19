@@ -1163,6 +1163,11 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
             if (out) {
                 snprintf(out->token, sizeof(out->token), "%s", tok->valuestring);
                 snprintf(out->base_url, sizeof(out->base_url), "%s", res_base);
+                if (cJSON_IsString(bid) && valid_wechat_field(bid->valuestring, sizeof(out->account_id))) {
+                    snprintf(out->account_id, sizeof(out->account_id), "%s", bid->valuestring);
+                } else if (cJSON_IsString(uid) && valid_wechat_field(uid->valuestring, sizeof(out->account_id))) {
+                    snprintf(out->account_id, sizeof(out->account_id), "%s", uid->valuestring);
+                }
             }
             printf("\nWeChat login confirmed!\n");
             printf("bot_token: %s\n", tok->valuestring);
@@ -1224,4 +1229,233 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
 
     mg_mgr_free(&mgr);
     return rc;
+}
+
+struct wechat_qr_session {
+    struct mg_mgr *mgr;
+    char orig_base[256];
+    char poll_base[256];
+    char scheme[16];
+    char qrcode[512];
+    struct mg_connection *http_conn;
+    struct mg_timer *retry_timer;
+    uint64_t deadline;
+    wechat_qr_ready_fn on_ready;
+    wechat_qr_confirmed_fn on_confirmed;
+    void *ud;
+};
+
+static void start_async_qr_poll(struct wechat_qr_session *sess);
+
+static void on_async_qr_retry_timer(void *arg) {
+    struct wechat_qr_session *sess = (struct wechat_qr_session *)arg;
+    if (!sess) return;
+    sess->retry_timer = NULL;
+    if (mg_millis() >= sess->deadline) {
+        MG_INFO(("wechat: async QR login timed out"));
+        return;
+    }
+    start_async_qr_poll(sess);
+}
+
+static void schedule_async_qr_poll(struct wechat_qr_session *sess, uint64_t delay_ms) {
+    if (!sess || !sess->mgr) return;
+    if (mg_millis() >= sess->deadline) return;
+    if (sess->retry_timer) {
+        mg_timer_free(&sess->mgr->timers, sess->retry_timer);
+        mg_free(sess->retry_timer);
+        sess->retry_timer = NULL;
+    }
+    sess->retry_timer = mg_timer_add(sess->mgr, delay_ms, MG_TIMER_ONCE,
+                                     on_async_qr_retry_timer, sess);
+}
+
+static void on_async_qr_poll_done(void *userdata, const struct http_response *resp) {
+    struct wechat_qr_session *sess = (struct wechat_qr_session *)userdata;
+    if (!sess) return;
+    sess->http_conn = NULL;
+
+    if (!resp || resp->error || resp->status < 200 || resp->status >= 300 || !resp->body) {
+        schedule_async_qr_poll(sess, 1500);
+        return;
+    }
+    cJSON *root = cJSON_ParseWithLength(resp->body, resp->body_len);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        schedule_async_qr_poll(sess, 1500);
+        return;
+    }
+
+    cJSON *status_j = cJSON_GetObjectItemCaseSensitive(root, "status");
+    const char *status = (cJSON_IsString(status_j) && status_j->valuestring)
+                             ? status_j->valuestring
+                             : "wait";
+
+    if (strcmp(status, "confirmed") == 0) {
+        cJSON *tok = cJSON_GetObjectItemCaseSensitive(root, "bot_token");
+        cJSON *bu = cJSON_GetObjectItemCaseSensitive(root, "baseurl");
+        cJSON *bid = cJSON_GetObjectItemCaseSensitive(root, "ilink_bot_id");
+        cJSON *uid = cJSON_GetObjectItemCaseSensitive(root, "ilink_user_id");
+        if (!cJSON_IsString(tok) || !valid_wechat_field(tok->valuestring, 512)) {
+            MG_ERROR(("wechat: async QR confirmed with invalid bot_token"));
+            cJSON_Delete(root);
+            return;
+        }
+        int valid_bu = cJSON_IsString(bu) && valid_wechat_field(bu->valuestring, 256) &&
+                       (strncmp(bu->valuestring, "http://", 7) == 0 ||
+                        strncmp(bu->valuestring, "https://", 8) == 0);
+        struct wechat_login_result res;
+        memset(&res, 0, sizeof(res));
+        snprintf(res.token, sizeof(res.token), "%s", tok->valuestring);
+        snprintf(res.base_url, sizeof(res.base_url), "%s", valid_bu ? bu->valuestring : sess->orig_base);
+        if (cJSON_IsString(bid) && valid_wechat_field(bid->valuestring, sizeof(res.account_id))) {
+            snprintf(res.account_id, sizeof(res.account_id), "%s", bid->valuestring);
+        } else if (cJSON_IsString(uid) && valid_wechat_field(uid->valuestring, sizeof(res.account_id))) {
+            snprintf(res.account_id, sizeof(res.account_id), "%s", uid->valuestring);
+        }
+        cJSON_Delete(root);
+        wechat_qr_confirmed_fn cb = sess->on_confirmed;
+        void *ud = sess->ud;
+        if (cb) cb(ud, &res);
+        return;
+    }
+
+    if (strcmp(status, "expired") == 0) {
+        MG_INFO(("wechat: async QR code expired"));
+        cJSON_Delete(root);
+        return;
+    }
+
+    if (strcmp(status, "scaned_but_redirect") == 0) {
+        cJSON *rh = cJSON_GetObjectItemCaseSensitive(root, "redirect_host");
+        if (cJSON_IsString(rh) && valid_redirect_host(rh->valuestring)) {
+            snprintf(sess->poll_base, sizeof(sess->poll_base), "%s%s", sess->scheme, rh->valuestring);
+        }
+    }
+    cJSON_Delete(root);
+    schedule_async_qr_poll(sess, 200);
+}
+
+static void start_async_qr_poll(struct wechat_qr_session *sess) {
+    if (!sess || !sess->mgr || mg_millis() >= sess->deadline) return;
+
+    char enc_qr[1536];
+    if (url_encode(sess->qrcode, enc_qr, sizeof(enc_qr)) != 0) return;
+    char endpoint[2048];
+    snprintf(endpoint, sizeof(endpoint), "ilink/bot/get_qrcode_status?qrcode=%s", enc_qr);
+
+    char url[2560];
+    char headers[256];
+    build_endpoint_url(sess->poll_base, endpoint, url, sizeof(url));
+    build_login_poll_headers(headers, sizeof(headers));
+
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "GET";
+    req.url = url;
+    req.headers = headers;
+    req.timeout_sec = WECHAT_LOGIN_POLL_TIMEOUT_SEC;
+    req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
+
+    if (http_request_async_conn(sess->mgr, &req, on_async_qr_poll_done, sess, &sess->http_conn) != 0) {
+        sess->http_conn = NULL;
+        schedule_async_qr_poll(sess, 1500);
+    }
+}
+
+static void on_async_qr_fetch_done(void *userdata, const struct http_response *resp) {
+    struct wechat_qr_session *sess = (struct wechat_qr_session *)userdata;
+    if (!sess) return;
+    sess->http_conn = NULL;
+
+    wechat_qr_ready_fn ready_cb = sess->on_ready;
+    void *ud = sess->ud;
+
+    if (!resp || resp->error || resp->status < 200 || resp->status >= 300 || !resp->body) {
+        if (ready_cb) {
+            ready_cb(ud, 0, NULL, NULL,
+                     (resp && resp->error) ? resp->error : "failed to fetch WeChat QR code");
+        }
+        return;
+    }
+
+    cJSON *root = cJSON_ParseWithLength(resp->body, resp->body_len);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        if (ready_cb) ready_cb(ud, 0, NULL, NULL, "invalid QR code JSON response");
+        return;
+    }
+    cJSON *qr_j = cJSON_GetObjectItemCaseSensitive(root, "qrcode");
+    cJSON *img_j = cJSON_GetObjectItemCaseSensitive(root, "qrcode_img_content");
+    if (!cJSON_IsString(qr_j) || !valid_wechat_field(qr_j->valuestring, sizeof(sess->qrcode)) ||
+        !cJSON_IsString(img_j) || !valid_wechat_field(img_j->valuestring, 1024)) {
+        cJSON_Delete(root);
+        if (ready_cb) ready_cb(ud, 0, NULL, NULL, "missing or invalid qrcode fields in response");
+        return;
+    }
+    char qr_copy[512];
+    char url_copy[1024];
+    snprintf(sess->qrcode, sizeof(sess->qrcode), "%s", qr_j->valuestring);
+    snprintf(qr_copy, sizeof(qr_copy), "%s", qr_j->valuestring);
+    snprintf(url_copy, sizeof(url_copy), "%s", img_j->valuestring);
+    cJSON_Delete(root);
+
+    schedule_async_qr_poll(sess, 100);
+    if (ready_cb) ready_cb(ud, 1, qr_copy, url_copy, NULL);
+}
+
+struct wechat_qr_session *wechat_qr_async_start(struct mg_mgr *mgr, const char *base_url,
+                                                wechat_qr_ready_fn on_ready,
+                                                wechat_qr_confirmed_fn on_confirmed,
+                                                void *ud) {
+    if (!mgr) return NULL;
+    struct wechat_qr_session *sess = (struct wechat_qr_session *)calloc(1, sizeof(*sess));
+    if (!sess) return NULL;
+    sess->mgr = mgr;
+    const char *orig = (base_url && base_url[0]) ? base_url : "https://ilinkai.weixin.qq.com";
+    snprintf(sess->orig_base, sizeof(sess->orig_base), "%s", orig);
+    snprintf(sess->poll_base, sizeof(sess->poll_base), "%s", orig);
+    snprintf(sess->scheme, sizeof(sess->scheme), "%s",
+             (strncmp(orig, "http://", 7) == 0) ? "http://" : "https://");
+    sess->deadline = mg_millis() + WECHAT_LOGIN_TOTAL_TIMEOUT_MS;
+    sess->on_ready = on_ready;
+    sess->on_confirmed = on_confirmed;
+    sess->ud = ud;
+
+    char url[512];
+    char headers[512];
+    build_endpoint_url(sess->orig_base, "ilink/bot/get_bot_qrcode?bot_type=" WECHAT_LOGIN_BOT_TYPE,
+                       url, sizeof(url));
+    build_login_post_headers(headers, sizeof(headers));
+
+    static const char body[] = "{\"local_token_list\":[]}";
+    struct http_request req;
+    memset(&req, 0, sizeof(req));
+    req.method = "POST";
+    req.url = url;
+    req.headers = headers;
+    req.body = body;
+    req.body_len = sizeof(body) - 1;
+    req.timeout_sec = 30;
+    req.max_response_bytes = WECHAT_MAX_RESPONSE_BYTES;
+
+    if (http_request_async_conn(mgr, &req, on_async_qr_fetch_done, sess, &sess->http_conn) != 0) {
+        free(sess);
+        return NULL;
+    }
+    return sess;
+}
+
+void wechat_qr_async_cancel(struct wechat_qr_session *sess) {
+    if (!sess) return;
+    if (sess->http_conn) {
+        http_client_abort(sess->http_conn);
+        sess->http_conn = NULL;
+    }
+    if (sess->retry_timer && sess->mgr) {
+        mg_timer_free(&sess->mgr->timers, sess->retry_timer);
+        mg_free(sess->retry_timer);
+        sess->retry_timer = NULL;
+    }
+    free(sess);
 }

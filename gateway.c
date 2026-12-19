@@ -36,6 +36,9 @@ struct gateway {
     int orig_log_level;
     struct gw_ping_req *pings;
     size_t ping_count;
+    struct wechat_qr_session *wx_qr;
+    struct mg_connection *wx_qr_client;
+    int wx_qr_close_after;
 };
 
 static int const_time_eq(const char *a, size_t alen, const char *b, size_t blen) {
@@ -601,6 +604,132 @@ static void handle_model_ping(struct gateway *gw, struct mg_connection *c,
     }
 }
 
+static void on_wx_qr_ready(void *ud, int ok, const char *qrcode,
+                           const char *qrcode_url, const char *err) {
+    struct gateway *gw = (struct gateway *)ud;
+    if (!gw) return;
+    struct mg_connection *c = gw->wx_qr_client;
+    int close_after = gw->wx_qr_close_after;
+    gw->wx_qr_client = NULL;
+    gw->wx_qr_close_after = 0;
+
+    if (!ok) {
+        if (gw->wx_qr) {
+            wechat_qr_async_cancel(gw->wx_qr);
+            gw->wx_qr = NULL;
+        }
+        if (c && !c->is_closing && !c->is_draining) {
+            reply_error(c, 502, err ? err : "failed to fetch WeChat QR code");
+            if (close_after) c->is_draining = 1;
+        }
+        return;
+    }
+
+    if (c && !c->is_closing && !c->is_draining) {
+        cJSON *res = cJSON_CreateObject();
+        if (!res) {
+            reply_error(c, 500, "out of memory");
+        } else {
+            cJSON_AddStringToObject(res, "qrcode", qrcode ? qrcode : "");
+            cJSON_AddStringToObject(res, "qrcode_url", qrcode_url ? qrcode_url : "");
+            reply_json(c, 200, res);
+            cJSON_Delete(res);
+        }
+        if (close_after) c->is_draining = 1;
+    }
+}
+
+static void on_wx_qr_confirmed(void *ud, const struct wechat_login_result *res) {
+    struct gateway *gw = (struct gateway *)ud;
+    if (!gw || !res) return;
+    if (gw->wx_qr) {
+        wechat_qr_async_cancel(gw->wx_qr);
+        gw->wx_qr = NULL;
+    }
+    if (gw->hooks.on_wechat_confirmed) {
+        (void)gw->hooks.on_wechat_confirmed(gw->hooks.ud, res);
+    }
+}
+
+static void handle_weixin_qrcode(struct gateway *gw, struct mg_connection *c,
+                                 const struct mg_http_message *hm) {
+    struct claw_config *cfg = gw->hooks.cfg;
+    if (!cfg) {
+        reply_error(c, 500, "missing config");
+        return;
+    }
+    if (gw->wx_qr_client && !gw->wx_qr_client->is_closing && !gw->wx_qr_client->is_draining) {
+        reply_error(gw->wx_qr_client, 409, "superseded by new weixin_qrcode request");
+        if (gw->wx_qr_close_after) gw->wx_qr_client->is_draining = 1;
+    }
+    gw->wx_qr_client = NULL;
+    gw->wx_qr_close_after = 0;
+    if (gw->wx_qr) {
+        wechat_qr_async_cancel(gw->wx_qr);
+        gw->wx_qr = NULL;
+    }
+
+    struct mg_str *cc = mg_http_get_header((struct mg_http_message *)hm, "Connection");
+    gw->wx_qr_client = c;
+    gw->wx_qr_close_after = (cc != NULL && mg_strcasecmp(*cc, mg_str("close")) == 0);
+    gw->wx_qr = wechat_qr_async_start(gw->mgr, cfg->wechat.base_url,
+                                      on_wx_qr_ready, on_wx_qr_confirmed, gw);
+    if (!gw->wx_qr) {
+        gw->wx_qr_client = NULL;
+        gw->wx_qr_close_after = 0;
+        reply_error(c, 500, "failed to start WeChat QR login");
+    }
+}
+
+static void handle_weixin_status(struct gateway *gw, struct mg_connection *c) {
+    struct claw_config *cfg = gw->hooks.cfg;
+    if (!cfg) {
+        reply_error(c, 500, "missing config");
+        return;
+    }
+    int bound = (cfg->wechat.enabled &&
+                 cfg->wechat.account_id[0] != '\0' &&
+                 cfg->wechat.token[0] != '\0') ? 1 : 0;
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddBoolToObject(res, "bound", bound);
+    cJSON_AddStringToObject(res, "account_id", bound ? cfg->wechat.account_id : "");
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static void handle_weixin_unbind(struct gateway *gw, struct mg_connection *c) {
+    if (gw->wx_qr_client && !gw->wx_qr_client->is_closing && !gw->wx_qr_client->is_draining) {
+        reply_error(gw->wx_qr_client, 409, "wechat unbound");
+        if (gw->wx_qr_close_after) gw->wx_qr_client->is_draining = 1;
+    }
+    gw->wx_qr_client = NULL;
+    gw->wx_qr_close_after = 0;
+    if (gw->wx_qr) {
+        wechat_qr_async_cancel(gw->wx_qr);
+        gw->wx_qr = NULL;
+    }
+
+    char err[256];
+    err[0] = '\0';
+    if (gw->hooks.on_wechat_unbind &&
+        gw->hooks.on_wechat_unbind(gw->hooks.ud, err, sizeof(err)) != 0) {
+        reply_error(c, 500, err[0] ? err : "failed to unbind wechat");
+        return;
+    }
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", "unbound");
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
 static void handle_health(struct mg_connection *c) {
     cJSON *res = cJSON_CreateObject();
     if (!res) {
@@ -703,6 +832,12 @@ static void handle_command(struct gateway *gw, struct mg_connection *c, const st
         handle_model_status(gw, c, payload);
     } else if (strcmp(action, "model_ping") == 0) {
         handle_model_ping(gw, c, hm, payload);
+    } else if (strcmp(action, "weixin_qrcode") == 0) {
+        handle_weixin_qrcode(gw, c, hm);
+    } else if (strcmp(action, "weixin_status") == 0) {
+        handle_weixin_status(gw, c);
+    } else if (strcmp(action, "weixin_unbind") == 0) {
+        handle_weixin_unbind(gw, c);
     } else {
         reply_error(c, 400, "unknown action");
     }
@@ -759,12 +894,28 @@ static void gw_ev_cb(struct mg_connection *c, int ev, void *ev_data) {
             gw->listen_conn = NULL;
             return;
         }
+        if (gw->wx_qr_client == c) {
+            gw->wx_qr_client = NULL;
+            gw->wx_qr_close_after = 0;
+            if (gw->wx_qr) {
+                wechat_qr_async_cancel(gw->wx_qr);
+                gw->wx_qr = NULL;
+            }
+        }
         abort_pings_for_conn(gw, c);
         return;
     }
 
     if (ev == MG_EV_READ) {
         if (c != gw->listen_conn && !c->is_draining && c->recv.len > GW_MAX_RECV_BYTES) {
+            if (gw->wx_qr_client == c) {
+                gw->wx_qr_client = NULL;
+                gw->wx_qr_close_after = 0;
+                if (gw->wx_qr) {
+                    wechat_qr_async_cancel(gw->wx_qr);
+                    gw->wx_qr = NULL;
+                }
+            }
             abort_pings_for_conn(gw, c);
             reply_error(c, 413, "request body too large");
             c->pfn = NULL;
@@ -855,6 +1006,12 @@ struct gateway *gateway_create(struct mg_mgr *mgr, const struct gateway_hooks *h
 
 void gateway_destroy(struct gateway *gw) {
     if (!gw) return;
+    if (gw->wx_qr) {
+        wechat_qr_async_cancel(gw->wx_qr);
+        gw->wx_qr = NULL;
+    }
+    gw->wx_qr_client = NULL;
+    gw->wx_qr_close_after = 0;
     if (gw->log_restore_timer && gw->mgr) {
         mg_timer_free(&gw->mgr->timers, gw->log_restore_timer);
         mg_free(gw->log_restore_timer);

@@ -3024,6 +3024,177 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read(timeout=5)
         self.assertEqual(code, 0)
 
+    def test_gateway_weixin_qrcode_status_and_unbind(self):
+        import urllib.error
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        state = {"poll_calls": 0, "getupdates_calls": 0}
+
+        class MockWeChatHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    self.rfile.read(length)
+                if self.path.startswith("/ilink/bot/get_bot_qrcode"):
+                    body = json.dumps({
+                        "qrcode": "qr_tok_async_123",
+                        "qrcode_img_content": "https://ilinkai.weixin.qq.com/qr/async_123",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/ilink/bot/getupdates"):
+                    state["getupdates_calls"] += 1
+                    body = json.dumps({"ret": 0, "msgs": [], "get_updates_buf": "cur1"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_GET(self):
+                if self.path.startswith("/ilink/bot/get_qrcode_status"):
+                    state["poll_calls"] += 1
+                    if state["poll_calls"] == 1:
+                        payload = {"status": "wait"}
+                    else:
+                        payload = {
+                            "status": "confirmed",
+                            "bot_token": "wx-bot-tok-async-999",
+                            "baseurl": f"http://127.0.0.1:{wx_port}",
+                            "ilink_bot_id": "wxid_async_bot@im.bot",
+                        }
+                    body = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockWeChatHandler)
+        wx_port = wx_srv.server_address[1]
+        wx_thread = threading.Thread(target=wx_srv.serve_forever, daemon=True)
+        wx_thread.start()
+        self.addCleanup(wx_srv.server_close)
+        self.addCleanup(wx_srv.shutdown)
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        gw_port = probe.getsockname()[1]
+        probe.close()
+
+        cw = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="gwwx",
+            tui_mode=False,
+            overrides={
+                "gateway": {
+                    "enabled": True,
+                    "listen": f"127.0.0.1:{gw_port}",
+                },
+                "wechat": {
+                    "enabled": False,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 2,
+                },
+            },
+        )
+        self.addCleanup(cw.close)
+
+        base = f"http://127.0.0.1:{gw_port}"
+
+        def http_req(method, path, body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(
+                base + path, data=data, headers={"Content-Type": "application/json"}, method=method
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+        # Wait for gateway
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                st, _ = http_req("GET", "/health")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        # Initially unbound and /ready is 503
+        st, resp = http_req("POST", "/api/hermit/command", {"action": "weixin_status"})
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"bound": False, "account_id": ""})
+        st, _ = http_req("GET", "/ready")
+        self.assertEqual(st, 503)
+
+        # Trigger weixin_qrcode -> immediate qrcode + qrcode_url response
+        st, resp = http_req("POST", "/api/hermit/command", {"action": "weixin_qrcode"})
+        self.assertEqual(st, 200)
+        self.assertEqual(resp["qrcode"], "qr_tok_async_123")
+        self.assertEqual(resp["qrcode_url"], "https://ilinkai.weixin.qq.com/qr/async_123")
+
+        # Wait for background poll to confirm, persist config, and start wechat channel
+        deadline = time.time() + 5.0
+        bound_resp = None
+        while time.time() < deadline:
+            st, bound_resp = http_req("POST", "/api/hermit/command", {"action": "weixin_status"})
+            if st == 200 and bound_resp.get("bound") is True:
+                break
+            time.sleep(0.05)
+        self.assertEqual(bound_resp, {"bound": True, "account_id": "wxid_async_bot@im.bot"})
+
+        # /ready must now be 200 with wechat running
+        st, rdy = http_req("GET", "/ready")
+        self.assertEqual(st, 200)
+        self.assertEqual(rdy["status"], "ready")
+        self.assertTrue(rdy["checks"]["channels"].get("wechat"))
+
+        with open(cw._cfg_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertTrue(saved["wechat"]["enabled"])
+        self.assertEqual(saved["wechat"]["token"], "wx-bot-tok-async-999")
+        self.assertEqual(saved["wechat"]["account_id"], "wxid_async_bot@im.bot")
+
+        # Unbind -> stops wechat channel, clears config, /ready returns 503
+        st, resp = http_req("POST", "/api/hermit/command", {"action": "weixin_unbind"})
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"status": "unbound"})
+
+        st, resp = http_req("POST", "/api/hermit/command", {"action": "weixin_status"})
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"bound": False, "account_id": ""})
+
+        st, _ = http_req("GET", "/ready")
+        self.assertEqual(st, 503)
+
+        with open(cw._cfg_path, "r", encoding="utf-8") as f:
+            saved2 = json.load(f)
+        self.assertFalse(saved2["wechat"]["enabled"])
+        self.assertEqual(saved2["wechat"]["token"], "")
+        self.assertEqual(saved2["wechat"]["account_id"], "")
+
+        cw.proc.terminate()
+        code, _ = cw.wait_and_read(timeout=5)
+        self.assertEqual(code, 0)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 
+#include "channel/wechat.h"
 #include "config.h"
 #include "utils/mongoose.h"
 
@@ -21,6 +22,8 @@ struct gateway_hooks {
     size_t (*list_channels)(void *ud, struct gateway_channel_status *out, size_t max_out);
     int (*on_model_updated)(void *ud, char *err, size_t errlen);
     int (*on_reload)(void *ud, char *err, size_t errlen);
+    int (*on_wechat_confirmed)(void *ud, const struct wechat_login_result *res);
+    int (*on_wechat_unbind)(void *ud, char *err, size_t errlen);
 };
 
 struct gateway *gateway_create(struct mg_mgr *mgr, const struct gateway_hooks *hooks);

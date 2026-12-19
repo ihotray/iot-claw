@@ -77,6 +77,7 @@ struct agent_session {
     char *current_call_id;
     unsigned long current_tool_job_id;
     struct turn_cb_ctx *pending_llm_ctx;
+    struct turn_cb_ctx *pending_tool_ctx;
     char *active_peer;
     int compact_split_idx;
     int manual_compact;
@@ -91,8 +92,10 @@ struct turn_cb_ctx {
 
 static void cancel_pending_llm(struct agent_session *s) {
     if (s && s->pending_llm_ctx) {
-        provider_cancel(s->core->provider, s->pending_llm_ctx);
+        struct turn_cb_ctx *cb = s->pending_llm_ctx;
+        cb->session = NULL;
         s->pending_llm_ctx = NULL;
+        provider_cancel(s->core->provider, cb);
     }
 }
 
@@ -171,7 +174,12 @@ static void on_tool_done(void *ud, int is_error, const char *result);
 static int select_peer_memory(struct agent_session *s, const char *peer);
 
 static void cancel_current_tool(struct agent_session *s) {
-    if (s && s->current_tool_job_id) {
+    if (!s) return;
+    if (s->pending_tool_ctx) {
+        s->pending_tool_ctx->session = NULL;
+        s->pending_tool_ctx = NULL;
+    }
+    if (s->current_tool_job_id) {
         tool_executor_cancel(s->core->executor, s->current_tool_job_id);
         s->current_tool_job_id = 0;
     }
@@ -308,6 +316,7 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
         free(cb);
         return -1;
     }
+    s->pending_tool_ctx = cb;
     s->current_tool_job_id = job_id;
     return 0;
 }
@@ -336,6 +345,7 @@ static void on_tool_done(void *ud, int is_error, const char *result) {
     if (!cb) return;
     struct agent_session *s = cb->session;
     unsigned long turn_id = cb->turn_id;
+    if (s && s->pending_tool_ctx == cb) s->pending_tool_ctx = NULL;
     free(cb);
     if (!s || s->state != AGENT_WAIT_TOOL || s->turn_id != turn_id) return;
     s->current_tool_job_id = 0;
@@ -1181,6 +1191,14 @@ int agent_session_trigger_prompt(struct agent_session *s, const char *peer, cons
 
 void agent_session_destroy(struct agent_session *s) {
     if (!s) return;
+    if (s->pending_llm_ctx) {
+        s->pending_llm_ctx->session = NULL;
+        s->pending_llm_ctx = NULL;
+    }
+    if (s->pending_tool_ctx) {
+        s->pending_tool_ctx->session = NULL;
+        s->pending_tool_ctx = NULL;
+    }
     if (s->staged) cJSON_Delete(s->staged);
     clear_pending_tools(s);
     free(s->active_peer);

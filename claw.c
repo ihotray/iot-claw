@@ -93,6 +93,25 @@ static int claw_attach_channel(struct claw_private *p, struct channel *ch, const
     return 0;
 }
 
+static void claw_detach_channel(struct claw_private *p, const char *name) {
+    if (!p || !name) return;
+    for (size_t i = 0; i < p->channel_count; i++) {
+        struct channel *ch = p->channels[i].channel;
+        if (!ch || !ch->ops || !ch->ops->name || strcmp(ch->ops->name, name) != 0) continue;
+        if (p->channels[i].session) agent_session_cancel(p->channels[i].session);
+        channel_stop(ch);
+        channel_destroy(ch);
+        if (p->channels[i].session) agent_session_destroy(p->channels[i].session);
+        if (p->channels[i].memory) memory_destroy(p->channels[i].memory);
+        for (size_t j = i + 1; j < p->channel_count; j++) {
+            p->channels[j - 1] = p->channels[j];
+        }
+        p->channel_count--;
+        memset(&p->channels[p->channel_count], 0, sizeof(p->channels[0]));
+        return;
+    }
+}
+
 static void on_cron_tick(void *arg) {
     struct claw_private *p = (struct claw_private *)arg;
     if (!p || !p->cron || p->stop || p->channel_count == 0) return;
@@ -211,6 +230,64 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
     skills_destroy(old_skills);
     MG_INFO(("gateway: reloaded config and skills (model=%s skills=%zu)",
              p->cfg.model, skills_count(p->skills)));
+    return 0;
+}
+
+static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *res) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p || !res || !res->token[0]) return -1;
+
+    struct wechat_config prev = p->cfg.wechat;
+    p->cfg.wechat.enabled = 1;
+    snprintf(p->cfg.wechat.token, sizeof(p->cfg.wechat.token), "%s", res->token);
+    if (res->base_url[0]) {
+        snprintf(p->cfg.wechat.base_url, sizeof(p->cfg.wechat.base_url), "%s", res->base_url);
+    }
+    snprintf(p->cfg.wechat.account_id, sizeof(p->cfg.wechat.account_id), "%s", res->account_id);
+    if (p->cfg.wechat.session[0] == '\0') {
+        snprintf(p->cfg.wechat.session, sizeof(p->cfg.wechat.session), "%s", "wechat");
+    }
+
+    claw_detach_channel(p, "wechat");
+    struct channel *ch = channel_create_wechat(&p->mgr, &p->cfg);
+    if (!ch) {
+        p->cfg.wechat = prev;
+        p->cfg.wechat.enabled = 0;
+        MG_ERROR(("gateway: failed to create wechat channel after QR login"));
+        return -1;
+    }
+    if (claw_attach_channel(p, ch, p->cfg.wechat.session) != 0) {
+        channel_destroy(ch);
+        p->cfg.wechat = prev;
+        p->cfg.wechat.enabled = 0;
+        MG_ERROR(("gateway: failed to start wechat channel after QR login"));
+        return -1;
+    }
+
+    char err[256];
+    if (p->config_path[0] &&
+        config_save_wechat_binding(p->config_path, 1, p->cfg.wechat.token,
+                                   p->cfg.wechat.base_url, p->cfg.wechat.account_id,
+                                   err, sizeof(err)) != 0) {
+        MG_ERROR(("gateway: failed to save wechat binding: %s", err));
+    }
+
+    MG_INFO(("gateway: wechat bound and started (account_id=%s)", p->cfg.wechat.account_id));
+    return 0;
+}
+
+static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p) return -1;
+    claw_detach_channel(p, "wechat");
+    p->cfg.wechat.enabled = 0;
+    p->cfg.wechat.token[0] = '\0';
+    p->cfg.wechat.account_id[0] = '\0';
+    if (p->config_path[0] &&
+        config_save_wechat_binding(p->config_path, 0, "", NULL, "", err, errlen) != 0) {
+        return -1;
+    }
+    MG_INFO(("gateway: wechat unbound and stopped"));
     return 0;
 }
 
@@ -423,6 +500,8 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         gw_hooks.list_channels = gw_list_channels;
         gw_hooks.on_model_updated = gw_on_model_updated;
         gw_hooks.on_reload = gw_on_reload;
+        gw_hooks.on_wechat_confirmed = gw_on_wechat_confirmed;
+        gw_hooks.on_wechat_unbind = gw_on_wechat_unbind;
         p->gateway = gateway_create(&p->mgr, &gw_hooks);
         if (!p->gateway) {
             fprintf(stderr, "iot-claw: error: cannot start gateway on %s\n", p->cfg.gateway.listen);

@@ -37,6 +37,7 @@ struct wechat_config {
     int enabled;
     char base_url[256];
     char token[512];
+    char account_id[128];
     int poll_timeout_sec;
     char session[128];
 };
@@ -90,6 +91,9 @@ void config_defaults(struct claw_config *cfg);
 int config_load_file(struct claw_config *cfg, const char *path, char *err, size_t errlen);
 int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
                                    char *err, size_t errlen);
+int config_save_wechat_binding(const char *path, int enabled, const char *token,
+                               const char *base_url, const char *account_id,
+                               char *err, size_t errlen);
 int config_save_models(const char *path, const struct claw_config *cfg, char *err, size_t errlen);
 size_t config_active_model_index(const struct claw_config *cfg);
 void config_sync_active_model(struct claw_config *cfg);
