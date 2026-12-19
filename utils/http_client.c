@@ -260,7 +260,10 @@ static int host_is_ip_literal(struct mg_str host) {
     return inet_pton(AF_INET, tmp, &v4) == 1 || inet_pton(AF_INET6, tmp, &v6) == 1;
 }
 
-void http_client_tls_init(struct mg_connection *c, const char *url) {
+void http_client_tls_init_mtls(struct mg_connection *c, const char *url,
+                               const char *ca_pem, size_t ca_len,
+                               const char *cert_pem, size_t cert_len,
+                               const char *key_pem, size_t key_len) {
     if (!c || !url) return;
     struct mg_tls_opts opts;
     memset(&opts, 0, sizeof(opts));
@@ -269,7 +272,14 @@ void http_client_tls_init(struct mg_connection *c, const char *url) {
     if (host.len > 0 && !host_is_ip_literal(host)) {
         opts.name = host;
     }
+    if (ca_pem && ca_len > 0) opts.ca = mg_str_n(ca_pem, ca_len);
+    if (cert_pem && cert_len > 0) opts.cert = mg_str_n(cert_pem, cert_len);
+    if (key_pem && key_len > 0) opts.key = mg_str_n(key_pem, key_len);
     mg_tls_init(c, &opts);
+}
+
+void http_client_tls_init(struct mg_connection *c, const char *url) {
+    http_client_tls_init_mtls(c, url, NULL, 0, NULL, 0, NULL, 0);
 }
 
 static void http_ev_connect_cb(struct mg_connection *c, struct http_ctx *ctx) {

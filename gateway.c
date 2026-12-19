@@ -26,6 +26,7 @@
 #define GW_SKILL_MAX_BYTES (64 * 1024)
 #define GW_PROMPT_MIN_BYTES 100
 #define GW_PROMPT_MAX_BYTES 8192
+#define GW_PEM_MAX_BYTES (64 * 1024)
 
 struct gw_ping_req {
     struct gateway *gw;
@@ -33,6 +34,13 @@ struct gw_ping_req {
     struct mg_connection *client_conn;
     struct mg_connection *http_conn;
     char *api_key;
+    int close_after;
+};
+
+struct gw_mqtt_req {
+    struct gateway *gw;
+    struct gw_mqtt_req *next;
+    struct mg_connection *client_conn;
     int close_after;
 };
 
@@ -44,6 +52,7 @@ struct gateway {
     int orig_log_level;
     struct gw_ping_req *pings;
     size_t ping_count;
+    struct gw_mqtt_req *mqtt_reqs;
     struct wechat_qr_session *wx_qr;
     struct mg_connection *wx_qr_client;
     int wx_qr_close_after;
@@ -1186,6 +1195,310 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
     cJSON_Delete(res);
 }
 
+static int valid_agent_id(const char *id) {
+    if (!id || !id[0] || strlen(id) > 120) return 0;
+    for (const unsigned char *p = (const unsigned char *)id; *p; p++) {
+        if (!(isalnum(*p) || *p == '_' || *p == '-' || *p == '.')) return 0;
+    }
+    return 1;
+}
+
+static int valid_topic_prefix(const char *pfx) {
+    if (!pfx || !pfx[0] || strlen(pfx) >= 128) return 0;
+    for (const unsigned char *p = (const unsigned char *)pfx; *p; p++) {
+        if (*p < 0x20 || *p == 0x7F || *p == '+' || *p == '#') return 0;
+    }
+    return 1;
+}
+
+static int normalize_mqtt_broker(const char *broker, char *out_url, size_t out_len) {
+    if (!broker || !broker[0] || !out_url || out_len == 0) return -1;
+    const char *scheme = NULL;
+    const char *rest = NULL;
+    if (strncmp(broker, "tls://", 6) == 0) {
+        scheme = "mqtts://";
+        rest = broker + 6;
+    } else if (strncmp(broker, "tcp://", 6) == 0) {
+        scheme = "mqtt://";
+        rest = broker + 6;
+    } else if (strncmp(broker, "mqtts://", 8) == 0) {
+        scheme = "mqtts://";
+        rest = broker + 8;
+    } else if (strncmp(broker, "mqtt://", 7) == 0) {
+        scheme = "mqtt://";
+        rest = broker + 7;
+    } else {
+        return -1;
+    }
+    if (!rest[0]) return -1;
+    for (const unsigned char *p = (const unsigned char *)rest; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7F) return -1;
+    }
+    int n = snprintf(out_url, out_len, "%s%s", scheme, rest);
+    if (n < 0 || (size_t)n >= out_len) return -1;
+    return 0;
+}
+
+static int load_pem_or_file(const char *val, char **out_buf, size_t *out_len,
+                            char *err, size_t errlen) {
+    *out_buf = NULL;
+    *out_len = 0;
+    if (!val || !val[0]) return 0;
+    if (strstr(val, "-----BEGIN ") != NULL) {
+        size_t len = strlen(val);
+        if (len > GW_PEM_MAX_BYTES) {
+            snprintf(err, errlen, "inline PEM exceeds %d bytes", GW_PEM_MAX_BYTES);
+            return -1;
+        }
+        char *buf = (char *)malloc(len + 1);
+        if (!buf) {
+            snprintf(err, errlen, "out of memory");
+            return -1;
+        }
+        memcpy(buf, val, len + 1);
+        *out_buf = buf;
+        *out_len = len;
+        return 0;
+    }
+    FILE *f = fopen(val, "rb");
+    if (!f) {
+        snprintf(err, errlen, "cannot open TLS PEM file: %s", val);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+        fclose(f);
+        snprintf(err, errlen, "TLS PEM path is not a regular file");
+        return -1;
+    }
+    if (st.st_size <= 0 || st.st_size > GW_PEM_MAX_BYTES) {
+        fclose(f);
+        snprintf(err, errlen, "TLS PEM file empty or exceeds %d bytes", GW_PEM_MAX_BYTES);
+        return -1;
+    }
+    char *buf = (char *)malloc((size_t)st.st_size + 1);
+    if (!buf) {
+        fclose(f);
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    size_t n = fread(buf, 1, (size_t)st.st_size, f);
+    fclose(f);
+    if (n == 0 || memchr(buf, '\0', n) != NULL) {
+        free(buf);
+        snprintf(err, errlen, "invalid TLS PEM file content");
+        return -1;
+    }
+    buf[n] = '\0';
+    if (strstr(buf, "-----BEGIN ") == NULL) {
+        free(buf);
+        snprintf(err, errlen, "TLS PEM file missing PEM header");
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = n;
+    return 0;
+}
+
+static void on_mqtt_connect_done(void *ud, int ok, const char *err) {
+    struct gw_mqtt_req *req = (struct gw_mqtt_req *)ud;
+    if (!req) return;
+    struct gateway *gw = req->gw;
+    if (gw) {
+        struct gw_mqtt_req **pp = &gw->mqtt_reqs;
+        while (*pp) {
+            if (*pp == req) {
+                *pp = req->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        req->gw = NULL;
+    }
+    struct mg_connection *c = req->client_conn;
+    int close_after = req->close_after;
+    req->client_conn = NULL;
+    free(req);
+
+    if (!c || c->is_closing || c->is_draining) return;
+    if (ok) {
+        cJSON *res = cJSON_CreateObject();
+        if (!res) {
+            reply_error(c, 500, "out of memory");
+        } else {
+            cJSON_AddStringToObject(res, "status", "connected");
+            reply_json(c, 200, res);
+            cJSON_Delete(res);
+        }
+    } else {
+        reply_error(c, 502, (err && err[0]) ? err : "mqtt connect failed");
+    }
+    if (close_after) c->is_draining = 1;
+}
+
+static void handle_mqtt_connect(struct gateway *gw, struct mg_connection *c,
+                                const struct mg_http_message *hm, const cJSON *payload) {
+    if (!gw->hooks.on_mqtt_connect) {
+        reply_error(c, 501, "mqtt_connect not supported");
+        return;
+    }
+    if (!cJSON_IsObject(payload)) {
+        reply_error(c, 400, "missing payload");
+        return;
+    }
+    const char *broker = NULL;
+    const char *agent_id = NULL;
+    const char *username = NULL;
+    const char *password = NULL;
+    const char *token = NULL;
+    const char *topic_prefix = NULL;
+    char err[256];
+    if (valid_opt_string(payload, "broker", 256, &broker, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "agent_id", 128, &agent_id, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "username", 128, &username, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "password", 256, &password, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "token", 256, &token, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "topic_prefix", 128, &topic_prefix, err, sizeof(err)) != 0) {
+        reply_error(c, 400, err);
+        return;
+    }
+    if (!broker || !broker[0]) {
+        reply_error(c, 400, "missing payload.broker");
+        return;
+    }
+    if (!valid_agent_id(agent_id)) {
+        reply_error(c, 400, "invalid payload.agent_id");
+        return;
+    }
+
+    struct mqtt_hermit_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    snprintf(opts.broker, sizeof(opts.broker), "%s", broker);
+    if (normalize_mqtt_broker(broker, opts.url, sizeof(opts.url)) != 0) {
+        reply_error(c, 400, "payload.broker must start with tls://, tcp://, mqtts://, or mqtt://");
+        return;
+    }
+    snprintf(opts.agent_id, sizeof(opts.agent_id), "%s", agent_id);
+
+    if (password && password[0]) {
+        snprintf(opts.password, sizeof(opts.password), "%s", password);
+        if (username && username[0]) {
+            snprintf(opts.username, sizeof(opts.username), "%s", username);
+        }
+    } else if (token && token[0]) {
+        snprintf(opts.password, sizeof(opts.password), "%s", token);
+        snprintf(opts.username, sizeof(opts.username), "%s",
+                 (username && username[0]) ? username : agent_id);
+    } else if (username && username[0]) {
+        snprintf(opts.username, sizeof(opts.username), "%s", username);
+    }
+
+    const char *pfx = (topic_prefix && topic_prefix[0]) ? topic_prefix : "/hermit/diag";
+    if (!valid_topic_prefix(pfx)) {
+        reply_error(c, 400, "invalid payload.topic_prefix");
+        return;
+    }
+    size_t plen = strlen(pfx);
+    while (plen > 0 && pfx[plen - 1] == '/') plen--;
+    if (plen == 0) {
+        reply_error(c, 400, "invalid payload.topic_prefix");
+        return;
+    }
+    memcpy(opts.topic_prefix, pfx, plen);
+    opts.topic_prefix[plen] = '\0';
+
+    opts.qos = 1;
+    const cJSON *qos_j = cJSON_GetObjectItemCaseSensitive(payload, "qos");
+    if (qos_j) {
+        if (!cJSON_IsNumber(qos_j) ||
+            (qos_j->valuedouble != 0.0 && qos_j->valuedouble != 1.0)) {
+            reply_error(c, 400, "payload.qos must be 0 or 1");
+            return;
+        }
+        opts.qos = (int)qos_j->valuedouble;
+    }
+
+    opts.timeout_seconds = 0;
+    const cJSON *to_j = cJSON_GetObjectItemCaseSensitive(payload, "timeout_seconds");
+    if (to_j) {
+        if (!cJSON_IsNumber(to_j) || to_j->valuedouble < 0.0 || to_j->valuedouble > 86400.0 ||
+            (double)(int)to_j->valuedouble != to_j->valuedouble) {
+            reply_error(c, 400, "payload.timeout_seconds must be an integer between 0 and 86400");
+            return;
+        }
+        opts.timeout_seconds = (int)to_j->valuedouble;
+    }
+
+    const cJSON *ca_j = cJSON_GetObjectItemCaseSensitive(payload, "tls_ca");
+    const cJSON *cert_j = cJSON_GetObjectItemCaseSensitive(payload, "tls_cert");
+    const cJSON *key_j = cJSON_GetObjectItemCaseSensitive(payload, "tls_key");
+    if ((ca_j && !cJSON_IsString(ca_j)) ||
+        (cert_j && !cJSON_IsString(cert_j)) ||
+        (key_j && !cJSON_IsString(key_j))) {
+        reply_error(c, 400, "tls_ca, tls_cert, and tls_key must be strings");
+        return;
+    }
+    const char *ca_str = (ca_j && ca_j->valuestring) ? ca_j->valuestring : NULL;
+    const char *cert_str = (cert_j && cert_j->valuestring) ? cert_j->valuestring : NULL;
+    const char *key_str = (key_j && key_j->valuestring) ? key_j->valuestring : NULL;
+    if ((cert_str && cert_str[0]) != (key_str && key_str[0])) {
+        reply_error(c, 400, "tls_cert and tls_key must both be provided for mTLS");
+        return;
+    }
+
+    char *ca_buf = NULL, *cert_buf = NULL, *key_buf = NULL;
+    size_t ca_len = 0, cert_len = 0, key_len = 0;
+    if (load_pem_or_file(ca_str, &ca_buf, &ca_len, err, sizeof(err)) != 0 ||
+        load_pem_or_file(cert_str, &cert_buf, &cert_len, err, sizeof(err)) != 0 ||
+        load_pem_or_file(key_str, &key_buf, &key_len, err, sizeof(err)) != 0) {
+        free(ca_buf);
+        free(cert_buf);
+        free(key_buf);
+        reply_error(c, 400, err);
+        return;
+    }
+    opts.tls_ca = ca_buf;
+    opts.tls_ca_len = ca_len;
+    opts.tls_cert = cert_buf;
+    opts.tls_cert_len = cert_len;
+    opts.tls_key = key_buf;
+    opts.tls_key_len = key_len;
+
+    struct gw_mqtt_req *req = (struct gw_mqtt_req *)calloc(1, sizeof(*req));
+    if (!req) {
+        free(ca_buf);
+        free(cert_buf);
+        free(key_buf);
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    struct mg_str *cc = mg_http_get_header((struct mg_http_message *)hm, "Connection");
+    req->gw = gw;
+    req->client_conn = c;
+    req->close_after = (cc != NULL && mg_strcasecmp(*cc, mg_str("close")) == 0);
+    req->next = gw->mqtt_reqs;
+    gw->mqtt_reqs = req;
+
+    err[0] = '\0';
+    int rc = gw->hooks.on_mqtt_connect(gw->hooks.ud, &opts, on_mqtt_connect_done, req,
+                                       err, sizeof(err));
+    free(ca_buf);
+    free(cert_buf);
+    free(key_buf);
+    if (rc != 0) {
+        struct gw_mqtt_req **pp = &gw->mqtt_reqs;
+        while (*pp) {
+            if (*pp == req) {
+                *pp = req->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        free(req);
+        reply_error(c, 500, err[0] ? err : "failed to start mqtt channel");
+    }
+}
+
 static void handle_health(struct mg_connection *c) {
     cJSON *res = cJSON_CreateObject();
     if (!res) {
@@ -1300,6 +1613,8 @@ static void handle_command(struct gateway *gw, struct mg_connection *c, const st
         handle_prompt_update(gw, c, payload);
     } else if (strcmp(action, "security_policy_update") == 0) {
         handle_security_policy_update(gw, c, payload);
+    } else if (strcmp(action, "mqtt_connect") == 0) {
+        handle_mqtt_connect(gw, c, hm, payload);
     } else {
         reply_error(c, 400, "unknown action");
     }
@@ -1347,6 +1662,15 @@ static void abort_pings_for_conn(struct gateway *gw, struct mg_connection *c) {
     }
 }
 
+static void detach_mqtt_reqs_for_conn(struct gateway *gw, struct mg_connection *c) {
+    if (!gw || !c) return;
+    for (struct gw_mqtt_req *r = gw->mqtt_reqs; r; r = r->next) {
+        if (r->client_conn == c) {
+            r->client_conn = NULL;
+        }
+    }
+}
+
 static void gw_ev_cb(struct mg_connection *c, int ev, void *ev_data) {
     struct gateway *gw = (struct gateway *)c->fn_data;
     if (!gw) return;
@@ -1365,6 +1689,7 @@ static void gw_ev_cb(struct mg_connection *c, int ev, void *ev_data) {
             }
         }
         abort_pings_for_conn(gw, c);
+        detach_mqtt_reqs_for_conn(gw, c);
         return;
     }
 
@@ -1379,6 +1704,7 @@ static void gw_ev_cb(struct mg_connection *c, int ev, void *ev_data) {
                 }
             }
             abort_pings_for_conn(gw, c);
+            detach_mqtt_reqs_for_conn(gw, c);
             reply_error(c, 413, "request body too large");
             c->pfn = NULL;
             c->is_draining = 1;
@@ -1490,6 +1816,12 @@ void gateway_destroy(struct gateway *gw) {
         free(p);
     }
     gw->ping_count = 0;
+    while (gw->mqtt_reqs) {
+        struct gw_mqtt_req *r = gw->mqtt_reqs;
+        gw->mqtt_reqs = r->next;
+        r->gw = NULL;
+        r->client_conn = NULL;
+    }
     if (gw->mgr) {
         for (struct mg_connection *c = gw->mgr->conns; c; c = c->next) {
             if (c->fn_data == gw) {

@@ -44,6 +44,12 @@ void http_client_extend_timeout(struct mg_connection *c, int timeout_sec);
 /* Initialize client TLS on a connected socket, setting SNI only for DNS hostnames (RFC 6066). */
 void http_client_tls_init(struct mg_connection *c, const char *url);
 
+/* Initialize client TLS with optional CA / client cert / client key PEM buffers (mTLS). */
+void http_client_tls_init_mtls(struct mg_connection *c, const char *url,
+                               const char *ca_pem, size_t ca_len,
+                               const char *cert_pem, size_t cert_len,
+                               const char *key_pem, size_t key_len);
+
 /* Seed mongoose built-in TLS time from the host clock so HTTPS does not depend on SNTP. */
 void http_client_init_tls_time(void);
 

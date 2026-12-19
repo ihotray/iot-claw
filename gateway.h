@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 
+#include "channel/mqtt.h"
 #include "channel/wechat.h"
 #include "config.h"
 #include "utils/mongoose.h"
@@ -27,6 +28,8 @@ struct gateway_hooks {
     int (*on_skills_changed)(void *ud, char *err, size_t errlen);
     void (*on_prompt_changed)(void *ud);
     void (*on_security_changed)(void *ud);
+    int (*on_mqtt_connect)(void *ud, const struct mqtt_hermit_opts *opts,
+                           mqtt_connect_cb cb, void *cb_ud, char *err, size_t errlen);
 };
 
 struct gateway *gateway_create(struct mg_mgr *mgr, const struct gateway_hooks *hooks);

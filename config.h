@@ -25,7 +25,7 @@ struct mqtt_config {
     char url[256];
     char client_id[128];
     char username[128];
-    char password[128];
+    char password[256];
     char req_topic[256];
     char resp_topic[256];
     int qos;

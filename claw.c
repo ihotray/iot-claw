@@ -151,6 +151,7 @@ static size_t gw_list_channels(void *ud, struct gateway_channel_status *out, siz
     for (size_t i = 0; i < p->channel_count && n < max_out; i++) {
         struct channel *ch = p->channels[i].channel;
         if (!ch || !ch->ops || !ch->ops->name) continue;
+        if (channel_mqtt_is_idle_hermit(ch)) continue;
         out[n].name = ch->ops->name;
         out[n].running = channel_is_running(ch);
         n++;
@@ -319,6 +320,31 @@ static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
         return -1;
     }
     MG_INFO(("gateway: wechat unbound and stopped"));
+    return 0;
+}
+
+static int gw_on_mqtt_connect(void *ud, const struct mqtt_hermit_opts *opts,
+                              mqtt_connect_cb cb, void *cb_ud, char *err, size_t errlen) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p || !opts) {
+        if (err && errlen > 0) snprintf(err, errlen, "invalid mqtt_connect state");
+        return -1;
+    }
+    claw_detach_channel(p, "mqtt");
+    struct channel *ch = channel_create_mqtt_hermit(&p->mgr, opts, cb, cb_ud);
+    if (!ch) {
+        if (err && errlen > 0) snprintf(err, errlen, "failed to create hermit mqtt channel");
+        return -1;
+    }
+    const char *session = p->cfg.mqtt.session[0] ? p->cfg.mqtt.session : "mqtt";
+    if (claw_attach_channel(p, ch, session) != 0) {
+        /* channel_destroy invokes cb(cb_ud, 0, ...) which replies and frees cb_ud. */
+        channel_destroy(ch);
+        p->cfg.mqtt.enabled = 0;
+        return 0;
+    }
+    p->cfg.mqtt.enabled = 1;
+    MG_INFO(("gateway: mqtt_connect started broker=%s agent_id=%s", opts->broker, opts->agent_id));
     return 0;
 }
 
@@ -536,6 +562,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         gw_hooks.on_skills_changed = gw_on_skills_changed;
         gw_hooks.on_prompt_changed = gw_on_prompt_changed;
         gw_hooks.on_security_changed = gw_on_security_changed;
+        gw_hooks.on_mqtt_connect = gw_on_mqtt_connect;
         p->gateway = gateway_create(&p->mgr, &gw_hooks);
         if (!p->gateway) {
             fprintf(stderr, "iot-claw: error: cannot start gateway on %s\n", p->cfg.gateway.listen);

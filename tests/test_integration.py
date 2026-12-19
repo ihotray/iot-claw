@@ -3362,6 +3362,330 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read(timeout=5)
         self.assertEqual(code, 0)
 
+    def test_gateway_mqtt_connect_hermit_protocol_and_chunking(self):
+        import urllib.error
+        import urllib.request
+
+        def encode_rem_len(n):
+            out = bytearray()
+            while True:
+                b = n % 128
+                n //= 128
+                if n > 0:
+                    b |= 0x80
+                out.append(b)
+                if n == 0:
+                    break
+            return bytes(out)
+
+        def read_exact(sock, n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = sock.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError()
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def read_packet(sock):
+            hdr = read_exact(sock, 1)[0]
+            mult = 1
+            rem = 0
+            while True:
+                b = read_exact(sock, 1)[0]
+                rem += (b & 0x7F) * mult
+                if (b & 0x80) == 0:
+                    break
+                mult *= 128
+            payload = read_exact(sock, rem) if rem > 0 else b""
+            return hdr, payload
+
+        def parse_subscribe_topic(payload):
+            off = 2  # packet_id
+            # MQTT 5.0 properties length (varint)
+            prop_len = 0
+            mult = 1
+            while True:
+                b = payload[off]
+                off += 1
+                prop_len += (b & 0x7F) * mult
+                if not (b & 0x80):
+                    break
+                mult *= 128
+            off += prop_len
+            tlen = int.from_bytes(payload[off : off + 2], "big")
+            off += 2
+            return payload[off : off + tlen].decode("utf-8")
+
+        def parse_publish(hdr, payload):
+            qos = (hdr >> 1) & 0x03
+            off = 0
+            tlen = int.from_bytes(payload[off : off + 2], "big")
+            off += 2
+            topic = payload[off : off + tlen].decode("utf-8")
+            off += tlen
+            pid = None
+            if qos > 0:
+                pid = payload[off : off + 2]
+                off += 2
+            prop_len = 0
+            mult = 1
+            while True:
+                b = payload[off]
+                off += 1
+                prop_len += (b & 0x7F) * mult
+                if not (b & 0x80):
+                    break
+                mult *= 128
+            off += prop_len
+            return topic, payload[off:].decode("utf-8"), qos, pid
+
+        def build_publish(topic, data):
+            tb = topic.encode("utf-8")
+            db = data.encode("utf-8")
+            body = len(tb).to_bytes(2, "big") + tb + bytes([0x00]) + db
+            return bytes([0x30]) + encode_rem_len(len(body)) + body
+
+        def build_puback(pid):
+            return bytes([0x40, 0x02]) + pid
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        mqtt_port = srv.getsockname()[1]
+        srv.listen(2)
+        srv.settimeout(8)
+        self.addCleanup(srv.close)
+
+        subscribed = []
+        responses = []
+        status_msgs = []
+        saw_disconnect_pkt = [False]
+        disconnected = threading.Event()
+        broker_err = []
+
+        large_reply = ("DIAG-LINE-" + "X" * 90) * 700  # 70,000 bytes (> 65536)
+        self.server.script([
+            text_response("pong-from-hermit"),
+            text_response("assembled-ok"),
+            text_response(large_reply),
+        ])
+
+        def broker_thread():
+            try:
+                conn, _ = srv.accept()
+                conn.settimeout(8)
+                with conn:
+                    hdr, _ = read_packet(conn)
+                    assert (hdr >> 4) == 1  # CONNECT
+                    # MQTT 5.0 CONNACK (reason=0, prop_len=0)
+                    conn.sendall(bytes([0x20, 0x03, 0x00, 0x00, 0x00]))
+
+                    # Expect 2 SUBSCRIBE packets (request + control)
+                    for _ in range(2):
+                        hdr, payload = read_packet(conn)
+                        assert (hdr >> 4) == 8
+                        subscribed.append(parse_subscribe_topic(payload))
+                        pid = payload[:2]
+                        conn.sendall(bytes([0x90, 0x04]) + pid + bytes([0x00, 0x00]))
+
+                    def wait_publish():
+                        while True:
+                            h, p = read_packet(conn)
+                            ptype = h >> 4
+                            if ptype == 12:  # PINGREQ
+                                conn.sendall(bytes([0xD0, 0x00]))
+                                continue
+                            if ptype == 3:  # PUBLISH
+                                topic, body, qos, pid = parse_publish(h, p)
+                                if qos == 1 and pid:
+                                    conn.sendall(build_puback(pid))
+                                return topic, json.loads(body)
+
+                    # 1) Normal Hermit message roundtrip
+                    conn.sendall(build_publish(
+                        "/hermit/diag/DEV-2026-0001/cli-42/request",
+                        json.dumps({"type": "message", "text": "ping diag", "session_id": "sess-1"}),
+                    ))
+                    responses.append(wait_publish())
+
+                    # 2) Out-of-order inbound chunk reassembly
+                    conn.sendall(build_publish(
+                        "/hermit/diag/DEV-2026-0001/cli-42/request",
+                        json.dumps({
+                            "type": "chunk", "text": "SECOND-PART", "session_id": "cin-1",
+                            "total_chunks": 2, "chunk_index": 1, "chunk_size": 65536,
+                        }),
+                    ))
+                    conn.sendall(build_publish(
+                        "/hermit/diag/DEV-2026-0001/cli-42/request",
+                        json.dumps({
+                            "type": "chunk", "text": "FIRST-PART+", "session_id": "cin-1",
+                            "total_chunks": 2, "chunk_index": 0, "chunk_size": 65536,
+                        }),
+                    ))
+                    responses.append(wait_publish())
+
+                    # 3) Outbound >64KB chunked reply
+                    conn.sendall(build_publish(
+                        "/hermit/diag/DEV-2026-0001/cli-42/request",
+                        json.dumps({"type": "message", "text": "send large", "session_id": "sess-big"}),
+                    ))
+                    c0 = wait_publish()
+                    c1 = wait_publish()
+                    responses.append(c0)
+                    responses.append(c1)
+
+                    # 4) Control topic: status
+                    conn.sendall(build_publish(
+                        "/hermit/diag/DEV-2026-0001/control",
+                        json.dumps({"action": "status"}),
+                    ))
+                    status_msgs.append(wait_publish())
+
+                    # 5) Control topic: disconnect
+                    conn.sendall(build_publish(
+                        "/hermit/diag/DEV-2026-0001/control",
+                        json.dumps({"action": "disconnect"}),
+                    ))
+                    try:
+                        while True:
+                            h, _ = read_packet(conn)
+                            if (h >> 4) == 14:  # DISCONNECT
+                                saw_disconnect_pkt[0] = True
+                                break
+                    except EOFError:
+                        pass
+                    disconnected.set()
+            except Exception as e:
+                broker_err.append(e)
+
+        t = threading.Thread(target=broker_thread, daemon=True)
+        t.start()
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        gw_port = probe.getsockname()[1]
+        probe.close()
+
+        cw = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="gwm",
+            tui_mode=False,
+            overrides={"gateway": {"enabled": True, "listen": f"127.0.0.1:{gw_port}"}},
+        )
+        self.addCleanup(cw.close)
+        base = f"http://127.0.0.1:{gw_port}"
+
+        def http_req(method, path, body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(
+                base + path, data=data, headers={"Content-Type": "application/json"}, method=method
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                st, _ = http_req("GET", "/health")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        # Validation checks
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "mqtt_connect",
+            "payload": {"broker": "http://bad:1883", "agent_id": "DEV-1"},
+        })
+        self.assertEqual(st, 400)
+
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "mqtt_connect",
+            "payload": {"broker": f"tcp://127.0.0.1:{mqtt_port}", "agent_id": "DEV-1", "tls_cert": "-----BEGIN CERTIFICATE-----\n"},
+        })
+        self.assertEqual(st, 400)
+
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "mqtt_connect",
+            "payload": {"broker": f"tcp://127.0.0.1:{mqtt_port}", "agent_id": "DEV-1", "topic_prefix": "/"},
+        })
+        self.assertEqual(st, 400)
+
+        non_pem = os.path.join(self.workspace, "not_a_pem.txt")
+        with open(non_pem, "w", encoding="utf-8") as f:
+            f.write("plain text not pem\n")
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "mqtt_connect",
+            "payload": {"broker": f"tcp://127.0.0.1:{mqtt_port}", "agent_id": "DEV-1", "tls_ca": non_pem},
+        })
+        self.assertEqual(st, 400)
+
+        # Live connect -> waits for CONNACK and returns 200 {"status": "connected"}
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "mqtt_connect",
+            "payload": {
+                "broker": f"tcp://127.0.0.1:{mqtt_port}",
+                "agent_id": "DEV-2026-0001",
+                "token": "tok-secret-123",
+                "topic_prefix": "/hermit/diag",
+                "qos": 1,
+                "timeout_seconds": 1800,
+            },
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"status": "connected"})
+
+        t.join(timeout=8)
+        self.assertEqual(broker_err, [])
+        self.assertTrue(disconnected.is_set())
+        self.assertTrue(saw_disconnect_pkt[0])
+
+        self.assertEqual(
+            set(subscribed),
+            {"/hermit/diag/DEV-2026-0001/+/request", "/hermit/diag/DEV-2026-0001/control"},
+        )
+        # Verify normal message reply
+        self.assertEqual(responses[0][0], "/hermit/diag/DEV-2026-0001/cli-42/response")
+        self.assertEqual(responses[0][1], {"type": "message", "text": "pong-from-hermit", "session_id": "sess-1"})
+
+        # Verify inbound chunk reassembly reached LLM in order
+        self.assertEqual(responses[1][0], "/hermit/diag/DEV-2026-0001/cli-42/response")
+        self.assertEqual(responses[1][1], {"type": "message", "text": "assembled-ok", "session_id": "cin-1"})
+        user_msgs = [
+            m["content"] for m in self.server.get_requests()[1]["json"]["messages"] if m.get("role") == "user"
+        ]
+        self.assertIn("FIRST-PART+SECOND-PART", user_msgs)
+
+        # Verify outbound >64KB chunking
+        self.assertEqual(responses[2][0], "/hermit/diag/DEV-2026-0001/cli-42/response")
+        self.assertEqual(responses[3][0], "/hermit/diag/DEV-2026-0001/cli-42/response")
+        self.assertEqual(responses[2][1]["type"], "chunk")
+        self.assertEqual(responses[2][1]["total_chunks"], 2)
+        self.assertEqual(responses[2][1]["chunk_index"], 0)
+        self.assertEqual(responses[2][1]["chunk_size"], 65536)
+        self.assertEqual(responses[2][1]["session_id"], "sess-big")
+        self.assertEqual(responses[3][1]["type"], "chunk")
+        self.assertEqual(responses[3][1]["chunk_index"], 1)
+        self.assertEqual(responses[2][1]["text"] + responses[3][1]["text"], large_reply)
+
+        # Verify status_response on status topic
+        self.assertEqual(status_msgs[0][0], "/hermit/diag/DEV-2026-0001/status")
+        self.assertEqual(status_msgs[0][1]["action"], "status_response")
+        self.assertTrue(status_msgs[0][1]["connected"])
+        self.assertEqual(status_msgs[0][1]["agent_id"], "DEV-2026-0001")
+        self.assertEqual(status_msgs[0][1]["broker"], f"tcp://127.0.0.1:{mqtt_port}")
+
+        cw.proc.terminate()
+        code, _ = cw.wait_and_read(timeout=5)
+        self.assertEqual(code, 0)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)
