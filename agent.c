@@ -670,9 +670,7 @@ static void start_task(struct agent_session *s, const char *msg, const char *pee
     channel_bind_turn(s->ch);
     s->staged = cJSON_CreateArray();
     if (!s->staged) {
-        s->state = AGENT_IDLE;
-        channel_send(s->ch, "out of memory", 1);
-        channel_prompt(s->ch);
+        session_fail(s, "out of memory");
         return;
     }
     cJSON *user = cJSON_CreateObject();

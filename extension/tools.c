@@ -123,7 +123,7 @@ static cJSON *build_shell_parameters(void) {
     cJSON_AddStringToObject(cmd, "type", "string");
     cJSON_AddStringToObject(cmd, "description", "Shell command to execute");
     cJSON *req = cJSON_AddArrayToObject(params, "required");
-    cJSON_AddItemToArray(req, cJSON_CreateString("command"));
+    if (req) cJSON_AddItemToArray(req, cJSON_CreateString("command"));
     cJSON_AddFalseToObject(params, "additionalProperties");
     return params;
 }
@@ -308,7 +308,7 @@ static cJSON *build_read_file_parameters(void) {
     cJSON_AddStringToObject(path, "type", "string");
     cJSON_AddStringToObject(path, "description", "Relative path inside the workspace (e.g. USER.md, memory/MEMORY.md)");
     cJSON *req = cJSON_AddArrayToObject(params, "required");
-    cJSON_AddItemToArray(req, cJSON_CreateString("path"));
+    if (req) cJSON_AddItemToArray(req, cJSON_CreateString("path"));
     cJSON_AddFalseToObject(params, "additionalProperties");
     return params;
 }
@@ -393,8 +393,10 @@ static cJSON *build_write_file_parameters(void) {
     cJSON_AddStringToObject(append, "type", "boolean");
     cJSON_AddStringToObject(append, "description", "Append instead of overwriting (default false)");
     cJSON *req = cJSON_AddArrayToObject(params, "required");
-    cJSON_AddItemToArray(req, cJSON_CreateString("path"));
-    cJSON_AddItemToArray(req, cJSON_CreateString("content"));
+    if (req) {
+        cJSON_AddItemToArray(req, cJSON_CreateString("path"));
+        cJSON_AddItemToArray(req, cJSON_CreateString("content"));
+    }
     cJSON_AddFalseToObject(params, "additionalProperties");
     return params;
 }
@@ -556,10 +558,19 @@ cJSON *tools_openai_schema(const struct tool_registry *reg) {
         if (!item) continue;
         cJSON_AddStringToObject(item, "type", "function");
         cJSON *fn = cJSON_AddObjectToObject(item, "function");
+        if (!fn) {
+            cJSON_Delete(item);
+            continue;
+        }
         cJSON_AddStringToObject(fn, "name", reg->entries[i].name);
         cJSON_AddStringToObject(fn, "description", reg->entries[i].description);
         cJSON *params = cJSON_Duplicate(reg->entries[i].parameters, 1);
-        cJSON_AddItemToObject(fn, "parameters", params ? params : cJSON_CreateObject());
+        if (!params) params = cJSON_CreateObject();
+        if (!params || !cJSON_AddItemToObject(fn, "parameters", params)) {
+            cJSON_Delete(params);
+            cJSON_Delete(item);
+            continue;
+        }
         cJSON_AddItemToArray(arr, item);
     }
     return arr;

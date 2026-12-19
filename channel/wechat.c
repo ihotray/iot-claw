@@ -754,7 +754,9 @@ static void wechat_stop(struct channel *ch) {
     }
     w->typing_active = 0;
     w->typing_sent = 0;
-    for (struct wechat_send_job *job = w->send_jobs; job; job = job->next) {
+    struct wechat_send_job *job = w->send_jobs;
+    while (job) {
+        struct wechat_send_job *next = job->next;
         if (job->conn) {
             http_client_abort(job->conn);
             job->conn = NULL;
@@ -764,7 +766,12 @@ static void wechat_stop(struct channel *ch) {
             mg_free(job->retry_timer);
             job->retry_timer = NULL;
         }
+        free(job->body);
+        free(job);
+        job = next;
     }
+    w->send_jobs = NULL;
+    w->send_job_count = 0;
     w->started = 0;
 }
 
@@ -772,19 +779,6 @@ static void wechat_destroy(struct channel *ch) {
     struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
     if (!w) return;
     wechat_stop(ch);
-    struct wechat_send_job *job = w->send_jobs;
-    while (job) {
-        struct wechat_send_job *next = job->next;
-        if (job->retry_timer) {
-            mg_timer_free(&w->mgr->timers, job->retry_timer);
-            mg_free(job->retry_timer);
-        }
-        free(job->body);
-        free(job);
-        job = next;
-    }
-    w->send_jobs = NULL;
-    w->send_job_count = 0;
     free(w->get_updates_buf);
     free(w);
 }
@@ -817,7 +811,11 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
     cJSON_AddNumberToObject(msg, "message_state", WECHAT_MSG_STATE_FINISH);
     cJSON_AddStringToObject(msg, "context_token", context_token);
     cJSON *items = cJSON_AddArrayToObject(msg, "item_list");
-    cJSON *item = cJSON_CreateObject();
+    cJSON *item = items ? cJSON_CreateObject() : NULL;
+    if (!items || !item) {
+        cJSON_Delete(root);
+        return -1;
+    }
     cJSON_AddNumberToObject(item, "type", WECHAT_ITEM_TYPE_TEXT);
     cJSON *ti = cJSON_AddObjectToObject(item, "text_item");
     cJSON_AddStringToObject(ti, "text", text);

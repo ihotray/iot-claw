@@ -114,20 +114,16 @@ static int send_ws_json(struct wecom_channel *w, cJSON *root) {
 static int send_subscribe(struct wecom_channel *w) {
     generate_id(w, "sub", w->subscribe_req_id, sizeof(w->subscribe_req_id));
     cJSON *root = cJSON_CreateObject();
-    cJSON *hdrs = cJSON_CreateObject();
-    cJSON *body = cJSON_CreateObject();
+    cJSON *hdrs = root ? cJSON_AddObjectToObject(root, "headers") : NULL;
+    cJSON *body = root ? cJSON_AddObjectToObject(root, "body") : NULL;
     if (!root || !hdrs || !body) {
         cJSON_Delete(root);
-        cJSON_Delete(hdrs);
-        cJSON_Delete(body);
         return -1;
     }
     cJSON_AddStringToObject(root, "cmd", "aibot_subscribe");
     cJSON_AddStringToObject(hdrs, "req_id", w->subscribe_req_id);
-    cJSON_AddItemToObject(root, "headers", hdrs);
     cJSON_AddStringToObject(body, "bot_id", w->cfg.bot_id);
     cJSON_AddStringToObject(body, "secret", w->cfg.secret);
-    cJSON_AddItemToObject(root, "body", body);
 
     int rc = send_ws_json(w, root);
     cJSON_Delete(root);
@@ -140,15 +136,13 @@ static int send_subscribe(struct wecom_channel *w) {
 static int send_ping(struct wecom_channel *w) {
     generate_id(w, "ping", w->ping_req_id, sizeof(w->ping_req_id));
     cJSON *root = cJSON_CreateObject();
-    cJSON *hdrs = cJSON_CreateObject();
+    cJSON *hdrs = root ? cJSON_AddObjectToObject(root, "headers") : NULL;
     if (!root || !hdrs) {
         cJSON_Delete(root);
-        cJSON_Delete(hdrs);
         return -1;
     }
     cJSON_AddStringToObject(root, "cmd", "ping");
     cJSON_AddStringToObject(hdrs, "req_id", w->ping_req_id);
-    cJSON_AddItemToObject(root, "headers", hdrs);
 
     int rc = send_ws_json(w, root);
     cJSON_Delete(root);
@@ -166,27 +160,21 @@ static int send_stream_frame(struct wecom_channel *w, const char *req_id, const 
         return -1;
     }
     cJSON *root = cJSON_CreateObject();
-    cJSON *hdrs = cJSON_CreateObject();
-    cJSON *body = cJSON_CreateObject();
-    cJSON *stream = cJSON_CreateObject();
+    cJSON *hdrs = root ? cJSON_AddObjectToObject(root, "headers") : NULL;
+    cJSON *body = root ? cJSON_AddObjectToObject(root, "body") : NULL;
+    cJSON *stream = body ? cJSON_AddObjectToObject(body, "stream") : NULL;
     if (!root || !hdrs || !body || !stream) {
         cJSON_Delete(root);
-        cJSON_Delete(hdrs);
-        cJSON_Delete(body);
-        cJSON_Delete(stream);
         return -1;
     }
     cJSON_AddStringToObject(root, "cmd", "aibot_respond_msg");
     cJSON_AddStringToObject(hdrs, "req_id", req_id);
-    cJSON_AddItemToObject(root, "headers", hdrs);
     cJSON_AddStringToObject(body, "msgtype", "stream");
     cJSON_AddStringToObject(stream, "id", stream_id);
     cJSON_AddBoolToObject(stream, "finish", finish ? 1 : 0);
     if (content && content[0]) {
         cJSON_AddStringToObject(stream, "content", content);
     }
-    cJSON_AddItemToObject(body, "stream", stream);
-    cJSON_AddItemToObject(root, "body", body);
 
     int rc = send_ws_json(w, root);
     cJSON_Delete(root);
@@ -204,25 +192,19 @@ static int send_active_push(struct wecom_channel *w, const char *chat_id, unsign
     generate_id(w, "push", req_id, sizeof(req_id));
 
     cJSON *root = cJSON_CreateObject();
-    cJSON *hdrs = cJSON_CreateObject();
-    cJSON *body = cJSON_CreateObject();
-    cJSON *md = cJSON_CreateObject();
+    cJSON *hdrs = root ? cJSON_AddObjectToObject(root, "headers") : NULL;
+    cJSON *body = root ? cJSON_AddObjectToObject(root, "body") : NULL;
+    cJSON *md = body ? cJSON_AddObjectToObject(body, "markdown") : NULL;
     if (!root || !hdrs || !body || !md) {
         cJSON_Delete(root);
-        cJSON_Delete(hdrs);
-        cJSON_Delete(body);
-        cJSON_Delete(md);
         return -1;
     }
     cJSON_AddStringToObject(root, "cmd", "aibot_send_msg");
     cJSON_AddStringToObject(hdrs, "req_id", req_id);
-    cJSON_AddItemToObject(root, "headers", hdrs);
     cJSON_AddStringToObject(body, "chatid", chat_id);
     if (chat_type > 0) cJSON_AddNumberToObject(body, "chat_type", (double)chat_type);
     cJSON_AddStringToObject(body, "msgtype", "markdown");
     cJSON_AddStringToObject(md, "content", content);
-    cJSON_AddItemToObject(body, "markdown", md);
-    cJSON_AddItemToObject(root, "body", body);
 
     int rc = send_ws_json(w, root);
     cJSON_Delete(root);

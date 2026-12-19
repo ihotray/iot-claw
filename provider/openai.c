@@ -144,18 +144,18 @@ cJSON *openai_build_request(const char *model, const cJSON *messages, const cJSO
     if (!root) return NULL;
     cJSON_AddStringToObject(root, "model", model);
     cJSON *msgs = cJSON_Duplicate(messages, 1);
-    if (!msgs) {
+    if (!msgs || !cJSON_AddItemToObject(root, "messages", msgs)) {
+        cJSON_Delete(msgs);
         cJSON_Delete(root);
         return NULL;
     }
-    cJSON_AddItemToObject(root, "messages", msgs);
     if (tools && cJSON_IsArray(tools) && cJSON_GetArraySize(tools) > 0) {
         cJSON *t = cJSON_Duplicate(tools, 1);
-        if (!t) {
+        if (!t || !cJSON_AddItemToObject(root, "tools", t)) {
+            cJSON_Delete(t);
             cJSON_Delete(root);
             return NULL;
         }
-        cJSON_AddItemToObject(root, "tools", t);
         cJSON_AddStringToObject(root, "tool_choice", "auto");
     }
     return root;
@@ -372,17 +372,20 @@ static struct provider_result build_stream_result(struct provider_call *pc) {
     }
     if (has_tools) {
         cJSON *arr = cJSON_AddArrayToObject(msg, "tool_calls");
-        for (size_t i = 0; i < pc->tool_call_cap; i++) {
-            if (!pc->tool_calls[i].used) continue;
-            cJSON *item = cJSON_CreateObject();
-            char fallback[32];
-            snprintf(fallback, sizeof(fallback), "call_%zu", i + 1);
-            cJSON_AddStringToObject(item, "id", pc->tool_calls[i].id ? pc->tool_calls[i].id : fallback);
-            cJSON_AddStringToObject(item, "type", "function");
-            cJSON *fn = cJSON_AddObjectToObject(item, "function");
-            cJSON_AddStringToObject(fn, "name", pc->tool_calls[i].name ? pc->tool_calls[i].name : "");
-            cJSON_AddStringToObject(fn, "arguments", pc->tool_calls[i].args ? pc->tool_calls[i].args : "{}");
-            cJSON_AddItemToArray(arr, item);
+        if (arr) {
+            for (size_t i = 0; i < pc->tool_call_cap; i++) {
+                if (!pc->tool_calls[i].used) continue;
+                cJSON *item = cJSON_CreateObject();
+                if (!item) continue;
+                char fallback[32];
+                snprintf(fallback, sizeof(fallback), "call_%zu", i + 1);
+                cJSON_AddStringToObject(item, "id", pc->tool_calls[i].id ? pc->tool_calls[i].id : fallback);
+                cJSON_AddStringToObject(item, "type", "function");
+                cJSON *fn = cJSON_AddObjectToObject(item, "function");
+                cJSON_AddStringToObject(fn, "name", pc->tool_calls[i].name ? pc->tool_calls[i].name : "");
+                cJSON_AddStringToObject(fn, "arguments", pc->tool_calls[i].args ? pc->tool_calls[i].args : "{}");
+                cJSON_AddItemToArray(arr, item);
+            }
         }
     }
     res.message = msg;

@@ -476,7 +476,7 @@ static cJSON *build_cron_parameters(void) {
     cJSON_AddStringToObject(peer, "description", "Optional peer/chat id");
 
     cJSON *req = cJSON_AddArrayToObject(params, "required");
-    cJSON_AddItemToArray(req, cJSON_CreateString("action"));
+    if (req) cJSON_AddItemToArray(req, cJSON_CreateString("action"));
     cJSON_AddFalseToObject(params, "additionalProperties");
     return params;
 }
@@ -504,10 +504,16 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         const char *scope_ch = (cJSON_IsString(ch_j) && ch_j->valuestring) ? ch_j->valuestring : NULL;
         const char *scope_peer = (cJSON_IsString(peer_j) && peer_j->valuestring) ? peer_j->valuestring : NULL;
         cJSON *arr = cJSON_CreateArray();
+        if (!arr) {
+            cJSON_Delete(args);
+            if (is_error) *is_error = 1;
+            return tools_make_error_json("out of memory");
+        }
         pthread_mutex_lock(&s->mu);
         for (size_t i = 0; i < s->count; i++) {
             if (!cron_job_matches_scope(&s->jobs[i], scope_ch, scope_peer)) continue;
             cJSON *obj = cJSON_CreateObject();
+            if (!obj) continue;
             cJSON_AddStringToObject(obj, "id", s->jobs[i].id);
             cJSON_AddStringToObject(obj, "name", s->jobs[i].name);
             cJSON_AddStringToObject(obj, "prompt", s->jobs[i].prompt);
@@ -520,7 +526,13 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         }
         pthread_mutex_unlock(&s->mu);
         cJSON *res = cJSON_CreateObject();
-        cJSON_AddItemToObject(res, "jobs", arr);
+        if (!res || !cJSON_AddItemToObject(res, "jobs", arr)) {
+            cJSON_Delete(arr);
+            cJSON_Delete(res);
+            cJSON_Delete(args);
+            if (is_error) *is_error = 1;
+            return tools_make_error_json("out of memory");
+        }
         char *out = cJSON_PrintUnformatted(res);
         cJSON_Delete(res);
         cJSON_Delete(args);
@@ -668,9 +680,10 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         return out ? out : tools_make_error_json("out of memory");
     }
 
+    char *err = tools_make_error_json("unknown cron action: %s", action);
     cJSON_Delete(args);
     if (is_error) *is_error = 1;
-    return tools_make_error_json("unknown cron action: %s", action);
+    return err;
 }
 
 int cron_register_tool(struct tool_registry *reg, struct cron_store *store) {

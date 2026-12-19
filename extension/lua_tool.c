@@ -271,12 +271,12 @@ static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
                 }
                 if (key) {
                     cJSON *v = cjson_from_lua(L, -1, depth + 1, nodes);
-                    if (!v) {
-                        lua_pop(L, 1);
+                    if (!v || !cJSON_AddItemToObject(obj, key, v)) {
+                        cJSON_Delete(v);
+                        lua_pop(L, 2);
                         cJSON_Delete(obj);
                         return NULL;
                     }
-                    cJSON_AddItemToObject(obj, key, v);
                 }
                 lua_pop(L, 1);
             }
