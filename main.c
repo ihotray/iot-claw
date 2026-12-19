@@ -1,9 +1,18 @@
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "channel/wechat.h"
 #include "claw.h"
+#include "config.h"
 #include "utils/mongoose.h"
+
+static volatile sig_atomic_t s_login_signo = 0;
+
+static void login_signal_handler(int signo) {
+    s_login_signo = signo;
+}
 
 static void print_usage(FILE *out, const char *prog, const struct claw_option *defaults) {
     fprintf(out,
@@ -58,6 +67,41 @@ static void claw_log_pfn(char ch, void *param) {
     fputc((unsigned char)ch, stderr);
 }
 
+static int claw_wechat_login(const struct claw_option *opts) {
+    const char *config_path = (opts && opts->config_path) ? opts->config_path : "./config.json";
+
+    s_login_signo = 0;
+    signal(SIGINT, login_signal_handler);
+    signal(SIGTERM, login_signal_handler);
+
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    char err[512];
+    if (config_load_file(&cfg, config_path, err, sizeof(err)) != 0) {
+        fprintf(stderr, "iot-claw: error: %s\n", err);
+        return -1;
+    }
+    if (strncmp(cfg.wechat.base_url, "http://", 7) != 0 &&
+        strncmp(cfg.wechat.base_url, "https://", 8) != 0) {
+        fprintf(stderr, "iot-claw: error: config 'wechat.base_url' must start with http:// or https://\n");
+        return -1;
+    }
+    struct wechat_login_result res;
+    if (wechat_qr_login(cfg.wechat.base_url, &s_login_signo, &res) != 0) {
+        return -1;
+    }
+    if (config_save_wechat_credentials(config_path, res.token, res.base_url,
+                                       err, sizeof(err)) != 0) {
+        fprintf(stderr, "iot-claw: warning: failed to save WeChat token to %s: %s\n",
+                config_path, err);
+        return -1;
+    }
+    printf("Saved wechat.token and wechat.base_url to %s (set wechat.enabled=true to enable)\n",
+           config_path);
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     struct claw_option opts = {
         .config_path = "./config.json",
@@ -71,6 +115,9 @@ int main(int argc, char *argv[]) {
     mg_log_set(opts.debug_level);
 
     MG_INFO(("iot-claw version : v%s", "0.1.0"));
+    if (opts.wechat_login) {
+        return claw_wechat_login(&opts) == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
     claw_main(&opts);
 
     return 0;
