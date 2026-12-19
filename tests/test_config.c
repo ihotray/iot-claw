@@ -361,12 +361,36 @@ static void test_save_wechat_credentials(void) {
     test_remove_tree(dir);
 }
 
+static void test_model_list_sync_consistency(void) {
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    cfg.model_count = 2;
+    snprintf(cfg.models[0].model_name, sizeof(cfg.models[0].model_name), "placeholder");
+    snprintf(cfg.models[0].model, sizeof(cfg.models[0].model), "gpt-4o-mini");
+    snprintf(cfg.models[0].api_base, sizeof(cfg.models[0].api_base), "https://api.openai.com/v1");
+    cfg.models[0].api_key[0] = '\0';
+    cfg.models[0].enabled = 1;
+
+    snprintf(cfg.models[1].model_name, sizeof(cfg.models[1].model_name), "deepseek");
+    snprintf(cfg.models[1].model, sizeof(cfg.models[1].model), "deepseek-chat");
+    snprintf(cfg.models[1].api_base, sizeof(cfg.models[1].api_base), "https://api.deepseek.com/v1");
+    snprintf(cfg.models[1].api_key, sizeof(cfg.models[1].api_key), "sk-valid-key-123456");
+    cfg.models[1].enabled = 1;
+
+    config_sync_active_model(&cfg);
+    TEST_ASSERT(config_has_enabled_model(&cfg) == 1);
+    TEST_ASSERT(strcmp(cfg.model, "deepseek-chat") == 0);
+    TEST_ASSERT(strcmp(cfg.api_base, "https://api.deepseek.com/v1") == 0);
+    TEST_ASSERT(strcmp(cfg.api_key, "sk-valid-key-123456") == 0);
+}
+
 int main(void) {
     test_defaults_then_overrides();
     test_missing_file_and_errors();
     test_validate();
     test_mqtt_and_wechat_parsing();
     test_save_wechat_credentials();
+    test_model_list_sync_consistency();
     printf("test_config: OK\n");
     return 0;
 }

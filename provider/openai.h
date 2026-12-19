@@ -9,6 +9,7 @@
 #include "utils/mongoose.h"
 
 struct provider *provider_create_openai(struct mg_mgr *mgr, const struct claw_config *cfg);
+int provider_openai_update(struct provider *base, const struct claw_config *cfg);
 
 char *openai_chat_url(const char *api_base);
 cJSON *openai_build_request(const char *model, const cJSON *messages, const cJSON *tools);

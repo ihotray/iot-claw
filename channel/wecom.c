@@ -773,6 +773,11 @@ static int wecom_send(struct channel *ch, const char *text, int is_error) {
     return -1;
 }
 
+static int wecom_is_running(const struct channel *ch) {
+    const struct wecom_channel *w = (const struct wecom_channel *)ch->ctx;
+    return w && w->connected && w->subscribed && !w->stopped;
+}
+
 static const struct channel_ops WECOM_OPS = {
     .name = "wecom",
     .start = wecom_start,
@@ -784,6 +789,7 @@ static const struct channel_ops WECOM_OPS = {
     .bind_turn = wecom_bind_turn,
     .unbind_turn = wecom_unbind_turn,
     .destroy = wecom_destroy,
+    .is_running = wecom_is_running,
 };
 
 struct channel *channel_create_wecom(struct mg_mgr *mgr, const struct claw_config *cfg) {

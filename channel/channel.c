@@ -62,3 +62,9 @@ void channel_bind_turn(struct channel *ch) {
 void channel_unbind_turn(struct channel *ch) {
     if (ch && ch->ops && ch->ops->unbind_turn) ch->ops->unbind_turn(ch);
 }
+
+int channel_is_running(const struct channel *ch) {
+    if (!ch || !ch->ops) return 0;
+    if (ch->ops->is_running) return ch->ops->is_running(ch);
+    return 1;
+}

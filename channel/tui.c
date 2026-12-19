@@ -297,6 +297,11 @@ static void tui_prompt_op(struct channel *ch) {
     if (t) tui_prompt(t);
 }
 
+static int tui_is_running(const struct channel *ch) {
+    const struct tui_channel *t = (const struct tui_channel *)ch->ctx;
+    return t && t->started && !tui_is_stopped((struct tui_channel *)t);
+}
+
 static const struct channel_ops s_tui_ops = {
     .name = "tui",
     .start = tui_start,
@@ -306,6 +311,7 @@ static const struct channel_ops s_tui_ops = {
     .send_delta = tui_send_delta,
     .send_end = tui_send_end,
     .prompt = tui_prompt_op,
+    .is_running = tui_is_running,
 };
 
 struct channel *channel_create_tui(struct mg_mgr *mgr, const struct claw_config *cfg) {

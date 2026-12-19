@@ -40,9 +40,25 @@ int secret_resolve_all(struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "null config");
         return -1;
     }
-    if (resolve_env_field("IOT_CLAW_API_KEY", cfg->api_key, sizeof(cfg->api_key), 1,
+    const char *env_api_key = getenv("IOT_CLAW_API_KEY");
+    int has_env_api_key = (env_api_key && env_api_key[0] != '\0');
+    int require_api_key = !cfg->gateway.enabled;
+    if (resolve_env_field("IOT_CLAW_API_KEY", cfg->api_key, sizeof(cfg->api_key), require_api_key,
                           "missing API key: set IOT_CLAW_API_KEY or config api_key",
                           err, errlen) != 0) {
+        return -1;
+    }
+    if (has_env_api_key && cfg->api_key[0] != '\0' && cfg->model_count > 0) {
+        for (size_t i = 0; i < cfg->model_count; i++) {
+            if (cfg->models[i].enabled && cfg->models[i].api_key[0] == '\0') {
+                snprintf(cfg->models[i].api_key, sizeof(cfg->models[i].api_key), "%s", cfg->api_key);
+                break;
+            }
+        }
+    }
+    if (cfg->gateway.enabled &&
+        resolve_env_field("IOT_CLAW_GATEWAY_TOKEN", cfg->gateway.auth_token,
+                          sizeof(cfg->gateway.auth_token), 0, "", err, errlen) != 0) {
         return -1;
     }
     if (cfg->wechat.enabled &&
@@ -75,6 +91,7 @@ void secret_scrub_env(const struct claw_config *cfg) {
     scrub_env_name("IOT_CLAW_WECHAT_TOKEN");
     scrub_env_name("IOT_CLAW_WECOM_SECRET");
     scrub_env_name("IOT_CLAW_MQTT_PASSWORD");
+    scrub_env_name("IOT_CLAW_GATEWAY_TOKEN");
 }
 
 char *secret_redact_dup(const char *secret, const char *input) {

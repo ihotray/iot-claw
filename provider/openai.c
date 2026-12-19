@@ -628,3 +628,25 @@ struct provider *provider_create_openai(struct mg_mgr *mgr, const struct claw_co
     }
     return &p->base;
 }
+
+int provider_openai_update(struct provider *base, const struct claw_config *cfg) {
+    if (!base || !base->ctx || !cfg || !cfg->api_base[0]) return -1;
+    struct openai_provider *p = (struct openai_provider *)base->ctx;
+    char *chat_url = openai_chat_url(cfg->api_base);
+    char *api_key = strdup(cfg->api_key);
+    char *model = strdup(cfg->model);
+    if (!chat_url || !api_key || !model) {
+        free(chat_url);
+        free(api_key);
+        free(model);
+        return -1;
+    }
+    free(p->chat_url);
+    free(p->api_key);
+    free(p->model);
+    p->chat_url = chat_url;
+    p->api_key = api_key;
+    p->model = model;
+    p->timeout_sec = cfg->request_timeout_sec > 0 ? cfg->request_timeout_sec : 60;
+    return 0;
+}

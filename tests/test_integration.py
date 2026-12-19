@@ -2773,6 +2773,257 @@ class IntegrationTests(unittest.TestCase):
             self.assertIn(flag, res.stdout + res.stderr)
         self.assertNotIn("-s ", res.stdout + res.stderr)
 
+    def test_gateway_health_ready_reload_and_commands(self):
+        import urllib.error
+        import urllib.request
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        gw_port = probe.getsockname()[1]
+        probe.close()
+
+        self.server.script([
+            text_response("pong"),
+            {"status": 401, "body": {"error": {"message": "bad key"}}},
+        ])
+
+        cw = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="gwtest",
+            tui_mode=False,
+            overrides={
+                "gateway": {
+                    "enabled": True,
+                    "listen": f"127.0.0.1:{gw_port}",
+                    "auth_token": "gw-secret-token",
+                },
+            },
+        )
+        self.addCleanup(cw.close)
+
+        base = f"http://127.0.0.1:{gw_port}"
+
+        def http_req(method, path, body=None, headers=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            hdrs = {"Content-Type": "application/json"}
+            if headers:
+                hdrs.update(headers)
+            req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+        # Wait for gateway listener to come up
+        deadline = time.time() + 5.0
+        status = 0
+        resp = None
+        while time.time() < deadline:
+            try:
+                status, resp = http_req("GET", "/health")
+                break
+            except Exception:
+                time.sleep(0.05)
+        self.assertEqual(status, 200)
+        self.assertEqual(resp, {"status": "ok"})
+
+        # /ready -> 503 because no channel is enabled yet (only gateway)
+        status, resp = http_req("GET", "/ready")
+        self.assertEqual(status, 503)
+        self.assertEqual(resp["status"], "not ready")
+        self.assertTrue(resp["checks"]["model"])
+        self.assertEqual(resp["checks"]["channels"], {})
+
+        # log_level_switch valid & invalid
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "log_level_switch",
+            "payload": {"level": "debug", "duration_seconds": 1, "reason": "test"},
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(resp, {"status": "switched", "to": "debug"})
+
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "log_level_switch",
+            "payload": {"level": "invalid"},
+        })
+        self.assertEqual(status, 400)
+
+        # Reject fractional duration_seconds and control characters in log reason
+        status, _ = http_req("POST", "/api/hermit/command", {
+            "action": "log_level_switch",
+            "payload": {"level": "info", "duration_seconds": 0.5},
+        })
+        self.assertEqual(status, 400)
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "log_level_switch",
+            "payload": {"level": "info", "reason": "ok\nFAKE LOG LINE"},
+        })
+        self.assertEqual(status, 400)
+
+        # Reject oversized Content-Length before buffering body
+        big_sock = socket.create_connection(("127.0.0.1", gw_port), timeout=5)
+        with big_sock:
+            big_sock.sendall(
+                b"POST /api/hermit/command HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Content-Length: 300000\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            big_resp = big_sock.recv(1024)
+        self.assertIn(b"413", big_resp)
+
+        # model_status
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_status",
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(resp["has_api_key"])
+        self.assertTrue(resp["enabled"])
+        self.assertEqual(resp["provider"], "openai")
+        self.assertNotEqual(resp["api_key"], "sk-test-secret-123456")
+
+        status, _ = http_req("POST", "/api/hermit/command", {
+            "action": "model_status",
+            "payload": "bad",
+        })
+        self.assertEqual(status, 400)
+
+        # model_config rejects invalid api_base and unsupported provider
+        status, _ = http_req("POST", "/api/hermit/command", {
+            "action": "model_config",
+            "payload": {"api_base": "http://"},
+        })
+        self.assertEqual(status, 400)
+        status, _ = http_req("POST", "/api/hermit/command", {
+            "action": "model_config",
+            "payload": {"provider": "unsupported"},
+        })
+        self.assertEqual(status, 400)
+
+        # model_config update & persist
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_config",
+            "payload": {
+                "model_name": "deepseek-chat",
+                "model": "deepseek/deepseek-chat",
+                "api_base": self.server.api_base,
+                "api_key": "sk-new-secret-987654",
+                "provider": "openai",
+                "enabled": True,
+            },
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(resp, {"status": "updated"})
+
+        # Updating by provider model ID must preserve original model_name
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_config",
+            "payload": {
+                "model_name": "deepseek/deepseek-chat",
+                "api_key": "sk-123456",
+            },
+        })
+        self.assertEqual(status, 200)
+        # 9-char key must be fully masked as "***"
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_status",
+            "payload": {"model_name": "deepseek-chat"},
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(resp["model_name"], "deepseek-chat")
+        self.assertEqual(resp["api_key"], "***")
+
+        # Restore longer key and verify masking
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_config",
+            "payload": {
+                "model_name": "deepseek-chat",
+                "api_key": "sk-new-secret-987654",
+            },
+        })
+        self.assertEqual(status, 200)
+
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_status",
+            "payload": {"model_name": "deepseek-chat"},
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(resp["model"], "deepseek/deepseek-chat")
+        self.assertEqual(resp["api_key"], "sk-ne...7654")
+        with open(cw._cfg_path, "r", encoding="utf-8") as f:
+            saved_cfg = json.load(f)
+        self.assertIn("model_list", saved_cfg)
+
+        # model_ping with Connection: close closes socket cleanly after response
+        ping_body = json.dumps({
+            "action": "model_ping",
+            "payload": {
+                "api_base": self.server.api_base,
+                "api_key": "sk-ping-secret-key",
+                "model": "deepseek/deepseek-chat",
+            },
+        }).encode("utf-8")
+        p_sock = socket.create_connection(("127.0.0.1", gw_port), timeout=5)
+        with p_sock:
+            p_sock.sendall(
+                b"POST /api/hermit/command HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(ping_body)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + ping_body
+            )
+            chunks = []
+            while True:
+                chunk = p_sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        p_raw = b"".join(chunks).decode("utf-8")
+        self.assertIn("200 OK", p_raw)
+        self.assertIn('"status":"ok"', p_raw)
+
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_ping",
+            "payload": {
+                "api_base": self.server.api_base,
+                "api_key": "sk-ping-secret-key",
+                "model": "deepseek/deepseek-chat",
+            },
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(resp["status"], "failed")
+        self.assertNotIn("sk-ping-secret-key", resp.get("error", ""))
+
+        # /reload requires Bearer token when auth_token is configured
+        status, _ = http_req("POST", "/reload")
+        self.assertEqual(status, 401)
+        status, resp = http_req("POST", "/reload", headers={"Authorization": "Bearer gw-secret-token"})
+        self.assertEqual(status, 200)
+        self.assertEqual(resp, {"status": "reloaded"})
+
+        # Verify model still has api_key after /reload
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_status",
+            "payload": {"model_name": "deepseek-chat"},
+        })
+        self.assertEqual(status, 200)
+        self.assertTrue(resp["has_api_key"])
+
+        # Open a keep-alive TCP connection to gateway before SIGTERM (regression for gateway_destroy UAF)
+        ka_sock = socket.create_connection(("127.0.0.1", gw_port), timeout=5)
+        self.addCleanup(ka_sock.close)
+        ka_sock.sendall(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+        self.assertIn(b"200 OK", ka_sock.recv(1024))
+
+        cw.proc.terminate()
+        code, _ = cw.wait_and_read(timeout=5)
+        self.assertEqual(code, 0)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)

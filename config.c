@@ -84,6 +84,9 @@ void config_defaults(struct claw_config *cfg) {
     cfg->wecom.enabled = 0;
     snprintf(cfg->wecom.url, sizeof(cfg->wecom.url), "%s", "wss://openws.work.weixin.qq.com");
     snprintf(cfg->wecom.session, sizeof(cfg->wecom.session), "%s", "wecom");
+
+    cfg->gateway.enabled = 0;
+    snprintf(cfg->gateway.listen, sizeof(cfg->gateway.listen), "%s", "127.0.0.1:19980");
 }
 
 static char *read_entire_file(const char *path, size_t *out_len, char *err, size_t errlen) {
@@ -308,6 +311,111 @@ static int parse_wecom(cJSON *root, struct wecom_config *wecom, char *err, size_
     return 0;
 }
 
+static int parse_gateway(cJSON *root, struct gateway_config *gw, char *err, size_t errlen) {
+    cJSON *obj = cJSON_GetObjectItemCaseSensitive(root, "gateway");
+    if (!obj) return 0;
+    if (!cJSON_IsObject(obj)) {
+        set_err(err, errlen, "config field 'gateway' must be an object");
+        return -1;
+    }
+    if (parse_bool_field(obj, "enabled", &gw->enabled, err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "listen", gw->listen, sizeof(gw->listen), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "auth_token", gw->auth_token, sizeof(gw->auth_token), err, errlen) != 0) return -1;
+    return 0;
+}
+
+static int parse_model_list(cJSON *root, struct claw_config *cfg, char *err, size_t errlen) {
+    cJSON *arr = cJSON_GetObjectItemCaseSensitive(root, "model_list");
+    if (!arr) return 0;
+    if (!cJSON_IsArray(arr)) {
+        set_err(err, errlen, "config field 'model_list' must be an array");
+        return -1;
+    }
+    cfg->model_count = 0;
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, arr) {
+        if (!cJSON_IsObject(item)) {
+            set_err(err, errlen, "config field 'model_list' items must be objects");
+            return -1;
+        }
+        if (cfg->model_count >= CLAW_MAX_MODELS) {
+            set_err(err, errlen, "config field 'model_list' has too many entries");
+            return -1;
+        }
+        struct model_config *m = &cfg->models[cfg->model_count];
+        memset(m, 0, sizeof(*m));
+        snprintf(m->provider, sizeof(m->provider), "%s", "openai");
+        m->enabled = 1;
+        if (parse_string_field(item, "model_name", m->model_name, sizeof(m->model_name), err, errlen) != 0 ||
+            parse_string_field(item, "model", m->model, sizeof(m->model), err, errlen) != 0 ||
+            parse_string_field(item, "provider", m->provider, sizeof(m->provider), err, errlen) != 0 ||
+            parse_string_field(item, "api_base", m->api_base, sizeof(m->api_base), err, errlen) != 0 ||
+            parse_string_field(item, "api_key", m->api_key, sizeof(m->api_key), err, errlen) != 0 ||
+            parse_bool_field(item, "enabled", &m->enabled, err, errlen) != 0) {
+            return -1;
+        }
+        if (m->model_name[0] == '\0' && m->model[0] != '\0') {
+            memcpy(m->model_name, m->model, sizeof(m->model_name));
+            m->model_name[sizeof(m->model_name) - 1] = '\0';
+        }
+        cfg->model_count++;
+    }
+    return 0;
+}
+
+static int model_is_usable(const struct model_config *m) {
+    return m && m->enabled && m->model[0] != '\0' && m->api_base[0] != '\0' && m->api_key[0] != '\0';
+}
+
+size_t config_active_model_index(const struct claw_config *cfg) {
+    if (!cfg || cfg->model_count == 0) return 0;
+    for (size_t i = 0; i < cfg->model_count; i++) {
+        if (model_is_usable(&cfg->models[i])) return i;
+    }
+    for (size_t i = 0; i < cfg->model_count; i++) {
+        if (cfg->models[i].enabled) return i;
+    }
+    return 0;
+}
+
+void config_sync_active_model(struct claw_config *cfg) {
+    if (!cfg) return;
+    if (cfg->model_count == 0) {
+        struct model_config *m = &cfg->models[0];
+        memset(m, 0, sizeof(*m));
+        snprintf(m->model_name, sizeof(m->model_name), "%s", cfg->model);
+        snprintf(m->model, sizeof(m->model), "%s", cfg->model);
+        snprintf(m->provider, sizeof(m->provider), "%s", "openai");
+        snprintf(m->api_base, sizeof(m->api_base), "%s", cfg->api_base);
+        snprintf(m->api_key, sizeof(m->api_key), "%s", cfg->api_key);
+        m->enabled = 1;
+        cfg->model_count = 1;
+        return;
+    }
+    const struct model_config *active = &cfg->models[config_active_model_index(cfg)];
+    if (active->model[0]) {
+        memcpy(cfg->model, active->model, sizeof(cfg->model));
+        cfg->model[sizeof(cfg->model) - 1] = '\0';
+    }
+    if (active->api_base[0]) {
+        memcpy(cfg->api_base, active->api_base, sizeof(cfg->api_base));
+        cfg->api_base[sizeof(cfg->api_base) - 1] = '\0';
+    }
+    memcpy(cfg->api_key, active->api_key, sizeof(cfg->api_key));
+    cfg->api_key[sizeof(cfg->api_key) - 1] = '\0';
+}
+
+int config_has_enabled_model(const struct claw_config *cfg) {
+    if (!cfg) return 0;
+    if (cfg->model_count == 0) {
+        return cfg->model[0] != '\0' && cfg->api_base[0] != '\0' && cfg->api_key[0] != '\0';
+    }
+    for (size_t i = 0; i < cfg->model_count; i++) {
+        if (model_is_usable(&cfg->models[i])) return 1;
+    }
+    return 0;
+}
+
 int config_load_file(struct claw_config *cfg, const char *path, char *err, size_t errlen) {
     if (err && errlen > 0) err[0] = '\0';
     if (!cfg) return -1;
@@ -353,8 +461,11 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
     else if (parse_mqtt(root, &cfg->mqtt, err, errlen) != 0) rc = -1;
     else if (parse_wechat(root, &cfg->wechat, err, errlen) != 0) rc = -1;
     else if (parse_wecom(root, &cfg->wecom, err, errlen) != 0) rc = -1;
+    else if (parse_gateway(root, &cfg->gateway, err, errlen) != 0) rc = -1;
+    else if (parse_model_list(root, cfg, err, errlen) != 0) rc = -1;
 
     cJSON_Delete(root);
+    if (rc == 0) config_sync_active_model(cfg);
     return rc;
 }
 
@@ -426,8 +537,13 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
             return -1;
         }
     }
-    if (!cfg->tui.enabled && !cfg->mqtt.enabled && !cfg->wechat.enabled && !cfg->wecom.enabled) {
-        set_err(err, errlen, "no channel enabled: enable mqtt/wechat/wecom in config or pass tui for TUI mode");
+    if (!cfg->tui.enabled && !cfg->mqtt.enabled && !cfg->wechat.enabled &&
+        !cfg->wecom.enabled && !cfg->gateway.enabled) {
+        set_err(err, errlen, "no channel enabled: enable mqtt/wechat/wecom/gateway in config or pass tui for TUI mode");
+        return -1;
+    }
+    if (cfg->gateway.enabled && cfg->gateway.listen[0] == '\0') {
+        set_err(err, errlen, "config 'gateway.listen' must not be empty when gateway is enabled");
         return -1;
     }
     if (cfg->mqtt.enabled) {
@@ -535,76 +651,8 @@ static int write_all_fd(int fd, const char *data, size_t len) {
     return 0;
 }
 
-int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
-                                   char *err, size_t errlen) {
-    if (!path || !path[0]) {
-        set_err(err, errlen, "config path is empty");
-        return -1;
-    }
-    if (!token || !token[0] || strlen(token) >= sizeof(((struct wechat_config *)0)->token)) {
-        set_err(err, errlen, "wechat token is empty or too long");
-        return -1;
-    }
-    if (base_url && base_url[0]) {
-        if (strlen(base_url) >= sizeof(((struct wechat_config *)0)->base_url)) {
-            set_err(err, errlen, "wechat base_url is too long");
-            return -1;
-        }
-        if (strncmp(base_url, "http://", 7) != 0 &&
-            strncmp(base_url, "https://", 8) != 0) {
-            set_err(err, errlen, "wechat base_url must start with http:// or https://");
-            return -1;
-        }
-    }
-
-    char read_err[256];
-    read_err[0] = '\0';
-    size_t raw_len = 0;
-    char *raw = read_entire_file(path, &raw_len, read_err, sizeof(read_err));
-    cJSON *root = NULL;
-    if (raw) {
-        root = cJSON_ParseWithLength(raw, raw_len);
-        free(raw);
-        if (!root || !cJSON_IsObject(root)) {
-            cJSON_Delete(root);
-            set_err(err, errlen, "existing config file is not a valid JSON object");
-            return -1;
-        }
-    } else if (read_err[0] != '\0') {
-        set_err(err, errlen, read_err);
-        return -1;
-    } else {
-        root = cJSON_CreateObject();
-        if (!root) {
-            set_err(err, errlen, "out of memory creating config JSON");
-            return -1;
-        }
-    }
-
-    cJSON *wx = cJSON_GetObjectItemCaseSensitive(root, "wechat");
-    if (!wx) {
-        wx = cJSON_CreateObject();
-        if (!wx || !cJSON_AddItemToObject(root, "wechat", wx)) {
-            cJSON_Delete(wx);
-            cJSON_Delete(root);
-            set_err(err, errlen, "out of memory updating wechat config");
-            return -1;
-        }
-    } else if (!cJSON_IsObject(wx)) {
-        cJSON_Delete(root);
-        set_err(err, errlen, "config 'wechat' must be a JSON object");
-        return -1;
-    }
-
-    if (set_json_string(wx, "token", token) != 0 ||
-        (base_url && base_url[0] && set_json_string(wx, "base_url", base_url) != 0)) {
-        cJSON_Delete(root);
-        set_err(err, errlen, "out of memory setting wechat credentials");
-        return -1;
-    }
-
+static int save_json_atomic(const char *path, cJSON *root, char *err, size_t errlen) {
     char *printed = cJSON_Print(root);
-    cJSON_Delete(root);
     if (!printed) {
         set_err(err, errlen, "failed to serialize config JSON");
         return -1;
@@ -641,4 +689,142 @@ int config_save_wechat_credentials(const char *path, const char *token, const ch
         return -1;
     }
     return 0;
+}
+
+static cJSON *load_or_create_config_json(const char *path, char *err, size_t errlen) {
+    char read_err[256];
+    read_err[0] = '\0';
+    size_t raw_len = 0;
+    char *raw = read_entire_file(path, &raw_len, read_err, sizeof(read_err));
+    if (raw) {
+        cJSON *root = cJSON_ParseWithLength(raw, raw_len);
+        free(raw);
+        if (!root || !cJSON_IsObject(root)) {
+            cJSON_Delete(root);
+            set_err(err, errlen, "existing config file is not a valid JSON object");
+            return NULL;
+        }
+        return root;
+    }
+    if (read_err[0] != '\0') {
+        set_err(err, errlen, read_err);
+        return NULL;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        set_err(err, errlen, "out of memory creating config JSON");
+        return NULL;
+    }
+    return root;
+}
+
+int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
+                                   char *err, size_t errlen) {
+    if (!path || !path[0]) {
+        set_err(err, errlen, "config path is empty");
+        return -1;
+    }
+    if (!token || !token[0] || strlen(token) >= sizeof(((struct wechat_config *)0)->token)) {
+        set_err(err, errlen, "wechat token is empty or too long");
+        return -1;
+    }
+    if (base_url && base_url[0]) {
+        if (strlen(base_url) >= sizeof(((struct wechat_config *)0)->base_url)) {
+            set_err(err, errlen, "wechat base_url is too long");
+            return -1;
+        }
+        if (strncmp(base_url, "http://", 7) != 0 &&
+            strncmp(base_url, "https://", 8) != 0) {
+            set_err(err, errlen, "wechat base_url must start with http:// or https://");
+            return -1;
+        }
+    }
+
+    cJSON *root = load_or_create_config_json(path, err, errlen);
+    if (!root) return -1;
+
+    cJSON *wx = cJSON_GetObjectItemCaseSensitive(root, "wechat");
+    if (!wx) {
+        wx = cJSON_CreateObject();
+        if (!wx || !cJSON_AddItemToObject(root, "wechat", wx)) {
+            cJSON_Delete(wx);
+            cJSON_Delete(root);
+            set_err(err, errlen, "out of memory updating wechat config");
+            return -1;
+        }
+    } else if (!cJSON_IsObject(wx)) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "config 'wechat' must be a JSON object");
+        return -1;
+    }
+
+    if (set_json_string(wx, "token", token) != 0 ||
+        (base_url && base_url[0] && set_json_string(wx, "base_url", base_url) != 0)) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory setting wechat credentials");
+        return -1;
+    }
+
+    int rc = save_json_atomic(path, root, err, errlen);
+    cJSON_Delete(root);
+    return rc;
+}
+
+int config_save_models(const char *path, const struct claw_config *cfg, char *err, size_t errlen) {
+    if (!path || !path[0] || !cfg) {
+        set_err(err, errlen, "invalid config save arguments");
+        return -1;
+    }
+    cJSON *root = load_or_create_config_json(path, err, errlen);
+    if (!root) return -1;
+
+    cJSON *arr = cJSON_CreateArray();
+    if (!arr) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory creating model_list");
+        return -1;
+    }
+    for (size_t i = 0; i < cfg->model_count; i++) {
+        const struct model_config *m = &cfg->models[i];
+        cJSON *obj = cJSON_CreateObject();
+        if (!obj) {
+            cJSON_Delete(arr);
+            cJSON_Delete(root);
+            set_err(err, errlen, "out of memory creating model entry");
+            return -1;
+        }
+        cJSON_AddStringToObject(obj, "model_name", m->model_name);
+        cJSON_AddStringToObject(obj, "model", m->model);
+        cJSON_AddStringToObject(obj, "provider", m->provider[0] ? m->provider : "openai");
+        cJSON_AddStringToObject(obj, "api_base", m->api_base);
+        cJSON_AddStringToObject(obj, "api_key", m->api_key);
+        cJSON_AddBoolToObject(obj, "enabled", m->enabled ? 1 : 0);
+        cJSON_AddItemToArray(arr, obj);
+    }
+
+    if (cJSON_GetObjectItemCaseSensitive(root, "model_list")) {
+        if (!cJSON_ReplaceItemInObjectCaseSensitive(root, "model_list", arr)) {
+            cJSON_Delete(arr);
+            cJSON_Delete(root);
+            set_err(err, errlen, "out of memory updating model_list");
+            return -1;
+        }
+    } else if (!cJSON_AddItemToObject(root, "model_list", arr)) {
+        cJSON_Delete(arr);
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory adding model_list");
+        return -1;
+    }
+
+    if (set_json_string(root, "model", cfg->model) != 0 ||
+        set_json_string(root, "api_base", cfg->api_base) != 0 ||
+        set_json_string(root, "api_key", cfg->api_key) != 0) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "out of memory updating active model fields");
+        return -1;
+    }
+
+    int rc = save_json_atomic(path, root, err, errlen);
+    cJSON_Delete(root);
+    return rc;
 }

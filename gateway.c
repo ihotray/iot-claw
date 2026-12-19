@@ -1,0 +1,884 @@
+#include "gateway.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "provider/openai.h"
+#include "secret.h"
+#include "utils/cJSON.h"
+#include "utils/http_client.h"
+
+#define GW_MAX_BODY_BYTES (256 * 1024)
+#define GW_MAX_HDR_BYTES (16 * 1024)
+#define GW_MAX_RECV_BYTES (GW_MAX_BODY_BYTES + GW_MAX_HDR_BYTES)
+#define GW_MAX_INFLIGHT_PINGS 8
+#define GW_PING_TIMEOUT_SEC 15
+#define GW_PING_MAX_RESP_BYTES (64 * 1024)
+#define GW_LOG_DEFAULT_DURATION_SEC 1800
+#define GW_LOG_MAX_DURATION_SEC 86400
+#define GW_LOG_REASON_MAX 256
+
+struct gw_ping_req {
+    struct gateway *gw;
+    struct gw_ping_req *next;
+    struct mg_connection *client_conn;
+    struct mg_connection *http_conn;
+    char *api_key;
+    int close_after;
+};
+
+struct gateway {
+    struct mg_mgr *mgr;
+    struct gateway_hooks hooks;
+    struct mg_connection *listen_conn;
+    struct mg_timer *log_restore_timer;
+    int orig_log_level;
+    struct gw_ping_req *pings;
+    size_t ping_count;
+};
+
+static int const_time_eq(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) return 0;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < alen; i++) {
+        diff |= (unsigned char)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static int is_loopback_conn(const struct mg_connection *c) {
+    if (!c) return 0;
+    if (!c->rem.is_ip6) {
+        return c->rem.addr.ip[0] == 127;
+    }
+    static const unsigned char v4mapped_prefix[12] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+    };
+    if (memcmp(c->rem.addr.ip, v4mapped_prefix, sizeof(v4mapped_prefix)) == 0) {
+        return c->rem.addr.ip[12] == 127;
+    }
+    for (int i = 0; i < 15; i++) {
+        if (c->rem.addr.ip[i] != 0) return 0;
+    }
+    return c->rem.addr.ip[15] == 1;
+}
+
+static int check_bearer_auth(const struct mg_http_message *hm, const char *expected) {
+    if (!hm || !expected || !expected[0]) return 0;
+    struct mg_str *hdr = mg_http_get_header((struct mg_http_message *)hm, "Authorization");
+    if (!hdr || hdr->len <= 7) return 0;
+    if (strncasecmp(hdr->buf, "Bearer ", 7) != 0) return 0;
+    const char *tok = hdr->buf + 7;
+    size_t tlen = hdr->len - 7;
+    while (tlen > 0 && (tok[tlen - 1] == ' ' || tok[tlen - 1] == '\t')) tlen--;
+    return const_time_eq(tok, tlen, expected, strlen(expected));
+}
+
+static void reply_json(struct mg_connection *c, int code, cJSON *obj) {
+    if (!c) return;
+    char *body = obj ? cJSON_PrintUnformatted(obj) : NULL;
+    if (!body) {
+        mg_http_reply(c, 500, "Content-Type: application/json\r\n", "{\"error\":\"out of memory\"}\n");
+        return;
+    }
+    mg_http_reply(c, code, "Content-Type: application/json\r\n", "%s\n", body);
+    free(body);
+}
+
+static void reply_error(struct mg_connection *c, int code, const char *msg) {
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj) {
+        mg_http_reply(c, code, "Content-Type: application/json\r\n", "{\"error\":\"internal error\"}\n");
+        return;
+    }
+    cJSON_AddStringToObject(obj, "error", msg ? msg : "error");
+    reply_json(c, code, obj);
+    cJSON_Delete(obj);
+}
+
+static void mask_api_key(const char *key, char *out, size_t outlen) {
+    if (!out || outlen == 0) return;
+    if (!key || !key[0]) {
+        out[0] = '\0';
+        return;
+    }
+    size_t len = strlen(key);
+    if (len <= 12) {
+        snprintf(out, outlen, "***");
+        return;
+    }
+    snprintf(out, outlen, "%.5s...%s", key, key + len - 4);
+}
+
+static int parse_log_level(const char *s, int *out_level) {
+    if (!s || !out_level) return -1;
+    if (strcmp(s, "error") == 0) {
+        *out_level = MG_LL_ERROR;
+        return 0;
+    }
+    if (strcmp(s, "warn") == 0 || strcmp(s, "info") == 0) {
+        *out_level = MG_LL_INFO;
+        return 0;
+    }
+    if (strcmp(s, "debug") == 0) {
+        *out_level = MG_LL_DEBUG;
+        return 0;
+    }
+    if (strcmp(s, "trace") == 0) {
+        *out_level = MG_LL_VERBOSE;
+        return 0;
+    }
+    return -1;
+}
+
+static void on_log_restore_timer(void *arg) {
+    struct gateway *gw = (struct gateway *)arg;
+    if (!gw) return;
+    gw->log_restore_timer = NULL;
+    mg_log_set(gw->orig_log_level);
+    MG_INFO(("gateway: log level restored to %d", gw->orig_log_level));
+}
+
+static int valid_opt_string(const cJSON *obj, const char *key, size_t max_len,
+                            const char **out_str, char *err, size_t errlen);
+
+static int has_valid_http_url(const char *url) {
+    if (!url) return 0;
+    const char *rest = NULL;
+    if (strncmp(url, "http://", 7) == 0) rest = url + 7;
+    else if (strncmp(url, "https://", 8) == 0) rest = url + 8;
+    else return 0;
+    if (!rest[0] || rest[0] == '/' || rest[0] == '?' || rest[0] == '#' || rest[0] == ':') {
+        return 0;
+    }
+    for (const char *p = rest; *p && *p != '/' && *p != '?' && *p != '#'; p++) {
+        if ((unsigned char)*p <= 0x20 || (unsigned char)*p == 0x7F) return 0;
+    }
+    return 1;
+}
+
+static void handle_log_level_switch(struct gateway *gw, struct mg_connection *c, const cJSON *payload) {
+    if (!cJSON_IsObject(payload)) {
+        reply_error(c, 400, "missing payload");
+        return;
+    }
+    const cJSON *lvl_j = cJSON_GetObjectItemCaseSensitive(payload, "level");
+    if (!cJSON_IsString(lvl_j) || !lvl_j->valuestring) {
+        reply_error(c, 400, "payload.level must be a string");
+        return;
+    }
+    int mg_level = 0;
+    if (parse_log_level(lvl_j->valuestring, &mg_level) != 0) {
+        reply_error(c, 400, "invalid log level (expected trace, debug, info, warn, error)");
+        return;
+    }
+    int duration = GW_LOG_DEFAULT_DURATION_SEC;
+    const cJSON *dur_j = cJSON_GetObjectItemCaseSensitive(payload, "duration_seconds");
+    if (dur_j) {
+        if (!cJSON_IsNumber(dur_j)) {
+            reply_error(c, 400, "payload.duration_seconds must be a number");
+            return;
+        }
+        double dv = cJSON_GetNumberValue(dur_j);
+        if (!(dv >= 0 && dv <= GW_LOG_MAX_DURATION_SEC) || dv != (double)(int)dv) {
+            reply_error(c, 400, "payload.duration_seconds must be an integer in 0..86400");
+            return;
+        }
+        duration = (int)dv;
+    }
+    const char *reason = NULL;
+    char err[256];
+    if (valid_opt_string(payload, "reason", GW_LOG_REASON_MAX, &reason, err, sizeof(err)) != 0) {
+        reply_error(c, 400, err);
+        return;
+    }
+
+    struct mg_timer *new_timer = NULL;
+    if (duration > 0) {
+        new_timer = mg_timer_add(gw->mgr, (uint64_t)duration * 1000ULL,
+                                 MG_TIMER_ONCE, on_log_restore_timer, gw);
+        if (!new_timer) {
+            reply_error(c, 500, "failed to schedule log restore timer");
+            return;
+        }
+    }
+    if (gw->log_restore_timer) {
+        mg_timer_free(&gw->mgr->timers, gw->log_restore_timer);
+        mg_free(gw->log_restore_timer);
+    }
+    gw->log_restore_timer = new_timer;
+    mg_log_set(mg_level);
+    MG_INFO(("gateway: log level switched to %s (mg=%d, duration=%ds, reason=%s)",
+             lvl_j->valuestring, mg_level, duration, reason ? reason : ""));
+
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", "switched");
+    cJSON_AddStringToObject(res, "to", lvl_j->valuestring);
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static struct model_config *find_model_entry(struct claw_config *cfg, const char *name) {
+    if (!cfg || cfg->model_count == 0) return NULL;
+    if (!name || !name[0]) {
+        return &cfg->models[config_active_model_index(cfg)];
+    }
+    for (size_t i = 0; i < cfg->model_count; i++) {
+        if (strcmp(cfg->models[i].model_name, name) == 0 ||
+            strcmp(cfg->models[i].model, name) == 0) {
+            return &cfg->models[i];
+        }
+    }
+    return NULL;
+}
+
+static int valid_opt_string(const cJSON *obj, const char *key, size_t max_len,
+                            const char **out_str, char *err, size_t errlen) {
+    *out_str = NULL;
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+    if (!item) return 0;
+    if (!cJSON_IsString(item) || !item->valuestring) {
+        snprintf(err, errlen, "payload.%s must be a string", key);
+        return -1;
+    }
+    if (strlen(item->valuestring) >= max_len) {
+        snprintf(err, errlen, "payload.%s is too long", key);
+        return -1;
+    }
+    for (const char *p = item->valuestring; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch == 0x7F) {
+            snprintf(err, errlen, "payload.%s contains invalid control characters", key);
+            return -1;
+        }
+    }
+    *out_str = item->valuestring;
+    return 0;
+}
+
+static void handle_model_config(struct gateway *gw, struct mg_connection *c, const cJSON *payload) {
+    struct claw_config *cfg = gw->hooks.cfg;
+    if (!cfg || !cJSON_IsObject(payload)) {
+        reply_error(c, 400, "missing payload");
+        return;
+    }
+
+    const char *model_name = NULL;
+    const char *api_key = NULL;
+    const char *api_base = NULL;
+    const char *model = NULL;
+    const char *provider = NULL;
+    char err[256];
+    if (valid_opt_string(payload, "model_name", sizeof(cfg->models[0].model_name), &model_name, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "api_key", sizeof(cfg->models[0].api_key), &api_key, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "api_base", sizeof(cfg->models[0].api_base), &api_base, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "model", sizeof(cfg->models[0].model), &model, err, sizeof(err)) != 0 ||
+        valid_opt_string(payload, "provider", sizeof(cfg->models[0].provider), &provider, err, sizeof(err)) != 0) {
+        reply_error(c, 400, err);
+        return;
+    }
+    if (api_base && api_base[0] && !has_valid_http_url(api_base)) {
+        reply_error(c, 400, "payload.api_base must be a valid http:// or https:// URL");
+        return;
+    }
+    if (provider && provider[0] && strcmp(provider, "openai") != 0) {
+        reply_error(c, 400, "unsupported payload.provider (expected openai)");
+        return;
+    }
+    const cJSON *enabled_j = cJSON_GetObjectItemCaseSensitive(payload, "enabled");
+    if (enabled_j && !cJSON_IsBool(enabled_j)) {
+        reply_error(c, 400, "payload.enabled must be a boolean");
+        return;
+    }
+
+    struct claw_config backup = *cfg;
+    if (cfg->model_count == 0) config_sync_active_model(cfg);
+
+    struct model_config *target = NULL;
+    if (!model_name || !model_name[0]) {
+        target = &cfg->models[0];
+    } else {
+        target = find_model_entry(cfg, model_name);
+        if (!target) {
+            if (cfg->model_count >= CLAW_MAX_MODELS) {
+                *cfg = backup;
+                reply_error(c, 400, "model_list is full");
+                return;
+            }
+            target = &cfg->models[cfg->model_count++];
+            memset(target, 0, sizeof(*target));
+            snprintf(target->model_name, sizeof(target->model_name), "%s", model_name);
+            snprintf(target->model, sizeof(target->model), "%s", model_name);
+            snprintf(target->provider, sizeof(target->provider), "%s", "openai");
+            snprintf(target->api_base, sizeof(target->api_base), "%s", cfg->api_base);
+            target->enabled = 1;
+        }
+    }
+
+    if (model && model[0]) snprintf(target->model, sizeof(target->model), "%s", model);
+    if (provider && provider[0]) snprintf(target->provider, sizeof(target->provider), "%s", provider);
+    if (api_base && api_base[0]) snprintf(target->api_base, sizeof(target->api_base), "%s", api_base);
+    if (api_key) snprintf(target->api_key, sizeof(target->api_key), "%s", api_key);
+    if (enabled_j) target->enabled = cJSON_IsTrue(enabled_j) ? 1 : 0;
+
+    config_sync_active_model(cfg);
+
+    if (gw->hooks.on_model_updated &&
+        gw->hooks.on_model_updated(gw->hooks.ud, err, sizeof(err)) != 0) {
+        *cfg = backup;
+        reply_error(c, 500, err[0] ? err : "failed to apply model config");
+        return;
+    }
+    if (gw->hooks.config_path && gw->hooks.config_path[0]) {
+        if (config_save_models(gw->hooks.config_path, cfg, err, sizeof(err)) != 0) {
+            char ignore_err[64];
+            *cfg = backup;
+            if (gw->hooks.on_model_updated) {
+                (void)gw->hooks.on_model_updated(gw->hooks.ud, ignore_err, sizeof(ignore_err));
+            }
+            reply_error(c, 500, err);
+            return;
+        }
+    }
+
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", "updated");
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static void handle_model_status(struct gateway *gw, struct mg_connection *c, const cJSON *payload) {
+    struct claw_config *cfg = gw->hooks.cfg;
+    if (!cfg) {
+        reply_error(c, 500, "missing config");
+        return;
+    }
+    if (cfg->model_count == 0) config_sync_active_model(cfg);
+
+    const char *req_name = NULL;
+    if (payload && !cJSON_IsNull(payload)) {
+        if (!cJSON_IsObject(payload)) {
+            reply_error(c, 400, "payload must be an object");
+            return;
+        }
+        const cJSON *mn = cJSON_GetObjectItemCaseSensitive(payload, "model_name");
+        if (mn) {
+            if (!cJSON_IsString(mn) || !mn->valuestring) {
+                reply_error(c, 400, "payload.model_name must be a string");
+                return;
+            }
+            req_name = mn->valuestring;
+        }
+    }
+
+    struct model_config *m = find_model_entry(cfg, req_name);
+    if (!m) {
+        reply_error(c, 404, "model not found");
+        return;
+    }
+
+    char masked[64];
+    mask_api_key(m->api_key, masked, sizeof(masked));
+
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "model_name", m->model_name);
+    cJSON_AddStringToObject(res, "model", m->model);
+    cJSON_AddStringToObject(res, "provider", m->provider[0] ? m->provider : "openai");
+    cJSON_AddStringToObject(res, "api_base", m->api_base);
+    cJSON_AddBoolToObject(res, "enabled", m->enabled ? 1 : 0);
+    cJSON_AddStringToObject(res, "api_key", masked);
+    cJSON_AddBoolToObject(res, "has_api_key", m->api_key[0] != '\0' ? 1 : 0);
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static void unlink_ping(struct gateway *gw, struct gw_ping_req *ping) {
+    if (!gw || !ping) return;
+    struct gw_ping_req **pp = &gw->pings;
+    while (*pp) {
+        if (*pp == ping) {
+            *pp = ping->next;
+            if (gw->ping_count > 0) gw->ping_count--;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static void on_ping_done(void *userdata, const struct http_response *resp) {
+    struct gw_ping_req *ping = (struct gw_ping_req *)userdata;
+    if (!ping) return;
+    ping->http_conn = NULL;
+    unlink_ping(ping->gw, ping);
+
+    if (ping->client_conn && !ping->client_conn->is_closing && !ping->client_conn->is_draining) {
+        cJSON *res = cJSON_CreateObject();
+        if (!res) {
+            reply_error(ping->client_conn, 500, "out of memory");
+        } else if (resp && !resp->error && resp->status >= 200 && resp->status < 300) {
+            cJSON_AddStringToObject(res, "status", "ok");
+            reply_json(ping->client_conn, 200, res);
+        } else {
+            char raw_err[256];
+            if (!resp) {
+                snprintf(raw_err, sizeof(raw_err), "http request failed");
+            } else if (resp->error) {
+                snprintf(raw_err, sizeof(raw_err), "%s", resp->error);
+            } else {
+                snprintf(raw_err, sizeof(raw_err), "HTTP %d", resp->status);
+            }
+            char *safe = secret_redact_dup(ping->api_key, raw_err);
+            cJSON_AddStringToObject(res, "status", "failed");
+            cJSON_AddStringToObject(res, "error", safe ? safe : raw_err);
+            free(safe);
+            reply_json(ping->client_conn, 200, res);
+        }
+        cJSON_Delete(res);
+        if (ping->close_after) {
+            ping->client_conn->is_draining = 1;
+        }
+    }
+
+    free(ping->api_key);
+    free(ping);
+}
+
+static void handle_model_ping(struct gateway *gw, struct mg_connection *c,
+                              const struct mg_http_message *hm, const cJSON *payload) {
+    struct claw_config *cfg = gw->hooks.cfg;
+    if (!cfg) {
+        reply_error(c, 500, "missing config");
+        return;
+    }
+    if (gw->ping_count >= GW_MAX_INFLIGHT_PINGS) {
+        reply_error(c, 429, "too many concurrent model_ping requests");
+        return;
+    }
+    const char *api_key = cfg->api_key;
+    const char *api_base = cfg->api_base;
+    const char *model = cfg->model;
+    char err[256];
+
+    if (payload && !cJSON_IsNull(payload)) {
+        if (!cJSON_IsObject(payload)) {
+            reply_error(c, 400, "payload must be an object");
+            return;
+        }
+        const char *p_key = NULL;
+        const char *p_base = NULL;
+        const char *p_model = NULL;
+        const char *p_prov = NULL;
+        if (valid_opt_string(payload, "api_key", sizeof(cfg->api_key), &p_key, err, sizeof(err)) != 0 ||
+            valid_opt_string(payload, "api_base", sizeof(cfg->api_base), &p_base, err, sizeof(err)) != 0 ||
+            valid_opt_string(payload, "model", sizeof(cfg->model), &p_model, err, sizeof(err)) != 0 ||
+            valid_opt_string(payload, "provider", sizeof(cfg->models[0].provider), &p_prov, err, sizeof(err)) != 0) {
+            reply_error(c, 400, err);
+            return;
+        }
+        if (p_prov && p_prov[0] && strcmp(p_prov, "openai") != 0) {
+            reply_error(c, 400, "unsupported payload.provider (expected openai)");
+            return;
+        }
+        if (p_key) api_key = p_key;
+        if (p_base && p_base[0]) api_base = p_base;
+        if (p_model && p_model[0]) model = p_model;
+    }
+
+    if (!has_valid_http_url(api_base)) {
+        reply_error(c, 400, "api_base must be a valid http:// or https:// URL");
+        return;
+    }
+    if (!model || !model[0]) {
+        reply_error(c, 400, "model must not be empty");
+        return;
+    }
+
+    char *url = openai_chat_url(api_base);
+    if (!url) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+
+    cJSON *req = cJSON_CreateObject();
+    cJSON *msgs = req ? cJSON_AddArrayToObject(req, "messages") : NULL;
+    cJSON *m0 = msgs ? cJSON_CreateObject() : NULL;
+    if (!req || !msgs || !m0) {
+        cJSON_Delete(req);
+        free(url);
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(req, "model", model);
+    cJSON_AddStringToObject(m0, "role", "user");
+    cJSON_AddStringToObject(m0, "content", "ping");
+    cJSON_AddItemToArray(msgs, m0);
+    cJSON_AddNumberToObject(req, "max_tokens", 1);
+    char *body = cJSON_PrintUnformatted(req);
+    cJSON_Delete(req);
+    if (!body) {
+        free(url);
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+
+    size_t hlen = 160 + strlen(api_key ? api_key : "");
+    char *headers = (char *)malloc(hlen);
+    struct gw_ping_req *ping = (struct gw_ping_req *)calloc(1, sizeof(*ping));
+    if (!headers || !ping) {
+        free(headers);
+        free(ping);
+        free(body);
+        free(url);
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    if (api_key && api_key[0]) {
+        snprintf(headers, hlen,
+                 "Content-Type: application/json\r\n"
+                 "Authorization: Bearer %s\r\n",
+                 api_key);
+    } else {
+        snprintf(headers, hlen, "Content-Type: application/json\r\n");
+    }
+
+    ping->gw = gw;
+    ping->client_conn = c;
+    struct mg_str *cc = mg_http_get_header((struct mg_http_message *)hm, "Connection");
+    ping->close_after = (cc != NULL && mg_strcasecmp(*cc, mg_str("close")) == 0);
+    ping->api_key = strdup(api_key ? api_key : "");
+    if (!ping->api_key) {
+        free(headers);
+        free(ping);
+        free(body);
+        free(url);
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+
+    struct http_request hreq;
+    memset(&hreq, 0, sizeof(hreq));
+    hreq.method = "POST";
+    hreq.url = url;
+    hreq.headers = headers;
+    hreq.body = body;
+    hreq.body_len = strlen(body);
+    hreq.timeout_sec = GW_PING_TIMEOUT_SEC;
+    hreq.max_response_bytes = GW_PING_MAX_RESP_BYTES;
+
+    ping->next = gw->pings;
+    gw->pings = ping;
+    gw->ping_count++;
+    int rc = http_request_async_conn(gw->mgr, &hreq, on_ping_done, ping, &ping->http_conn);
+    free(headers);
+    free(body);
+    free(url);
+    if (rc != 0) {
+        unlink_ping(gw, ping);
+        free(ping->api_key);
+        free(ping);
+        cJSON *res = cJSON_CreateObject();
+        if (res) {
+            cJSON_AddStringToObject(res, "status", "failed");
+            cJSON_AddStringToObject(res, "error", "failed to start HTTP request");
+            reply_json(c, 200, res);
+            cJSON_Delete(res);
+        } else {
+            reply_error(c, 500, "out of memory");
+        }
+    }
+}
+
+static void handle_health(struct mg_connection *c) {
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", "ok");
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static void handle_ready(struct gateway *gw, struct mg_connection *c) {
+    struct gateway_channel_status statuses[16];
+    size_t n = 0;
+    if (gw->hooks.list_channels) {
+        n = gw->hooks.list_channels(gw->hooks.ud, statuses, 16);
+    }
+    int channels_ok = (n > 0);
+    for (size_t i = 0; i < n; i++) {
+        if (!statuses[i].running) channels_ok = 0;
+    }
+    int model_ok = config_has_enabled_model(gw->hooks.cfg);
+    int ready = (channels_ok && model_ok);
+
+    cJSON *res = cJSON_CreateObject();
+    cJSON *checks = res ? cJSON_AddObjectToObject(res, "checks") : NULL;
+    cJSON *chs = checks ? cJSON_AddObjectToObject(checks, "channels") : NULL;
+    if (!res || !checks || !chs) {
+        cJSON_Delete(res);
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", ready ? "ready" : "not ready");
+    for (size_t i = 0; i < n; i++) {
+        if (statuses[i].name) {
+            cJSON_AddBoolToObject(chs, statuses[i].name, statuses[i].running ? 1 : 0);
+        }
+    }
+    cJSON_AddBoolToObject(checks, "model", model_ok ? 1 : 0);
+    reply_json(c, ready ? 200 : 503, res);
+    cJSON_Delete(res);
+}
+
+static void handle_reload(struct gateway *gw, struct mg_connection *c, const struct mg_http_message *hm) {
+    const char *tok = gw->hooks.cfg ? gw->hooks.cfg->gateway.auth_token : "";
+    if (tok[0] == '\0' || !check_bearer_auth(hm, tok)) {
+        reply_error(c, 401, "unauthorized");
+        return;
+    }
+
+    char err[256];
+    err[0] = '\0';
+    if (gw->hooks.on_reload && gw->hooks.on_reload(gw->hooks.ud, err, sizeof(err)) != 0) {
+        reply_error(c, 500, err[0] ? err : "reload failed");
+        return;
+    }
+    cJSON *res = cJSON_CreateObject();
+    if (!res) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    cJSON_AddStringToObject(res, "status", "reloaded");
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static void handle_command(struct gateway *gw, struct mg_connection *c, const struct mg_http_message *hm) {
+    if (!is_loopback_conn(c)) {
+        const char *tok = gw->hooks.cfg ? gw->hooks.cfg->gateway.auth_token : "";
+        if (!check_bearer_auth(hm, tok)) {
+            reply_error(c, 401, "unauthorized");
+            return;
+        }
+    }
+    if (hm->body.len == 0 || hm->body.len > GW_MAX_BODY_BYTES) {
+        reply_error(c, 400, "invalid request body size");
+        return;
+    }
+
+    cJSON *root = cJSON_ParseWithLength(hm->body.buf, hm->body.len);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        reply_error(c, 400, "invalid JSON body");
+        return;
+    }
+    const cJSON *act_j = cJSON_GetObjectItemCaseSensitive(root, "action");
+    if (!cJSON_IsString(act_j) || !act_j->valuestring) {
+        cJSON_Delete(root);
+        reply_error(c, 400, "missing string 'action'");
+        return;
+    }
+    const char *action = act_j->valuestring;
+    const cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
+
+    if (strcmp(action, "log_level_switch") == 0) {
+        handle_log_level_switch(gw, c, payload);
+    } else if (strcmp(action, "model_config") == 0) {
+        handle_model_config(gw, c, payload);
+    } else if (strcmp(action, "model_status") == 0) {
+        handle_model_status(gw, c, payload);
+    } else if (strcmp(action, "model_ping") == 0) {
+        handle_model_ping(gw, c, hm, payload);
+    } else {
+        reply_error(c, 400, "unknown action");
+    }
+
+    cJSON_Delete(root);
+}
+
+static int str_eq(struct mg_str s, const char *lit) {
+    size_t n = strlen(lit);
+    return s.len == n && memcmp(s.buf, lit, n) == 0;
+}
+
+static int parse_content_length_strict(const struct mg_str *s, size_t *out) {
+    if (!s || s->len == 0) return -1;
+    size_t val = 0;
+    for (size_t i = 0; i < s->len; i++) {
+        unsigned char ch = (unsigned char)s->buf[i];
+        if (ch < '0' || ch > '9') return -1;
+        size_t digit = (size_t)(ch - '0');
+        if (val > (SIZE_MAX - digit) / 10) return -2;
+        val = val * 10 + digit;
+    }
+    *out = val;
+    return 0;
+}
+
+static void abort_pings_for_conn(struct gateway *gw, struct mg_connection *c) {
+    if (!gw || !c) return;
+    struct gw_ping_req **pp = &gw->pings;
+    while (*pp) {
+        struct gw_ping_req *p = *pp;
+        if (p->client_conn == c) {
+            *pp = p->next;
+            if (gw->ping_count > 0) gw->ping_count--;
+            p->client_conn = NULL;
+            if (p->http_conn) {
+                http_client_abort(p->http_conn);
+                p->http_conn = NULL;
+            }
+            free(p->api_key);
+            free(p);
+        } else {
+            pp = &p->next;
+        }
+    }
+}
+
+static void gw_ev_cb(struct mg_connection *c, int ev, void *ev_data) {
+    struct gateway *gw = (struct gateway *)c->fn_data;
+    if (!gw) return;
+
+    if (ev == MG_EV_CLOSE) {
+        if (c == gw->listen_conn) {
+            gw->listen_conn = NULL;
+            return;
+        }
+        abort_pings_for_conn(gw, c);
+        return;
+    }
+
+    if (ev == MG_EV_READ) {
+        if (c != gw->listen_conn && !c->is_draining && c->recv.len > GW_MAX_RECV_BYTES) {
+            abort_pings_for_conn(gw, c);
+            reply_error(c, 413, "request body too large");
+            c->pfn = NULL;
+            c->is_draining = 1;
+            c->recv.len = 0;
+        }
+        return;
+    }
+
+    if (ev == MG_EV_HTTP_HDRS) {
+        struct mg_http_message *hm = (struct mg_http_message *)ev_data;
+        struct mg_str *hcl = mg_http_get_header(hm, "Content-Length");
+        if (hcl) {
+            size_t cl = 0;
+            int rc = parse_content_length_strict(hcl, &cl);
+            if (rc == -1) {
+                reply_error(c, 400, "invalid Content-Length");
+                c->is_draining = 1;
+                c->recv.len = 0;
+                return;
+            }
+            if (rc == -2 || cl > GW_MAX_BODY_BYTES) {
+                reply_error(c, 413, "request body too large");
+                c->is_draining = 1;
+                c->recv.len = 0;
+                return;
+            }
+        }
+        return;
+    }
+
+    if (ev != MG_EV_HTTP_MSG) return;
+    struct mg_http_message *hm = (struct mg_http_message *)ev_data;
+
+    if (str_eq(hm->uri, "/health")) {
+        if (!str_eq(hm->method, "GET")) {
+            reply_error(c, 405, "method not allowed");
+            return;
+        }
+        handle_health(c);
+    } else if (str_eq(hm->uri, "/ready")) {
+        if (!str_eq(hm->method, "GET")) {
+            reply_error(c, 405, "method not allowed");
+            return;
+        }
+        handle_ready(gw, c);
+    } else if (str_eq(hm->uri, "/reload")) {
+        if (!str_eq(hm->method, "POST")) {
+            reply_error(c, 405, "method not allowed");
+            return;
+        }
+        handle_reload(gw, c, hm);
+    } else if (str_eq(hm->uri, "/api/hermit/command")) {
+        if (!str_eq(hm->method, "POST")) {
+            reply_error(c, 405, "method not allowed");
+            return;
+        }
+        handle_command(gw, c, hm);
+    } else {
+        reply_error(c, 404, "not found");
+    }
+}
+
+struct gateway *gateway_create(struct mg_mgr *mgr, const struct gateway_hooks *hooks) {
+    if (!mgr || !hooks || !hooks->cfg) return NULL;
+    struct gateway *gw = (struct gateway *)calloc(1, sizeof(*gw));
+    if (!gw) return NULL;
+    gw->mgr = mgr;
+    gw->hooks = *hooks;
+    gw->orig_log_level = hooks->orig_log_level;
+
+    char url[160];
+    const char *listen = hooks->cfg->gateway.listen[0] ? hooks->cfg->gateway.listen : "127.0.0.1:19980";
+    if (strncmp(listen, "http://", 7) == 0) {
+        snprintf(url, sizeof(url), "%s", listen);
+    } else {
+        snprintf(url, sizeof(url), "http://%s", listen);
+    }
+    gw->listen_conn = mg_http_listen(mgr, url, gw_ev_cb, gw);
+    if (!gw->listen_conn) {
+        MG_ERROR(("gateway: failed to listen on %s", url));
+        free(gw);
+        return NULL;
+    }
+    MG_INFO(("gateway: listening on %s", url));
+    return gw;
+}
+
+void gateway_destroy(struct gateway *gw) {
+    if (!gw) return;
+    if (gw->log_restore_timer && gw->mgr) {
+        mg_timer_free(&gw->mgr->timers, gw->log_restore_timer);
+        mg_free(gw->log_restore_timer);
+        gw->log_restore_timer = NULL;
+    }
+    while (gw->pings) {
+        struct gw_ping_req *p = gw->pings;
+        gw->pings = p->next;
+        if (p->http_conn) {
+            http_client_abort(p->http_conn);
+            p->http_conn = NULL;
+        }
+        free(p->api_key);
+        free(p);
+    }
+    gw->ping_count = 0;
+    if (gw->mgr) {
+        for (struct mg_connection *c = gw->mgr->conns; c; c = c->next) {
+            if (c->fn_data == gw) {
+                c->fn_data = NULL;
+                c->is_closing = 1;
+            }
+        }
+    }
+    gw->listen_conn = NULL;
+    free(gw);
+}

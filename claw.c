@@ -17,6 +17,7 @@
 #include "extension/skills.h"
 #include "extension/tool_worker.h"
 #include "extension/tools.h"
+#include "gateway.h"
 #include "provider/openai.h"
 #include "provider/provider.h"
 #include "secret.h"
@@ -40,6 +41,10 @@ struct claw_channel_slot {
 
 struct claw_private {
     struct claw_config cfg;
+    char config_path[512];
+    char env_api_key[512];
+    char env_gw_token[256];
+    int init_log_level;
     struct mg_mgr mgr;
     struct http_dns_state dns;
     int mgr_inited;
@@ -50,6 +55,7 @@ struct claw_private {
     struct tool_executor *executor;
     struct provider *provider;
     struct agent_core *agent_core;
+    struct gateway *gateway;
     struct claw_channel_slot channels[CLAW_MAX_CHANNELS];
     size_t channel_count;
     int stop;
@@ -119,8 +125,101 @@ static void on_cron_tick(void *arg) {
     }
 }
 
+static size_t gw_list_channels(void *ud, struct gateway_channel_status *out, size_t max_out) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p || !out) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < p->channel_count && n < max_out; i++) {
+        struct channel *ch = p->channels[i].channel;
+        if (!ch || !ch->ops || !ch->ops->name) continue;
+        out[n].name = ch->ops->name;
+        out[n].running = channel_is_running(ch);
+        n++;
+    }
+    return n;
+}
+
+static int gw_on_model_updated(void *ud, char *err, size_t errlen) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p || !p->provider) {
+        if (err && errlen > 0) snprintf(err, errlen, "provider not initialized");
+        return -1;
+    }
+    if (provider_openai_update(p->provider, &p->cfg) != 0) {
+        if (err && errlen > 0) snprintf(err, errlen, "failed to update provider");
+        return -1;
+    }
+    return 0;
+}
+
+static int gw_on_reload(void *ud, char *err, size_t errlen) {
+    struct claw_private *p = (struct claw_private *)ud;
+    if (!p) return -1;
+    struct claw_config next_cfg;
+    config_defaults(&next_cfg);
+    if (config_load_file(&next_cfg, p->config_path, err, errlen) != 0) {
+        return -1;
+    }
+    /* Keep runtime-immutable fields in sync with live listener, channels, and tool contexts. */
+    next_cfg.tui = p->cfg.tui;
+    next_cfg.mqtt = p->cfg.mqtt;
+    next_cfg.wechat = p->cfg.wechat;
+    next_cfg.wecom = p->cfg.wecom;
+    next_cfg.shell = p->cfg.shell;
+    next_cfg.gateway.enabled = p->cfg.gateway.enabled;
+    snprintf(next_cfg.gateway.listen, sizeof(next_cfg.gateway.listen), "%s", p->cfg.gateway.listen);
+    snprintf(next_cfg.workspace, sizeof(next_cfg.workspace), "%s", p->cfg.workspace);
+    snprintf(next_cfg.sessions_dir, sizeof(next_cfg.sessions_dir), "%s", p->cfg.sessions_dir);
+    if (next_cfg.api_key[0] == '\0' && p->env_api_key[0] != '\0') {
+        snprintf(next_cfg.api_key, sizeof(next_cfg.api_key), "%s", p->env_api_key);
+        int filled = 0;
+        for (size_t i = 0; i < next_cfg.model_count; i++) {
+            if (next_cfg.models[i].enabled && next_cfg.models[i].api_key[0] == '\0') {
+                snprintf(next_cfg.models[i].api_key, sizeof(next_cfg.models[i].api_key), "%s",
+                         p->env_api_key);
+                filled = 1;
+                break;
+            }
+        }
+        if (!filled && next_cfg.model_count > 0 && next_cfg.models[0].api_key[0] == '\0') {
+            snprintf(next_cfg.models[0].api_key, sizeof(next_cfg.models[0].api_key), "%s",
+                     p->env_api_key);
+        }
+    }
+    if (next_cfg.gateway.auth_token[0] == '\0' && p->env_gw_token[0] != '\0') {
+        snprintf(next_cfg.gateway.auth_token, sizeof(next_cfg.gateway.auth_token), "%s",
+                 p->env_gw_token);
+    }
+    config_sync_active_model(&next_cfg);
+    if (config_validate(&next_cfg, err, errlen) != 0) {
+        return -1;
+    }
+    struct skills *new_skills = skills_load(p->cfg.workspace);
+    if (!new_skills) {
+        if (err && errlen > 0) snprintf(err, errlen, "failed to reload skills");
+        return -1;
+    }
+    if (provider_openai_update(p->provider, &next_cfg) != 0) {
+        skills_destroy(new_skills);
+        if (err && errlen > 0) snprintf(err, errlen, "failed to update provider");
+        return -1;
+    }
+    p->cfg = next_cfg;
+    struct skills *old_skills = p->skills;
+    p->skills = new_skills;
+    agent_core_set_skills(p->agent_core, p->skills);
+    skills_destroy(old_skills);
+    MG_INFO(("gateway: reloaded config and skills (model=%s skills=%zu)",
+             p->cfg.model, skills_count(p->skills)));
+    return 0;
+}
+
 static void claw_cleanup(struct claw_private *p) {
     if (!p) return;
+    if (p->gateway) {
+        gateway_destroy(p->gateway);
+        p->gateway = NULL;
+    }
     if (p->cron_timer && p->mgr_inited) {
         mg_timer_free(&p->mgr.timers, p->cron_timer);
         mg_free(p->cron_timer);
@@ -164,6 +263,8 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
     struct claw_private *p = (struct claw_private *)calloc(1, sizeof(*p));
     if (!p) return -1;
     config_defaults(&p->cfg);
+    snprintf(p->config_path, sizeof(p->config_path), "%s", config_path);
+    p->init_log_level = o->debug_level;
 
     char err[512];
     if (config_load_file(&p->cfg, config_path, err, sizeof(err)) != 0) {
@@ -182,6 +283,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         p->cfg.mqtt.enabled = 0;
         p->cfg.wechat.enabled = 0;
         p->cfg.wecom.enabled = 0;
+        p->cfg.gateway.enabled = 0;
     } else {
         p->cfg.tui.enabled = 0;
     }
@@ -210,10 +312,21 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
     if (shell_cwd_auto) {
         snprintf(p->cfg.shell.cwd, sizeof(p->cfg.shell.cwd), "%s", p->cfg.workspace);
     }
+    const char *env_key = getenv("IOT_CLAW_API_KEY");
+    const char *env_gw = getenv("IOT_CLAW_GATEWAY_TOKEN");
+    int has_env_key = (env_key && env_key[0] != '\0');
+    int has_env_gw = (env_gw && env_gw[0] != '\0');
     if (secret_resolve_all(&p->cfg, err, sizeof(err)) != 0) {
         fprintf(stderr, "iot-claw: error: %s\n", err);
         goto fail;
     }
+    if (has_env_key) {
+        snprintf(p->env_api_key, sizeof(p->env_api_key), "%s", p->cfg.api_key);
+    }
+    if (has_env_gw && p->cfg.gateway.enabled) {
+        snprintf(p->env_gw_token, sizeof(p->env_gw_token), "%s", p->cfg.gateway.auth_token);
+    }
+    config_sync_active_model(&p->cfg);
     secret_scrub_env(&p->cfg);
     if (p->cfg.shell.enabled) {
         fprintf(stderr, "iot-claw: warning: shell tool enabled; model can execute commands "
@@ -299,6 +412,22 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
     }
     if (p->cron) {
         p->cron_timer = mg_timer_add(&p->mgr, 1000, MG_TIMER_REPEAT, on_cron_tick, p);
+    }
+    if (p->cfg.gateway.enabled) {
+        struct gateway_hooks gw_hooks;
+        memset(&gw_hooks, 0, sizeof(gw_hooks));
+        gw_hooks.ud = p;
+        gw_hooks.cfg = &p->cfg;
+        gw_hooks.config_path = p->config_path;
+        gw_hooks.orig_log_level = p->init_log_level;
+        gw_hooks.list_channels = gw_list_channels;
+        gw_hooks.on_model_updated = gw_on_model_updated;
+        gw_hooks.on_reload = gw_on_reload;
+        p->gateway = gateway_create(&p->mgr, &gw_hooks);
+        if (!p->gateway) {
+            fprintf(stderr, "iot-claw: error: cannot start gateway on %s\n", p->cfg.gateway.listen);
+            goto fail;
+        }
     }
 
     fprintf(stderr, "iot-claw: model=%s workspace=%s channels=%zu skills=%zu tools=%zu\n",

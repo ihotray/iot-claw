@@ -1,0 +1,29 @@
+#ifndef CLAW_GATEWAY_H
+#define CLAW_GATEWAY_H
+
+#include <stddef.h>
+
+#include "config.h"
+#include "utils/mongoose.h"
+
+struct gateway;
+
+struct gateway_channel_status {
+    const char *name;
+    int running;
+};
+
+struct gateway_hooks {
+    void *ud;
+    struct claw_config *cfg;
+    const char *config_path;
+    int orig_log_level;
+    size_t (*list_channels)(void *ud, struct gateway_channel_status *out, size_t max_out);
+    int (*on_model_updated)(void *ud, char *err, size_t errlen);
+    int (*on_reload)(void *ud, char *err, size_t errlen);
+};
+
+struct gateway *gateway_create(struct mg_mgr *mgr, const struct gateway_hooks *hooks);
+void gateway_destroy(struct gateway *gw);
+
+#endif

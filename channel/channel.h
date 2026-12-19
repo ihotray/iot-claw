@@ -25,6 +25,7 @@ struct channel_ops {
     void (*prompt)(struct channel *ch);
     void (*bind_turn)(struct channel *ch);
     void (*unbind_turn)(struct channel *ch);
+    int (*is_running)(const struct channel *ch);
 };
 
 struct channel {
@@ -48,5 +49,6 @@ void channel_set_inbound(struct channel *ch, const char *peer);
 void channel_clear_inbound(struct channel *ch);
 void channel_bind_turn(struct channel *ch);
 void channel_unbind_turn(struct channel *ch);
+int channel_is_running(const struct channel *ch);
 
 #endif

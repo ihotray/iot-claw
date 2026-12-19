@@ -331,6 +331,11 @@ static void mqtt_bind_turn(struct channel *ch) {
     }
 }
 
+static int mqtt_is_running(const struct channel *ch) {
+    const struct mqtt_channel *m = (const struct mqtt_channel *)ch->ctx;
+    return m && m->connected && !m->stopped;
+}
+
 static const struct channel_ops s_mqtt_ops = {
     .name = "mqtt",
     .start = mqtt_start,
@@ -339,6 +344,7 @@ static const struct channel_ops s_mqtt_ops = {
     .send = mqtt_send,
     .prompt = NULL,
     .bind_turn = mqtt_bind_turn,
+    .is_running = mqtt_is_running,
 };
 
 struct channel *channel_create_mqtt(struct mg_mgr *mgr, const struct claw_config *cfg) {

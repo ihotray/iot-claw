@@ -52,6 +52,7 @@ struct agent_core {
     agent_exit_fn request_exit;
     void *exit_ud;
     char *system_prompt;
+    int prompt_dirty;
     struct prompt_file_stamp prompt_stamps[PROMPT_FILE_COUNT];
 };
 
@@ -498,8 +499,14 @@ static int start_request(struct agent_session *s) {
         session_fail(s, "out of memory");
         return -1;
     }
-    if (s->tool_rounds == 0) {
+    if (s->tool_rounds == 0 || !s->core->system_prompt) {
         (void)refresh_system_prompt(s->core);
+    }
+    if (!s->core->system_prompt) {
+        cJSON_Delete(sys);
+        cJSON_Delete(messages);
+        session_fail(s, "out of memory");
+        return -1;
     }
     cJSON_AddStringToObject(sys, "role", "system");
     cJSON_AddStringToObject(sys, "content", s->core->system_prompt);
@@ -1050,7 +1057,7 @@ static int refresh_system_prompt(struct agent_core *core) {
     if (!core || !core->cfg) return -1;
     struct prompt_file_stamp stamps[PROMPT_FILE_COUNT];
     collect_prompt_stamps(core->cfg->workspace, stamps);
-    if (core->system_prompt &&
+    if (!core->prompt_dirty && core->system_prompt &&
         prompt_stamps_equal(stamps, core->prompt_stamps)) {
         return 0;
     }
@@ -1091,6 +1098,7 @@ static int refresh_system_prompt(struct agent_core *core) {
     }
     free(core->system_prompt);
     core->system_prompt = buf;
+    core->prompt_dirty = 0;
     memcpy(core->prompt_stamps, stamps, sizeof(stamps));
     return 0;
 }
@@ -1113,6 +1121,13 @@ struct agent_core *agent_core_create(const struct agent_deps *deps) {
         return NULL;
     }
     return core;
+}
+
+void agent_core_set_skills(struct agent_core *core, const struct skills *skills) {
+    if (!core) return;
+    core->skills = skills;
+    core->prompt_dirty = 1;
+    (void)refresh_system_prompt(core);
 }
 
 void agent_core_destroy(struct agent_core *core) {

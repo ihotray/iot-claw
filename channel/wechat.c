@@ -847,6 +847,11 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
     return 0;
 }
 
+static int wechat_is_running(const struct channel *ch) {
+    const struct wechat_channel *w = (const struct wechat_channel *)ch->ctx;
+    return w && w->started && !w->stopped;
+}
+
 static const struct channel_ops s_wechat_ops = {
     .name = "wechat",
     .start = wechat_start,
@@ -856,6 +861,7 @@ static const struct channel_ops s_wechat_ops = {
     .prompt = NULL,
     .bind_turn = wechat_bind_turn,
     .unbind_turn = wechat_unbind_turn,
+    .is_running = wechat_is_running,
 };
 
 struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_config *cfg) {

@@ -95,7 +95,7 @@ ALL_LDLIBS := $(LUA_LIBS) -lpthread -lm $(TLS_LIBS) $(LDLIBS)
 BUILD_DIR := build
 
 LIB_SRCS = config.c secret.c utils/fs_util.c utils/cJSON.c utils/mongoose.c utils/http_client.c provider/provider.c provider/openai.c extension/memory.c extension/skills.c extension/shell.c $(LUA_SRCS) extension/tools.c extension/tool_worker.c extension/cron.c
-APP_SRCS = main.c claw.c agent.c channel/channel.c channel/tui.c channel/wechat.c channel/wecom.c channel/mqtt.c
+APP_SRCS = main.c claw.c agent.c gateway.c channel/channel.c channel/tui.c channel/wechat.c channel/wecom.c channel/mqtt.c
 
 LIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 APP_OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(APP_SRCS))
