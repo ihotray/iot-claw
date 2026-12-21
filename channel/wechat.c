@@ -1254,6 +1254,9 @@ static void on_async_qr_retry_timer(void *arg) {
     sess->retry_timer = NULL;
     if (mg_millis() >= sess->deadline) {
         MG_INFO(("wechat: async QR login timed out"));
+        wechat_qr_confirmed_fn cb = sess->on_confirmed;
+        void *ud = sess->ud;
+        if (cb) cb(ud, NULL);
         return;
     }
     start_async_qr_poll(sess);
@@ -1261,11 +1264,17 @@ static void on_async_qr_retry_timer(void *arg) {
 
 static void schedule_async_qr_poll(struct wechat_qr_session *sess, uint64_t delay_ms) {
     if (!sess || !sess->mgr) return;
-    if (mg_millis() >= sess->deadline) return;
     if (sess->retry_timer) {
         mg_timer_free(&sess->mgr->timers, sess->retry_timer);
         mg_free(sess->retry_timer);
         sess->retry_timer = NULL;
+    }
+    if (mg_millis() >= sess->deadline) {
+        MG_INFO(("wechat: async QR login timed out"));
+        wechat_qr_confirmed_fn cb = sess->on_confirmed;
+        void *ud = sess->ud;
+        if (cb) cb(ud, NULL);
+        return;
     }
     sess->retry_timer = mg_timer_add(sess->mgr, delay_ms, MG_TIMER_ONCE,
                                      on_async_qr_retry_timer, sess);

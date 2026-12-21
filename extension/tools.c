@@ -302,8 +302,15 @@ static int path_is_internal_protected(const char *ws_real, const char *cand) {
     size_t rlen = strlen(ws_real);
     if (strncmp(cand, ws_real, rlen) != 0) return 1;
     const char *sub = cand + rlen;
-    while (*sub == '/') sub++;
-    if (!sub[0]) return 1;
+    for (;;) {
+        while (*sub == '/') sub++;
+        if (sub[0] == '.' && sub[1] == '/') {
+            sub += 2;
+            continue;
+        }
+        break;
+    }
+    if (!sub[0] || (sub[0] == '.' && sub[1] == '\0')) return 1;
     /* Protect internal runtime/security directories and system prompt from LLM file tools. */
     if (strcmp(sub, "sessions") == 0 || strncmp(sub, "sessions/", 9) == 0 ||
         strcmp(sub, "cron") == 0 || strncmp(sub, "cron/", 5) == 0 ||
