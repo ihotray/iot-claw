@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -187,7 +188,7 @@ static int parse_size_field(cJSON *root, const char *name, size_t *dst, char *er
         return -1;
     }
     double v = cJSON_GetNumberValue(item);
-    if (v < 0 || v > 1e15 || v != (double)(size_t)v) {
+    if (!(v >= 0 && v <= 1e15) || v > (double)SIZE_MAX || v != (double)(size_t)v) {
         char msg[128];
         snprintf(msg, sizeof(msg), "config field '%s' must be a non-negative integer", name);
         set_err(err, errlen, msg);
@@ -588,6 +589,11 @@ int config_validate(const struct claw_config *cfg, char *err, size_t errlen) {
         set_err(err, errlen, "config 'shell.max_output_bytes' must be between 1 and 524288");
         return -1;
     }
+    if (cfg->security.commands_user_allow_count != 0 || cfg->security.channels_role_count != 0) {
+        set_err(err, errlen,
+                "config 'security.commands_user_allow' and 'security.channels_role' are not supported");
+        return -1;
+    }
     if (cfg->shell.cwd[0] != '\0') {
         struct stat st;
         if (stat(cfg->shell.cwd, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -902,13 +908,21 @@ int config_save_wechat_binding(const char *path, int enabled, const char *token,
     return rc;
 }
 
-int config_save_models(const char *path, const struct claw_config *cfg, char *err, size_t errlen) {
+int config_save_models(const char *path, const struct claw_config *cfg,
+                       const char *env_api_key, char *err, size_t errlen) {
     if (!path || !path[0] || !cfg) {
         set_err(err, errlen, "invalid config save arguments");
         return -1;
     }
     cJSON *root = load_or_create_config_json(path, err, errlen);
     if (!root) return -1;
+
+    const cJSON *old_api_key_j = cJSON_GetObjectItemCaseSensitive(root, "api_key");
+    const char *old_api_key = (cJSON_IsString(old_api_key_j) && old_api_key_j->valuestring)
+                                  ? old_api_key_j->valuestring
+                                  : NULL;
+    const cJSON *old_model_list = cJSON_GetObjectItemCaseSensitive(root, "model_list");
+    int env_key_active = env_api_key && env_api_key[0];
 
     cJSON *arr = cJSON_CreateArray();
     if (!arr) {
@@ -925,11 +939,30 @@ int config_save_models(const char *path, const struct claw_config *cfg, char *er
             set_err(err, errlen, "out of memory creating model entry");
             return -1;
         }
+        const char *key_to_save = m->api_key;
+        if (env_key_active && key_to_save && strcmp(key_to_save, env_api_key) == 0) {
+            key_to_save = "";
+            if (cJSON_IsArray(old_model_list)) {
+                const cJSON *old = NULL;
+                cJSON_ArrayForEach(old, old_model_list) {
+                    if (!cJSON_IsObject(old)) continue;
+                    const cJSON *oname = cJSON_GetObjectItemCaseSensitive(old, "model_name");
+                    if (!cJSON_IsString(oname) || !oname->valuestring ||
+                        strcmp(oname->valuestring, m->model_name) != 0) continue;
+                    const cJSON *okey = cJSON_GetObjectItemCaseSensitive(old, "api_key");
+                    if (cJSON_IsString(okey) && okey->valuestring &&
+                        strcmp(okey->valuestring, env_api_key) != 0) {
+                        key_to_save = okey->valuestring;
+                    }
+                    break;
+                }
+            }
+        }
         cJSON_AddStringToObject(obj, "model_name", m->model_name);
         cJSON_AddStringToObject(obj, "model", m->model);
         cJSON_AddStringToObject(obj, "provider", m->provider[0] ? m->provider : "openai");
         cJSON_AddStringToObject(obj, "api_base", m->api_base);
-        cJSON_AddStringToObject(obj, "api_key", m->api_key);
+        cJSON_AddStringToObject(obj, "api_key", key_to_save ? key_to_save : "");
         cJSON_AddBoolToObject(obj, "enabled", m->enabled ? 1 : 0);
         cJSON_AddItemToArray(arr, obj);
     }
@@ -948,9 +981,13 @@ int config_save_models(const char *path, const struct claw_config *cfg, char *er
         return -1;
     }
 
+    const char *top_key = cfg->api_key;
+    if (env_key_active && top_key && strcmp(top_key, env_api_key) == 0) {
+        top_key = old_api_key ? old_api_key : "";
+    }
     if (set_json_string(root, "model", cfg->model) != 0 ||
         set_json_string(root, "api_base", cfg->api_base) != 0 ||
-        set_json_string(root, "api_key", cfg->api_key) != 0) {
+        set_json_string(root, "api_key", top_key ? top_key : "") != 0) {
         cJSON_Delete(root);
         set_err(err, errlen, "out of memory updating active model fields");
         return -1;
@@ -1001,14 +1038,10 @@ int config_save_security(const char *path, const struct security_config *sec, ch
     }
     if (add_str_array_to_json(obj, "commands_allow", &sec->commands_allow[0][0],
                               SHELL_DENY_PATTERN_MAX, sec->commands_allow_count) != 0 ||
-        add_str_array_to_json(obj, "commands_user_allow", &sec->commands_user_allow[0][0],
-                              SHELL_DENY_PATTERN_MAX, sec->commands_user_allow_count) != 0 ||
         add_str_array_to_json(obj, "commands_deny", &sec->commands_deny[0][0],
                               SHELL_DENY_PATTERN_MAX, sec->commands_deny_count) != 0 ||
         add_str_array_to_json(obj, "prompt_guard", &sec->prompt_guard[0][0],
-                              SECURITY_RULE_MAX, sec->prompt_guard_count) != 0 ||
-        add_str_array_to_json(obj, "channels_role", &sec->channels_role[0][0],
-                              SHELL_DENY_PATTERN_MAX, sec->channels_role_count) != 0) {
+                              SECURITY_RULE_MAX, sec->prompt_guard_count) != 0) {
         cJSON_Delete(obj);
         cJSON_Delete(root);
         set_err(err, errlen, "out of memory building security JSON");

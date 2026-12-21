@@ -298,33 +298,166 @@ static int path_within_root(const char *root, const char *cand) {
     return cand[rlen] == '\0' || cand[rlen] == '/';
 }
 
-static int path_is_internal_protected(const char *ws_real, const char *cand) {
-    size_t rlen = strlen(ws_real);
-    if (strncmp(cand, ws_real, rlen) != 0) return 1;
-    const char *sub = cand + rlen;
-    for (;;) {
-        while (*sub == '/') sub++;
-        if (sub[0] == '.' && sub[1] == '/') {
-            sub += 2;
+struct fs_tool_ctx {
+    char *workspace;
+    char **protected_paths;
+    size_t protected_count;
+};
+
+static int canonicalize_maybe_missing(const char *path, char *out, size_t out_cap) {
+    if (!path || !path[0] || out_cap == 0) return -1;
+    char real[PATH_MAX];
+    if (realpath(path, real)) {
+        if (strlen(real) >= out_cap) return -1;
+        snprintf(out, out_cap, "%s", real);
+        return 0;
+    }
+    char abs[PATH_MAX];
+    if (path[0] == '/') {
+        int n = snprintf(abs, sizeof(abs), "%s", path);
+        if (n < 0 || (size_t)n >= sizeof(abs)) return -1;
+    } else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return -1;
+        int n = snprintf(abs, sizeof(abs), "%s/%s", cwd, path);
+        if (n < 0 || (size_t)n >= sizeof(abs)) return -1;
+    }
+    char copy[PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s", abs);
+    char *parts[512];
+    size_t part_count = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
+        if (strcmp(tok, ".") == 0) continue;
+        if (strcmp(tok, "..") == 0) {
+            if (part_count > 0) part_count--;
             continue;
         }
-        break;
+        if (part_count >= sizeof(parts) / sizeof(parts[0])) return -1;
+        parts[part_count++] = tok;
     }
-    if (!sub[0] || (sub[0] == '.' && sub[1] == '\0')) return 1;
-    /* Protect internal runtime/security directories and system prompt from LLM file tools. */
-    if (strcmp(sub, "sessions") == 0 || strncmp(sub, "sessions/", 9) == 0 ||
-        strcmp(sub, "cron") == 0 || strncmp(sub, "cron/", 5) == 0 ||
-        strcmp(sub, "tools") == 0 || strncmp(sub, "tools/", 6) == 0 ||
-        strcmp(sub, "system_prompt.txt") == 0) {
-        return 1;
+    char norm[PATH_MAX];
+    size_t pos = 0;
+    norm[pos++] = '/';
+    for (size_t i = 0; i < part_count; i++) {
+        size_t len = strlen(parts[i]);
+        if (pos + len + (pos > 1 ? 1 : 0) + 1 >= sizeof(norm)) return -1;
+        if (pos > 1) norm[pos++] = '/';
+        memcpy(norm + pos, parts[i], len);
+        pos += len;
+    }
+    norm[pos] = '\0';
+    char cur[PATH_MAX];
+    snprintf(cur, sizeof(cur), "%s", norm);
+    char suffix[PATH_MAX];
+    suffix[0] = '\0';
+    while (!realpath(cur, real)) {
+        char *slash = strrchr(cur, '/');
+        if (!slash) return -1;
+        const char *part = slash + 1;
+        if (part[0]) {
+            char next_suffix[PATH_MAX];
+            int n = snprintf(next_suffix, sizeof(next_suffix), "/%s%s", part, suffix);
+            if (n < 0 || (size_t)n >= sizeof(next_suffix)) return -1;
+            memcpy(suffix, next_suffix, (size_t)n + 1);
+        }
+        if (slash == cur) {
+            if (strcmp(cur, "/") == 0) return -1;
+            cur[0] = '/';
+        } else {
+            *slash = '\0';
+        }
+    }
+    int n;
+    if (suffix[0] == '\0') {
+        n = snprintf(out, out_cap, "%s", real);
+    } else if (strcmp(real, "/") == 0) {
+        n = snprintf(out, out_cap, "%s", suffix);
+    } else {
+        n = snprintf(out, out_cap, "%s%s", real, suffix);
+    }
+    return (n < 0 || (size_t)n >= out_cap) ? -1 : 0;
+}
+
+static int fs_tool_ctx_add_protected(struct fs_tool_ctx *fctx, const char *path) {
+    if (!fctx || !path || !path[0]) return 0;
+    char canon[PATH_MAX];
+    if (canonicalize_maybe_missing(path, canon, sizeof(canon)) != 0) return -1;
+    for (size_t i = 0; i < fctx->protected_count; i++) {
+        if (strcmp(fctx->protected_paths[i], canon) == 0) return 0;
+    }
+    char **grown = (char **)realloc(fctx->protected_paths,
+                                    (fctx->protected_count + 1) * sizeof(char *));
+    if (!grown) return -1;
+    fctx->protected_paths = grown;
+    char *copy = strdup(canon);
+    if (!copy) return -1;
+    fctx->protected_paths[fctx->protected_count++] = copy;
+    return 0;
+}
+
+static int fs_tool_ctx_add_relative(struct fs_tool_ctx *fctx, const char *rel) {
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s", fctx->workspace, rel);
+    if (n < 0 || (size_t)n >= sizeof(path)) return -1;
+    return fs_tool_ctx_add_protected(fctx, path);
+}
+
+static void fs_tool_ctx_destroy(void *ctx) {
+    struct fs_tool_ctx *fctx = (struct fs_tool_ctx *)ctx;
+    if (!fctx) return;
+    free(fctx->workspace);
+    for (size_t i = 0; i < fctx->protected_count; i++) free(fctx->protected_paths[i]);
+    free(fctx->protected_paths);
+    free(fctx);
+}
+
+static struct fs_tool_ctx *fs_tool_ctx_create(const struct claw_config *cfg) {
+    if (!cfg || !cfg->workspace[0]) return NULL;
+    struct fs_tool_ctx *fctx = (struct fs_tool_ctx *)calloc(1, sizeof(*fctx));
+    if (!fctx) return NULL;
+    fctx->workspace = strdup(cfg->workspace);
+    if (!fctx->workspace) {
+        fs_tool_ctx_destroy(fctx);
+        return NULL;
+    }
+    static const char *const rels[] = {
+        "sessions", "cron", "tools", "skills", "system_prompt.txt",
+        "AGENT.md", "SOUL.md", ".gateway_versions.json", NULL
+    };
+    for (size_t i = 0; rels[i]; i++) {
+        if (fs_tool_ctx_add_relative(fctx, rels[i]) != 0) {
+            fs_tool_ctx_destroy(fctx);
+            return NULL;
+        }
+    }
+    if (cfg->sessions_dir[0] && fs_tool_ctx_add_protected(fctx, cfg->sessions_dir) != 0) {
+        fs_tool_ctx_destroy(fctx);
+        return NULL;
+    }
+    if (cfg->system_prompt_path[0] &&
+        fs_tool_ctx_add_protected(fctx, cfg->system_prompt_path) != 0) {
+        fs_tool_ctx_destroy(fctx);
+        return NULL;
+    }
+    return fctx;
+}
+
+static int path_is_internal_protected(const struct fs_tool_ctx *fctx, const char *ws_real,
+                                      const char *cand) {
+    if (!fctx || !path_within_root(ws_real, cand)) return 1;
+    if (strcmp(cand, ws_real) == 0) return 1;
+    for (size_t i = 0; i < fctx->protected_count; i++) {
+        if (path_within_root(fctx->protected_paths[i], cand)) return 1;
     }
     return 0;
 }
 
 static _Atomic unsigned long s_write_tmp_seq = 0;
 
-static int resolve_workspace_path(const char *workspace, const char *rel, int for_write,
+static int resolve_workspace_path(const struct fs_tool_ctx *fctx, const char *rel, int for_write,
                                   char *out, size_t out_cap) {
+    const char *workspace = fctx ? fctx->workspace : NULL;
     if (!workspace || !workspace[0] || !rel || !rel[0]) return -1;
     if (rel[0] == '/' || strchr(rel, '\\') != NULL || path_has_dotdot(rel)) return -1;
     for (const char *p = rel; *p; p++) {
@@ -335,14 +468,30 @@ static int resolve_workspace_path(const char *workspace, const char *rel, int fo
     if (!realpath(workspace, ws_real)) return -1;
 
     char joined[PATH_MAX];
-    int n = snprintf(joined, sizeof(joined), "%s/%s", ws_real, rel);
+    int n = snprintf(joined, sizeof(joined), "%s", ws_real);
     if (n <= 0 || (size_t)n >= sizeof(joined)) return -1;
+    size_t jpos = (size_t)n;
+    const char *rp = rel;
+    while (*rp) {
+        while (*rp == '/') rp++;
+        if (!*rp) break;
+        const char *cs = rp;
+        while (*rp && *rp != '/') rp++;
+        size_t clen = (size_t)(rp - cs);
+        if (clen == 1 && cs[0] == '.') continue;
+        if (jpos + 1 + clen >= sizeof(joined)) return -1;
+        joined[jpos++] = '/';
+        memcpy(joined + jpos, cs, clen);
+        jpos += clen;
+        joined[jpos] = '\0';
+    }
+    if (jpos <= (size_t)n) return -1;
 
     if (!for_write) {
         char target_real[PATH_MAX];
         if (!realpath(joined, target_real)) return -1;
         if (!path_within_root(ws_real, target_real)) return -1;
-        if (path_is_internal_protected(ws_real, target_real)) return -1;
+        if (path_is_internal_protected(fctx, ws_real, target_real)) return -1;
         if (strlen(target_real) >= out_cap) return -1;
         snprintf(out, out_cap, "%s", target_real);
         return 0;
@@ -376,7 +525,7 @@ static int resolve_workspace_path(const char *workspace, const char *rel, int fo
         *pslash = '\0';
     }
 
-    if (path_is_internal_protected(ws_real, joined)) return -1;
+    if (path_is_internal_protected(fctx, ws_real, joined)) return -1;
 
     if (fs_mkdir_p(parent) != 0) return -1;
     char parent_real[PATH_MAX];
@@ -385,10 +534,10 @@ static int resolve_workspace_path(const char *workspace, const char *rel, int fo
 
     n = snprintf(out, out_cap, "%s/%s", parent_real, base);
     if (n <= 0 || (size_t)n >= out_cap) return -1;
-    if (path_is_internal_protected(ws_real, out)) return -1;
+    if (path_is_internal_protected(fctx, ws_real, out)) return -1;
 
     struct stat lst;
-    if (lstat(out, &lst) == 0 && (S_ISLNK(lst.st_mode) || S_ISDIR(lst.st_mode))) {
+    if (lstat(out, &lst) == 0 && !S_ISREG(lst.st_mode)) {
         return -1;
     }
     return 0;
@@ -411,7 +560,7 @@ static cJSON *build_read_file_parameters(void) {
 static char *execute_read_file_tool(void *ctx, const char *args_json, int *is_error,
                                     const _Atomic int *cancel) {
     (void)cancel;
-    const char *workspace = (const char *)ctx;
+    const struct fs_tool_ctx *fctx = (const struct fs_tool_ctx *)ctx;
     cJSON *args = (args_json && args_json[0]) ? cJSON_Parse(args_json) : cJSON_CreateObject();
     if (!args) {
         set_error_flag(is_error, 1);
@@ -424,7 +573,7 @@ static char *execute_read_file_tool(void *ctx, const char *args_json, int *is_er
         return tools_make_error_json("read_file requires a non-empty string 'path'");
     }
     char resolved[PATH_MAX];
-    if (resolve_workspace_path(workspace, path_j->valuestring, 0, resolved, sizeof(resolved)) != 0) {
+    if (resolve_workspace_path(fctx, path_j->valuestring, 0, resolved, sizeof(resolved)) != 0) {
         cJSON_Delete(args);
         set_error_flag(is_error, 1);
         return tools_make_error_json("path not found or outside workspace");
@@ -507,7 +656,7 @@ static cJSON *build_write_file_parameters(void) {
 static char *execute_write_file_tool(void *ctx, const char *args_json, int *is_error,
                                      const _Atomic int *cancel) {
     (void)cancel;
-    const char *workspace = (const char *)ctx;
+    const struct fs_tool_ctx *fctx = (const struct fs_tool_ctx *)ctx;
     cJSON *args = (args_json && args_json[0]) ? cJSON_Parse(args_json) : cJSON_CreateObject();
     if (!args) {
         set_error_flag(is_error, 1);
@@ -529,7 +678,7 @@ static char *execute_write_file_tool(void *ctx, const char *args_json, int *is_e
         return tools_make_error_json("content exceeds max size (%d bytes)", FS_TOOL_MAX_WRITE_BYTES);
     }
     char resolved[PATH_MAX];
-    if (resolve_workspace_path(workspace, path_j->valuestring, 1, resolved, sizeof(resolved)) != 0) {
+    if (resolve_workspace_path(fctx, path_j->valuestring, 1, resolved, sizeof(resolved)) != 0) {
         cJSON_Delete(args);
         set_error_flag(is_error, 1);
         return tools_make_error_json("invalid path or outside workspace");
@@ -537,14 +686,20 @@ static char *execute_write_file_tool(void *ctx, const char *args_json, int *is_e
     int do_append = cJSON_IsBool(append_j) && cJSON_IsTrue(append_j);
     int wrc = 0;
     if (do_append) {
-        int fd = open(resolved, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
-        FILE *f = (fd >= 0) ? fdopen(fd, "ab") : NULL;
-        if (!f) {
+        int fd = open(resolved, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0644);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
             if (fd >= 0) close(fd);
             wrc = -1;
         } else {
-            if (clen > 0 && fwrite(content_j->valuestring, 1, clen, f) != clen) wrc = -1;
-            if (fclose(f) != 0) wrc = -1;
+            FILE *f = fdopen(fd, "ab");
+            if (!f) {
+                close(fd);
+                wrc = -1;
+            } else {
+                if (clen > 0 && fwrite(content_j->valuestring, 1, clen, f) != clen) wrc = -1;
+                if (fclose(f) != 0) wrc = -1;
+            }
         }
     } else {
         char tmp[PATH_MAX + 48];
@@ -578,13 +733,13 @@ static char *execute_write_file_tool(void *ctx, const char *args_json, int *is_e
 }
 
 static int register_builtin_fs_tools(struct tool_registry *reg, const struct claw_config *cfg) {
-    char *ws1 = strdup(cfg->workspace);
-    char *ws2 = strdup(cfg->workspace);
+    struct fs_tool_ctx *read_ctx = fs_tool_ctx_create(cfg);
+    struct fs_tool_ctx *write_ctx = fs_tool_ctx_create(cfg);
     cJSON *rp = build_read_file_parameters();
     cJSON *wp = build_write_file_parameters();
-    if (!ws1 || !ws2 || !rp || !wp) {
-        free(ws1);
-        free(ws2);
+    if (!read_ctx || !write_ctx || !rp || !wp) {
+        fs_tool_ctx_destroy(read_ctx);
+        fs_tool_ctx_destroy(write_ctx);
         cJSON_Delete(rp);
         cJSON_Delete(wp);
         return -1;
@@ -594,12 +749,12 @@ static int register_builtin_fs_tools(struct tool_registry *reg, const struct cla
         .description = "Read a UTF-8 text file inside the workspace (up to 16 KB).",
         .parameters = rp,
         .execute = execute_read_file_tool,
-        .ctx = ws1,
-        .destroy_ctx = free,
+        .ctx = read_ctx,
+        .destroy_ctx = fs_tool_ctx_destroy,
     };
     if (tools_register(reg, &rdef) != 0) {
-        free(ws1);
-        free(ws2);
+        fs_tool_ctx_destroy(read_ctx);
+        fs_tool_ctx_destroy(write_ctx);
         cJSON_Delete(rp);
         cJSON_Delete(wp);
         return -1;
@@ -609,11 +764,11 @@ static int register_builtin_fs_tools(struct tool_registry *reg, const struct cla
         .description = "Write or append UTF-8 text to a file inside the workspace (e.g. USER.md, memory/MEMORY.md).",
         .parameters = wp,
         .execute = execute_write_file_tool,
-        .ctx = ws2,
-        .destroy_ctx = free,
+        .ctx = write_ctx,
+        .destroy_ctx = fs_tool_ctx_destroy,
     };
     if (tools_register(reg, &wdef) != 0) {
-        free(ws2);
+        fs_tool_ctx_destroy(write_ctx);
         cJSON_Delete(wp);
         return -1;
     }

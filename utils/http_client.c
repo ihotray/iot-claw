@@ -253,22 +253,6 @@ static void drain_stream(struct mg_connection *c, struct http_ctx *ctx) {
     }
 }
 
-static int host_is_ip_literal(struct mg_str host) {
-    if (!host.buf || host.len == 0 || host.len >= 64) return 0;
-    char tmp[64];
-    size_t len = host.len;
-    const char *src = host.buf;
-    if (len >= 2 && src[0] == '[' && src[len - 1] == ']') {
-        src++;
-        len -= 2;
-    }
-    memcpy(tmp, src, len);
-    tmp[len] = '\0';
-    struct in_addr v4;
-    struct in6_addr v6;
-    return inet_pton(AF_INET, tmp, &v4) == 1 || inet_pton(AF_INET6, tmp, &v6) == 1;
-}
-
 void http_client_tls_init_mtls(struct mg_connection *c, const char *url,
                                const char *ca_pem, size_t ca_len,
                                const char *cert_pem, size_t cert_len,
@@ -277,8 +261,15 @@ void http_client_tls_init_mtls(struct mg_connection *c, const char *url,
     struct mg_tls_opts opts;
     memset(&opts, 0, sizeof(opts));
     struct mg_str host = mg_url_host(url);
-    /* RFC 6066 §3 forbids literal IP addresses in TLS SNI (and wolfSSL_set1_host rejects IP SANs). */
-    if (host.len > 0 && !host_is_ip_literal(host)) {
+    /* Pass IP literals as name too: mongoose verifies IP SAN without sending SNI. */
+    if (host.len >= 2 && host.buf[0] == '[' && host.buf[host.len - 1] == ']' &&
+        host.len - 2 < 128) {
+        char ipbuf[128];
+        size_t n = host.len - 2;
+        memcpy(ipbuf, host.buf + 1, n);
+        ipbuf[n] = '\0';
+        opts.name = mg_str_n(ipbuf, n);
+    } else if (host.len > 0) {
         opts.name = host;
     }
     if (ca_pem && ca_len > 0) opts.ca = mg_str_n(ca_pem, ca_len);

@@ -44,6 +44,35 @@ static void test_env_override_and_fallback(void) {
     TEST_ASSERT(unsetenv("IOT_CLAW_MQTT_PASSWORD") == 0);
 }
 
+static void test_env_overrides_active_model_and_gateway_token(void) {
+    struct claw_config cfg;
+    char err[256];
+    config_defaults(&cfg);
+    snprintf(cfg.model, sizeof(cfg.model), "m1");
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:1/v1");
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "config-key");
+    snprintf(cfg.gateway.auth_token, sizeof(cfg.gateway.auth_token), "config-gw");
+    cfg.gateway.enabled = 1;
+    struct model_config *m = &cfg.models[0];
+    snprintf(m->model_name, sizeof(m->model_name), "m1");
+    snprintf(m->model, sizeof(m->model), "m1");
+    snprintf(m->provider, sizeof(m->provider), "openai");
+    snprintf(m->api_base, sizeof(m->api_base), "http://127.0.0.1:1/v1");
+    snprintf(m->api_key, sizeof(m->api_key), "config-key");
+    m->enabled = 1;
+    cfg.model_count = 1;
+
+    TEST_ASSERT(setenv("IOT_CLAW_API_KEY", "env-key", 1) == 0);
+    TEST_ASSERT(setenv("IOT_CLAW_GATEWAY_TOKEN", "env-gw", 1) == 0);
+    TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == 0);
+    config_sync_active_model(&cfg);
+    TEST_ASSERT(strcmp(cfg.api_key, "env-key") == 0);
+    TEST_ASSERT(strcmp(cfg.models[0].api_key, "env-key") == 0);
+    TEST_ASSERT(strcmp(cfg.gateway.auth_token, "env-gw") == 0);
+    TEST_ASSERT(unsetenv("IOT_CLAW_API_KEY") == 0);
+    TEST_ASSERT(unsetenv("IOT_CLAW_GATEWAY_TOKEN") == 0);
+}
+
 static void test_redaction(void) {
     char *r = secret_redact_dup("sk-123", "failed sk-123 key");
     TEST_ASSERT(r != NULL);
@@ -99,6 +128,7 @@ static void test_env_scrub(void) {
 
 int main(void) {
     test_env_override_and_fallback();
+    test_env_overrides_active_model_and_gateway_token();
     test_redaction();
     test_env_scrub();
     printf("test_secret: OK\n");

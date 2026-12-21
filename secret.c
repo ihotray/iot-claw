@@ -49,12 +49,9 @@ int secret_resolve_all(struct claw_config *cfg, char *err, size_t errlen) {
         return -1;
     }
     if (has_env_api_key && cfg->api_key[0] != '\0' && cfg->model_count > 0) {
-        for (size_t i = 0; i < cfg->model_count; i++) {
-            if (cfg->models[i].enabled && cfg->models[i].api_key[0] == '\0') {
-                snprintf(cfg->models[i].api_key, sizeof(cfg->models[i].api_key), "%s", cfg->api_key);
-                break;
-            }
-        }
+        /* Environment key always overrides the active model, including after config_sync. */
+        size_t active = config_active_model_index(cfg);
+        snprintf(cfg->models[active].api_key, sizeof(cfg->models[active].api_key), "%s", cfg->api_key);
     }
     if (cfg->gateway.enabled &&
         resolve_env_field("IOT_CLAW_GATEWAY_TOKEN", cfg->gateway.auth_token,

@@ -22,6 +22,11 @@ static int to_absindex(lua_State *L, int idx) {
     return (idx > 0 || idx <= LUA_REGISTRYINDEX) ? idx : (lua_gettop(L) + idx + 1);
 }
 
+static const char *lua_err_text(lua_State *L) {
+    const char *msg = lua_tostring(L, -1);
+    return msg ? msg : "(non-string Lua error)";
+}
+
 #define LUA_MAX_SOURCE_BYTES (256UL * 1024UL)
 
 static int lua_load_text_file(lua_State *L, const char *path) {
@@ -453,11 +458,11 @@ static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
     struct lua_tool_ctx *tc = NULL;
 
     if (lua_load_text_file(L, path) != LUA_OK) {
-        fprintf(stderr, "tools: failed to load %s: %s\n", path, lua_tostring(L, -1));
+        fprintf(stderr, "tools: failed to load %s: %s\n", path, lua_err_text(L));
         goto done;
     }
     if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
-        fprintf(stderr, "tools: failed to evaluate %s: %s\n", path, lua_tostring(L, -1));
+        fprintf(stderr, "tools: failed to evaluate %s: %s\n", path, lua_err_text(L));
         goto done;
     }
     if (!lua_istable(L, -1)) {

@@ -240,6 +240,64 @@ static const char *session_ch_name(const struct agent_session *s) {
     return (s && s->ch && s->ch->ops && s->ch->ops->name) ? s->ch->ops->name : "?";
 }
 
+static int cron_copy_arg_field(const cJSON *in, cJSON *out, const char *key) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(in, key);
+    if (!item) return 0;
+    cJSON *copy = cJSON_Duplicate(item, 1);
+    if (!copy) return -1;
+    if (!cJSON_AddItemToObject(out, key, copy)) {
+        cJSON_Delete(copy);
+        return -1;
+    }
+    return 0;
+}
+
+/* Rebuild cron args from scratch so duplicate JSON keys cannot bypass scope forcing. */
+static char *rewrite_cron_scope_args(const struct agent_session *s, const char *args_json) {
+    cJSON *in = cJSON_Parse(args_json);
+    if (!in) return NULL;
+    if (!cJSON_IsObject(in)) {
+        cJSON_Delete(in);
+        return strdup(args_json);
+    }
+    const cJSON *act = cJSON_GetObjectItemCaseSensitive(in, "action");
+    if (!cJSON_IsString(act) || !act->valuestring ||
+        (strcmp(act->valuestring, "add") != 0 &&
+         strcmp(act->valuestring, "list") != 0 &&
+         strcmp(act->valuestring, "remove") != 0)) {
+        cJSON_Delete(in);
+        return strdup(args_json);
+    }
+    cJSON *out = cJSON_CreateObject();
+    if (!out) {
+        cJSON_Delete(in);
+        return NULL;
+    }
+    static const char *const fields[] = {
+        "action", "id", "name", "prompt", "at_sec", "every_sec", "cron_expr", NULL
+    };
+    for (size_t i = 0; fields[i]; i++) {
+        if (cron_copy_arg_field(in, out, fields[i]) != 0) {
+            cJSON_Delete(out);
+            cJSON_Delete(in);
+            return NULL;
+        }
+    }
+    cJSON_Delete(in);
+    if (!cJSON_AddStringToObject(out, "channel", session_ch_name(s))) {
+        cJSON_Delete(out);
+        return NULL;
+    }
+    if (s->active_peer && s->active_peer[0] &&
+        !cJSON_AddStringToObject(out, "peer", s->active_peer)) {
+        cJSON_Delete(out);
+        return NULL;
+    }
+    char *updated = cJSON_PrintUnformatted(out);
+    cJSON_Delete(out);
+    return updated;
+}
+
 static int dispatch_tool_call(struct agent_session *s, int index) {
     cJSON *call = cJSON_IsArray(s->pending_calls) ? cJSON_GetArrayItem(s->pending_calls, index) : NULL;
     if (!cJSON_IsObject(call)) return -1;
@@ -268,35 +326,14 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
     }
     if (!args_json) args_json = strdup("{}");
     if (args_json && strcmp(name_str, "cron") == 0) {
-        cJSON *cargs = cJSON_Parse(args_json);
-        if (cJSON_IsObject(cargs)) {
-            const cJSON *act = cJSON_GetObjectItemCaseSensitive(cargs, "action");
-            if (cJSON_IsString(act) && act->valuestring &&
-                (strcmp(act->valuestring, "add") == 0 ||
-                 strcmp(act->valuestring, "list") == 0 ||
-                 strcmp(act->valuestring, "remove") == 0)) {
-                /* Always scope cron operations to the caller's own channel and peer. */
-                int force_scope = 1;
-                const cJSON *ch_j = cJSON_GetObjectItemCaseSensitive(cargs, "channel");
-                if (force_scope || !cJSON_IsString(ch_j) || !ch_j->valuestring || !ch_j->valuestring[0]) {
-                    cJSON_DeleteItemFromObjectCaseSensitive(cargs, "channel");
-                    cJSON_AddStringToObject(cargs, "channel", session_ch_name(s));
-                }
-                const cJSON *peer_j = cJSON_GetObjectItemCaseSensitive(cargs, "peer");
-                if (force_scope || !cJSON_IsString(peer_j) || !peer_j->valuestring || !peer_j->valuestring[0]) {
-                    cJSON_DeleteItemFromObjectCaseSensitive(cargs, "peer");
-                    if (s->active_peer && s->active_peer[0]) {
-                        cJSON_AddStringToObject(cargs, "peer", s->active_peer);
-                    }
-                }
-                char *updated = cJSON_PrintUnformatted(cargs);
-                if (updated) {
-                    free(args_json);
-                    args_json = updated;
-                }
-            }
+        char *rewritten = rewrite_cron_scope_args(s, args_json);
+        if (!rewritten) {
+            free(args_json);
+            free(call_id);
+            return -1;
         }
-        cJSON_Delete(cargs);
+        free(args_json);
+        args_json = rewritten;
     }
     struct turn_cb_ctx *cb = (struct turn_cb_ctx *)malloc(sizeof(*cb));
     if (!args_json || !cb) {
@@ -886,6 +923,7 @@ static void agent_handle_message(struct channel *ch, const char *text, void *ud)
     char *msg = trim_copy(text);
     if (!msg) return;
     if (msg[0] == '\0') {
+        channel_prompt(s->ch);
         free(msg);
         return;
     }
@@ -1271,18 +1309,18 @@ void agent_session_cancel(struct agent_session *s) {
 }
 
 int agent_session_trigger_prompt(struct agent_session *s, const char *peer, const char *prompt) {
-    if (!s || !prompt || !prompt[0] || s->state != AGENT_IDLE) return -1;
+    if (!s || !prompt || !prompt[0] || s->state != AGENT_IDLE) return AGENT_TRIGGER_BUSY;
     if (prompt_guard_blocked(s->core->cfg, prompt)) {
         MG_INFO(("agent: blocked cron prompt by prompt_guard ch=%s", session_ch_name(s)));
-        return -1;
+        return AGENT_TRIGGER_BLOCKED;
     }
-    if (select_peer_memory(s, peer) != 0) return -1;
+    if (select_peer_memory(s, peer) != 0) return AGENT_TRIGGER_BUSY;
     const char *prev_peer = s->ch ? s->ch->inbound_peer : NULL;
     if (s->ch) s->ch->inbound_peer = (peer && peer[0]) ? peer : NULL;
     s->is_cron_turn = 1;
     start_task(s, prompt, peer);
     if (s->ch) s->ch->inbound_peer = prev_peer;
-    return 0;
+    return AGENT_TRIGGER_OK;
 }
 
 void agent_session_destroy(struct agent_session *s) {

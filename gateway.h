@@ -19,6 +19,7 @@ struct gateway_hooks {
     void *ud;
     struct claw_config *cfg;
     const char *config_path;
+    const char *env_api_key;
     int orig_log_level;
     size_t (*list_channels)(void *ud, struct gateway_channel_status *out, size_t max_out);
     int (*on_model_updated)(void *ud, char *err, size_t errlen);

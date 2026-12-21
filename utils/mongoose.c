@@ -23140,6 +23140,20 @@ static int mg_tls_err(struct mg_connection *c, struct mg_tls *tls, int res) {
   return err;
 }
 
+static bool mg_tls_ip_literal(const char *name, char *out, size_t out_len) {
+  struct mg_addr addr;
+  struct mg_str s = mg_str(name ? name : "");
+  if (s.len == 0 || !mg_aton_(s, &addr)) return false;
+  if (s.len >= 2 && s.buf[0] == '[' && s.buf[s.len - 1] == ']') {
+    s.buf++;
+    s.len -= 2;
+  }
+  if (s.len == 0 || s.len >= out_len) return false;
+  memcpy(out, s.buf, s.len);
+  out[s.len] = '\0';
+  return true;
+}
+
 #if MG_TLS != MG_TLS_WOLFSSL
 static STACK_OF(X509_INFO) * load_ca_certs(struct mg_str ca) {
   BIO *bio = BIO_new_mem_buf(ca.buf, (int) ca.len);
@@ -23368,12 +23382,17 @@ if (c->is_client && opts->name.buf != NULL && opts->name.len > 0 && opts->name.b
 #endif
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
   if (tls->name != NULL) {
+    char ip_asc[64];
+    if (mg_tls_ip_literal(tls->name, ip_asc, sizeof(ip_asc))) {
+      X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(tls->ssl), ip_asc);
+    } else {
 #if MG_TLS != MG_TLS_WOLFSSL || LIBWOLFSSL_VERSION_HEX >= 0x05005002
-    SSL_set1_host(tls->ssl, tls->name);
+      SSL_set1_host(tls->ssl, tls->name);
 #else
-    X509_VERIFY_PARAM_set1_host(SSL_get0_param(tls->ssl), tls->name, 0);
+      X509_VERIFY_PARAM_set1_host(SSL_get0_param(tls->ssl), tls->name, 0);
 #endif
-    SSL_set_tlsext_host_name(tls->ssl, tls->name);
+      SSL_set_tlsext_host_name(tls->ssl, tls->name);
+    }
   }
 #endif
 #if MG_TLS == MG_TLS_WOLFSSL
@@ -23403,8 +23422,13 @@ void mg_tls_handshake(struct mg_connection *c) {
   if (rc == 1) {
     if (tls->check_name) {  // host name set but no CA cert given
       X509 *cert = SSL_get_peer_certificate(tls->ssl);
-      bool ok =
-          cert != NULL && X509_check_host(cert, tls->name, 0, 0, NULL) == 1;
+      char ip_asc[64];
+      bool ok;
+      if (mg_tls_ip_literal(tls->name, ip_asc, sizeof(ip_asc))) {
+        ok = cert != NULL && X509_check_ip_asc(cert, ip_asc, 0) == 1;
+      } else {
+        ok = cert != NULL && X509_check_host(cert, tls->name, 0, 0, NULL) == 1;
+      }
       X509_free(cert);
       if (!ok) {
         mg_error(c, "failed to verify hostname");

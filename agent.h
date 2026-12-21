@@ -13,6 +13,10 @@
 struct agent_core;
 struct agent_session;
 
+#define AGENT_TRIGGER_OK 0
+#define AGENT_TRIGGER_BUSY -1
+#define AGENT_TRIGGER_BLOCKED -2
+
 enum agent_state {
     AGENT_IDLE = 0,
     AGENT_COMPACTING,

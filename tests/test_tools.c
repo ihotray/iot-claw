@@ -3,6 +3,7 @@
 #include "tests/test_util.h"
 #include "utils/fs_util.h"
 
+#include <sys/stat.h>
 #include <time.h>
 
 #ifndef CLAW_ENABLE_LUA
@@ -462,6 +463,8 @@ static void test_deep_nested_args_and_bytecode_rejected(void) {
     /* Write a Lua tool with an __index metamethod that throws; load must not panic. */
     write_tool_file(ws, "meta.lua",
         "return setmetatable({}, { __index = function() error(\"index boom\") end })\n");
+    /* Non-string top-level error object must be skipped without NULL %s UB. */
+    write_tool_file(ws, "panic_err.lua", "error({})\n");
 
     struct claw_config cfg;
     setup_cfg(&cfg, ws);
@@ -521,6 +524,62 @@ static void test_fs_tools_and_sandbox(void) {
     TEST_ASSERT(r != NULL && err == 1);
     free(r);
     r = tools_execute_blocking(reg, "write_file", "{\"path\":\"/tmp/escape.txt\",\"content\":\"x\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+
+    tools_destroy(reg);
+    test_remove_tree(ws);
+}
+
+static void test_fs_tools_configured_protection_and_fifo(void) {
+    char ws[400];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    cfg.shell.enabled = 0;
+    snprintf(cfg.sessions_dir, sizeof(cfg.sessions_dir), "%s/data", ws);
+    snprintf(cfg.system_prompt_path, sizeof(cfg.system_prompt_path), "%s/custom.txt", ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+
+    int err = 0;
+    char *r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"data/tui.jsonl\",\"content\":\"x\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"custom.txt\",\"content\":\"x\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    static const char *protected_paths[] = {
+        "AGENT.md", "SOUL.md", "skills/demo/SKILL.md", ".gateway_versions.json", NULL
+    };
+    for (size_t i = 0; protected_paths[i]; i++) {
+        char args[256];
+        snprintf(args, sizeof(args), "{\"path\":\"%s\",\"content\":\"x\"}", protected_paths[i]);
+        r = tools_execute_blocking(reg, "write_file", args, &err);
+        TEST_ASSERT(r != NULL && err == 1);
+        free(r);
+    }
+    /* USER.md and long-term memory remain editable by design. */
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"USER.md\",\"content\":\"pref\"}", &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    free(r);
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"memory/MEMORY.md\",\"content\":\"mem\"}", &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    free(r);
+
+    char fifo_path[700];
+    snprintf(fifo_path, sizeof(fifo_path), "%s/pipe", ws);
+    TEST_ASSERT(mkfifo(fifo_path, 0644) == 0);
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"pipe\",\"content\":\"x\",\"append\":true}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"pipe\",\"content\":\"x\"}", &err);
     TEST_ASSERT(r != NULL && err == 1);
     free(r);
 
@@ -596,6 +655,57 @@ static void test_cron_store_and_tool(void) {
     TEST_ASSERT(r != NULL && err == 1);
     free(r);
 
+    /* DOM/DOW with both restricted uses standard cron OR semantics (UTC). */
+    TEST_ASSERT(setenv("TZ", "UTC", 1) == 0);
+    tzset();
+    struct tm base_tm;
+    memset(&base_tm, 0, sizeof(base_tm));
+    base_tm.tm_year = 2026 - 1900;
+    base_tm.tm_mon = 0;
+    base_tm.tm_mday = 1;
+    base_tm.tm_hour = 0;
+    time_t base = timegm(&base_tm);
+    time_t next_or = cron_expr_next("0 9 1 * 1", base);
+    TEST_ASSERT(next_or == base + 9 * 3600);
+
+    /* Cron persistence failures must roll back in-memory state. */
+    r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"name\":\"rollback\",\"prompt\":\"rollback prompt\",\"at_sec\":1,"
+        "\"channel\":\"wecom\",\"peer\":\"carol\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    cJSON *resp = cJSON_Parse(r);
+    TEST_ASSERT(resp != NULL);
+    const char *rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(resp, "id"));
+    TEST_ASSERT(rid != NULL && rid[0]);
+    char rollback_id[64];
+    snprintf(rollback_id, sizeof(rollback_id), "%s", rid);
+    cJSON_Delete(resp);
+    free(r);
+
+    char cron_dir[700];
+    snprintf(cron_dir, sizeof(cron_dir), "%s/cron", ws);
+    TEST_ASSERT(chmod(cron_dir, 0555) == 0);
+    TEST_ASSERT(cron_store_mark_dispatched(store, rollback_id, time(NULL) + 5) == -1);
+    char *carol_list = cron_store_format_list(store, "wecom", "carol");
+    TEST_ASSERT(carol_list != NULL && strstr(carol_list, "rollback prompt") != NULL);
+    free(carol_list);
+    char remove_args[256];
+    snprintf(remove_args, sizeof(remove_args),
+             "{\"action\":\"remove\",\"id\":\"%s\",\"channel\":\"wecom\",\"peer\":\"carol\"}",
+             rollback_id);
+    r = tools_execute_blocking(reg, "cron", remove_args, &err);
+    TEST_ASSERT(r != NULL && err == 1 && strstr(r, "failed to save") != NULL);
+    free(r);
+    TEST_ASSERT(chmod(cron_dir, 0755) == 0);
+    carol_list = cron_store_format_list(store, "wecom", "carol");
+    TEST_ASSERT(carol_list != NULL && strstr(carol_list, "rollback prompt") != NULL);
+    free(carol_list);
+    TEST_ASSERT(cron_store_mark_dispatched(store, rollback_id, time(NULL) + 5) == 0);
+    carol_list = cron_store_format_list(store, "wecom", "carol");
+    TEST_ASSERT(carol_list != NULL && strstr(carol_list, "rollback prompt") == NULL);
+    free(carol_list);
+
     tools_destroy(reg);
     cron_store_destroy(store);
     test_remove_tree(ws);
@@ -617,6 +727,7 @@ int main(void) {
     test_deep_nested_args_and_bytecode_rejected();
 #endif
     test_fs_tools_and_sandbox();
+    test_fs_tools_configured_protection_and_fifo();
     test_cron_store_and_tool();
     printf("test_tools: OK\n");
     return 0;

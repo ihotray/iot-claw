@@ -4,6 +4,7 @@
   "api_key": "",
   "workspace": "./workspace",
   "sessions_dir": "",
+  "system_prompt_path": "",
   "max_tool_iterations": 128,
   "max_history_messages": 128,
   "max_history_bytes": 65536,
@@ -57,5 +58,17 @@
     "bot_id": "",
     "secret": "",
     "session": "wecom"
+  },
+  "gateway": {
+    "enabled": false,
+    "listen": "127.0.0.1:19980",
+    "auth_token": "",
+    "skill_signing_key": "",
+    "prompt_signing_key": ""
+  },
+  "security": {
+    "commands_allow": [],
+    "commands_deny": [],
+    "prompt_guard": []
   }
 }

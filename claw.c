@@ -131,16 +131,35 @@ static void on_cron_tick(void *arg) {
                     break;
                 }
             }
+            if (!target) {
+                MG_INFO(("cron: skipping %s: target channel %s not active", job.id, job.channel));
+                if (cron_store_mark_dispatched(p->cron, job.id, now) != 0) {
+                    MG_ERROR(("cron: failed to persist skipped job %s", job.id));
+                }
+                break;
+            }
+        } else {
+            target = &p->channels[0];
         }
-        if (!target) target = &p->channels[0];
-        if (!target || !target->session) continue;
+        if (!target || !target->session) break;
 
         const char *peer = job.peer[0] ? job.peer : NULL;
-        if (agent_session_trigger_prompt(target->session, peer, job.prompt) == 0) {
+        int trc = agent_session_trigger_prompt(target->session, peer, job.prompt);
+        if (trc == AGENT_TRIGGER_OK) {
             MG_INFO(("cron: triggered %s (%s)", job.id, job.name));
-            (void)cron_store_mark_dispatched(p->cron, job.id, now);
+            if (cron_store_mark_dispatched(p->cron, job.id, now) != 0) {
+                MG_ERROR(("cron: failed to persist dispatched job %s", job.id));
+            }
             break;
         }
+        if (trc == AGENT_TRIGGER_BLOCKED) {
+            MG_INFO(("cron: dropping blocked job %s (%s)", job.id, job.name));
+            if (cron_store_mark_dispatched(p->cron, job.id, now) != 0) {
+                MG_ERROR(("cron: failed to persist blocked job %s", job.id));
+            }
+            break;
+        }
+        /* Busy/idle failure: try the next due job this tick. */
     }
 }
 
@@ -195,23 +214,15 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
     snprintf(next_cfg->gateway.listen, sizeof(next_cfg->gateway.listen), "%s", p->cfg.gateway.listen);
     snprintf(next_cfg->workspace, sizeof(next_cfg->workspace), "%s", p->cfg.workspace);
     snprintf(next_cfg->sessions_dir, sizeof(next_cfg->sessions_dir), "%s", p->cfg.sessions_dir);
-    if (next_cfg->api_key[0] == '\0' && p->env_api_key[0] != '\0') {
+    if (p->env_api_key[0] != '\0') {
+        if (next_cfg->model_count > 0) {
+            size_t active = config_active_model_index(next_cfg);
+            snprintf(next_cfg->models[active].api_key, sizeof(next_cfg->models[active].api_key),
+                     "%s", p->env_api_key);
+        }
         snprintf(next_cfg->api_key, sizeof(next_cfg->api_key), "%s", p->env_api_key);
-        int filled = 0;
-        for (size_t i = 0; i < next_cfg->model_count; i++) {
-            if (next_cfg->models[i].enabled && next_cfg->models[i].api_key[0] == '\0') {
-                snprintf(next_cfg->models[i].api_key, sizeof(next_cfg->models[i].api_key), "%s",
-                         p->env_api_key);
-                filled = 1;
-                break;
-            }
-        }
-        if (!filled && next_cfg->model_count > 0 && next_cfg->models[0].api_key[0] == '\0') {
-            snprintf(next_cfg->models[0].api_key, sizeof(next_cfg->models[0].api_key), "%s",
-                     p->env_api_key);
-        }
     }
-    if (next_cfg->gateway.auth_token[0] == '\0' && p->env_gw_token[0] != '\0') {
+    if (p->env_gw_token[0] != '\0') {
         snprintf(next_cfg->gateway.auth_token, sizeof(next_cfg->gateway.auth_token), "%s",
                  p->env_gw_token);
     }
@@ -562,6 +573,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         gw_hooks.ud = p;
         gw_hooks.cfg = &p->cfg;
         gw_hooks.config_path = p->config_path;
+        gw_hooks.env_api_key = p->env_api_key;
         gw_hooks.orig_log_level = p->init_log_level;
         gw_hooks.list_channels = gw_list_channels;
         gw_hooks.on_model_updated = gw_on_model_updated;

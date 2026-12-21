@@ -2,6 +2,8 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -326,7 +328,8 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
 
     struct model_config *target = NULL;
     if (!model_name || !model_name[0]) {
-        target = &cfg->models[0];
+        target = find_model_entry(cfg, NULL);
+        if (!target) target = &cfg->models[0];
     } else {
         target = find_model_entry(cfg, model_name);
         if (!target) {
@@ -346,6 +349,13 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
         }
     }
 
+    if (api_base && api_base[0] && api_key == NULL &&
+        strcmp(target->api_base, api_base) != 0) {
+        *cfg = *backup;
+        free(backup);
+        reply_error(c, 400, "changing api_base requires explicit payload.api_key");
+        return;
+    }
     if (model && model[0]) snprintf(target->model, sizeof(target->model), "%s", model);
     if (provider && provider[0]) snprintf(target->provider, sizeof(target->provider), "%s", provider);
     if (api_base && api_base[0]) snprintf(target->api_base, sizeof(target->api_base), "%s", api_base);
@@ -362,7 +372,8 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
         return;
     }
     if (gw->hooks.config_path && gw->hooks.config_path[0]) {
-        if (config_save_models(gw->hooks.config_path, cfg, err, sizeof(err)) != 0) {
+        if (config_save_models(gw->hooks.config_path, cfg, gw->hooks.env_api_key, err,
+                               sizeof(err)) != 0) {
             char ignore_err[64];
             *cfg = *backup;
             free(backup);
@@ -522,7 +533,13 @@ static void handle_model_ping(struct gateway *gw, struct mg_connection *c,
             return;
         }
         if (p_key) api_key = p_key;
-        if (p_base && p_base[0]) api_base = p_base;
+        if (p_base && p_base[0]) {
+            if (!p_key && strcmp(p_base, cfg->api_base) != 0) {
+                reply_error(c, 400, "api_base override requires explicit payload.api_key");
+                return;
+            }
+            api_base = p_base;
+        }
         if (p_model && p_model[0]) model = p_model;
     }
 
@@ -840,7 +857,25 @@ static int decode_base64_alloc(const char *b64, size_t max_decoded, char **out_b
     return 0;
 }
 
+static void fsync_parent_dir(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash) return;
+    size_t len = (size_t)(slash - path);
+    if (len == 0) len = 1;
+    char dir[768];
+    if (len >= sizeof(dir)) return;
+    memcpy(dir, path, len);
+    dir[len] = '\0';
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        (void)fsync(dfd);
+        close(dfd);
+    }
+}
+
 static int write_file_atomic(const char *path, const char *data, size_t len) {
+    struct stat st;
+    if (lstat(path, &st) == 0 && (S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode))) return -1;
     char tmp[768];
     int n = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
     if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
@@ -862,6 +897,294 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
     if (err || rename(tmp, path) != 0) {
         unlink(tmp);
         return -1;
+    }
+    fsync_parent_dir(path);
+    return 0;
+}
+
+static int path_within_root_gw(const char *root, const char *cand) {
+    size_t rlen = strlen(root);
+    if (strncmp(cand, root, rlen) != 0) return 0;
+    return cand[rlen] == '\0' || cand[rlen] == '/';
+}
+
+static void sha256_hex(const unsigned char *data, size_t len, char out[65]) {
+    unsigned char digest[32];
+    mg_sha256_ctx ctx;
+    mg_sha256_init(&ctx);
+    if (len > 0 && data) mg_sha256_update(&ctx, data, len);
+    mg_sha256_final(digest, &ctx);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+    out[64] = '\0';
+}
+
+static int build_update_signature_payload(char *out, size_t out_cap, const char *kind,
+                                          const char *operation, const char *target,
+                                          const char *version, const unsigned char *content,
+                                          size_t content_len) {
+    char digest[65];
+    sha256_hex(content, content_len, digest);
+    int n = snprintf(out, out_cap, "%s\n%s\n%s\n%s\n%s\n", kind, operation,
+                     target ? target : "", version, digest);
+    return (n < 0 || (size_t)n >= out_cap) ? -1 : 0;
+}
+
+static int version_cmp(const char *a, const char *b) {
+    while (*a || *b) {
+        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+            while (*a == '0') a++;
+            while (*b == '0') b++;
+            const char *sa = a;
+            const char *sb = b;
+            while (isdigit((unsigned char)*a)) a++;
+            while (isdigit((unsigned char)*b)) b++;
+            size_t la = (size_t)(a - sa);
+            size_t lb = (size_t)(b - sb);
+            if (la != lb) return la < lb ? -1 : 1;
+            int c = memcmp(sa, sb, la);
+            if (c != 0) return c < 0 ? -1 : 1;
+        } else {
+            unsigned char ca = (unsigned char)*a;
+            unsigned char cb = (unsigned char)*b;
+            if (ca != cb) return ca < cb ? -1 : 1;
+            if (ca == 0) break;
+            a++;
+            b++;
+        }
+    }
+    return 0;
+}
+
+static int gateway_versions_path(const struct gateway *gw, char *out, size_t out_cap) {
+    if (!gw || !gw->hooks.cfg || !gw->hooks.cfg->workspace[0]) return -1;
+    int n = snprintf(out, out_cap, "%s/.gateway_versions.json", gw->hooks.cfg->workspace);
+    return (n < 0 || (size_t)n >= out_cap) ? -1 : 0;
+}
+
+static cJSON *load_version_state(const struct gateway *gw, char *err, size_t errlen) {
+    char path[704];
+    if (gateway_versions_path(gw, path, sizeof(path)) != 0) {
+        snprintf(err, errlen, "gateway version state path too long");
+        return NULL;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        if (errno == ENOENT) return cJSON_CreateObject();
+        snprintf(err, errlen, "failed to open gateway version state");
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 65536) {
+        fclose(f);
+        snprintf(err, errlen, "invalid gateway version state file");
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = (char *)malloc(sz + 1);
+    if (!buf) {
+        fclose(f);
+        snprintf(err, errlen, "out of memory");
+        return NULL;
+    }
+    size_t n = sz > 0 ? fread(buf, 1, sz, f) : 0;
+    fclose(f);
+    buf[n] = '\0';
+    cJSON *root = cJSON_ParseWithLength(buf, n);
+    free(buf);
+    if (!cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        snprintf(err, errlen, "corrupt gateway version state");
+        return NULL;
+    }
+    return root;
+}
+
+static int save_version_state(const struct gateway *gw, const cJSON *state, char *err, size_t errlen) {
+    char path[704];
+    if (gateway_versions_path(gw, path, sizeof(path)) != 0) {
+        snprintf(err, errlen, "gateway version state path too long");
+        return -1;
+    }
+    char *json = cJSON_PrintUnformatted(state);
+    if (!json) {
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    size_t len = strlen(json);
+    int rc = write_file_atomic(path, json, len);
+    cJSON_free(json);
+    if (rc != 0) {
+        snprintf(err, errlen, "failed to persist gateway version state");
+        return -1;
+    }
+    return 0;
+}
+
+/* Returns 0 when recorded, 1 on version replay/rollback, -1 on internal error. */
+static int version_check_and_record(struct gateway *gw, int is_prompt, const char *skill_id,
+                                    const char *version, char *err, size_t errlen) {
+    if (!version || !version[0]) {
+        snprintf(err, errlen, "payload.version must not be empty when signing is enabled");
+        return -1;
+    }
+    cJSON *state = load_version_state(gw, err, errlen);
+    if (!state) return -1;
+    const char *last = NULL;
+    if (is_prompt) {
+        const cJSON *cur = cJSON_GetObjectItemCaseSensitive(state, "prompt");
+        if (cJSON_IsString(cur) && cur->valuestring) last = cur->valuestring;
+        if (last && version_cmp(version, last) <= 0) {
+            cJSON_Delete(state);
+            snprintf(err, errlen, "version must be greater than previously applied version");
+            return 1;
+        }
+        cJSON *v = cJSON_CreateString(version);
+        if (!v) {
+            cJSON_Delete(state);
+            snprintf(err, errlen, "out of memory");
+            return -1;
+        }
+        if (cJSON_GetObjectItemCaseSensitive(state, "prompt")) {
+            if (!cJSON_ReplaceItemInObjectCaseSensitive(state, "prompt", v)) {
+                cJSON_Delete(v);
+                cJSON_Delete(state);
+                snprintf(err, errlen, "out of memory");
+                return -1;
+            }
+        } else if (!cJSON_AddItemToObject(state, "prompt", v)) {
+            cJSON_Delete(v);
+            cJSON_Delete(state);
+            snprintf(err, errlen, "out of memory");
+            return -1;
+        }
+    } else {
+        cJSON *skills = cJSON_GetObjectItemCaseSensitive(state, "skills");
+        if (skills && !cJSON_IsObject(skills)) {
+            cJSON_Delete(state);
+            snprintf(err, errlen, "corrupt gateway version state");
+            return -1;
+        }
+        if (skills) {
+            const cJSON *cur = cJSON_GetObjectItemCaseSensitive(skills, skill_id);
+            if (cJSON_IsString(cur) && cur->valuestring) last = cur->valuestring;
+        }
+        if (last && version_cmp(version, last) <= 0) {
+            cJSON_Delete(state);
+            snprintf(err, errlen, "version must be greater than previously applied version");
+            return 1;
+        }
+        if (!skills) {
+            skills = cJSON_AddObjectToObject(state, "skills");
+            if (!skills) {
+                cJSON_Delete(state);
+                snprintf(err, errlen, "out of memory");
+                return -1;
+            }
+        }
+        cJSON *v = cJSON_CreateString(version);
+        if (!v) {
+            cJSON_Delete(state);
+            snprintf(err, errlen, "out of memory");
+            return -1;
+        }
+        if (cJSON_GetObjectItemCaseSensitive(skills, skill_id)) {
+            if (!cJSON_ReplaceItemInObjectCaseSensitive(skills, skill_id, v)) {
+                cJSON_Delete(v);
+                cJSON_Delete(state);
+                snprintf(err, errlen, "out of memory");
+                return -1;
+            }
+        } else if (!cJSON_AddItemToObject(skills, skill_id, v)) {
+            cJSON_Delete(v);
+            cJSON_Delete(state);
+            snprintf(err, errlen, "out of memory");
+            return -1;
+        }
+    }
+    int rc = save_version_state(gw, state, err, errlen);
+    cJSON_Delete(state);
+    return rc;
+}
+
+static int check_update_signature(const char *key, const char *kind, const char *operation,
+                                  const char *target, const char *version,
+                                  const unsigned char *content, size_t content_len,
+                                  const char *signature) {
+    char payload[512];
+    if (build_update_signature_payload(payload, sizeof(payload), kind, operation, target,
+                                       version ? version : "", content, content_len) != 0) {
+        return 0;
+    }
+    return verify_hmac_hex(key, payload, strlen(payload), signature);
+}
+
+/* Returns 0 for existing safe path, 0 with *exists=0 for missing non-write target, -1 unsafe/error. */
+static int valid_skill_id(const char *id);
+
+static int prepare_skill_paths(const struct claw_config *cfg, const char *skill_id, int for_write,
+                               char *dir_out, size_t dir_cap, char *file_out, size_t file_cap,
+                               int *exists) {
+    if (exists) *exists = 0;
+    if (!cfg || !skill_id || !valid_skill_id(skill_id)) return -1;
+    char ws_real[PATH_MAX];
+    if (!realpath(cfg->workspace, ws_real)) return -1;
+    char skills_path[PATH_MAX];
+    int n = snprintf(skills_path, sizeof(skills_path), "%s/skills", ws_real);
+    if (n < 0 || (size_t)n >= sizeof(skills_path)) return -1;
+    struct stat st;
+    if (lstat(skills_path, &st) == 0) {
+        if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -1;
+    } else if (errno == ENOENT) {
+        if (!for_write) return 0;
+        if (mkdir(skills_path, 0755) != 0) return -1;
+    } else {
+        return -1;
+    }
+    char skills_real[PATH_MAX];
+    if (!realpath(skills_path, skills_real) || !path_within_root_gw(ws_real, skills_real)) return -1;
+
+    char dir_path[PATH_MAX];
+    n = snprintf(dir_path, sizeof(dir_path), "%s/%s", skills_real, skill_id);
+    if (n < 0 || (size_t)n >= sizeof(dir_path)) return -1;
+    if (lstat(dir_path, &st) == 0) {
+        if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -1;
+    } else if (errno == ENOENT) {
+        if (!for_write) return 0;
+        if (mkdir(dir_path, 0755) != 0) return -1;
+    } else {
+        return -1;
+    }
+    char dir_real[PATH_MAX];
+    if (!realpath(dir_path, dir_real) || !path_within_root_gw(ws_real, dir_real)) return -1;
+
+    char file_path[PATH_MAX];
+    n = snprintf(file_path, sizeof(file_path), "%s/SKILL.md", dir_real);
+    if (n < 0 || (size_t)n >= sizeof(file_path)) return -1;
+    if (lstat(file_path, &st) == 0 && (S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode))) return -1;
+    if (strlen(dir_real) >= dir_cap || strlen(file_path) >= file_cap) return -1;
+    snprintf(dir_out, dir_cap, "%s", dir_real);
+    snprintf(file_out, file_cap, "%s", file_path);
+    if (exists) *exists = 1;
+    return 0;
+}
+
+static int prepare_prompt_path(const char *path, int for_write) {
+    if (!path || !path[0]) return -1;
+    struct stat st;
+    if (lstat(path, &st) == 0 && (S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode))) return -1;
+    if (!for_write) return 0;
+    char parent[640];
+    const char *slash = strrchr(path, '/');
+    if (slash && slash != path) {
+        size_t plen = (size_t)(slash - path);
+        if (plen >= sizeof(parent)) return -1;
+        memcpy(parent, path, plen);
+        parent[plen] = '\0';
+        if (fs_mkdir_p(parent) != 0) return -1;
     }
     return 0;
 }
@@ -904,45 +1227,87 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
         reply_error(c, 400, "invalid payload.operation (expected add, update, delete)");
         return;
     }
-
-    char dir_path[640];
-    char file_path[700];
-    int dn = snprintf(dir_path, sizeof(dir_path), "%s/skills/%s", cfg->workspace, skill_id);
-    int fn = snprintf(file_path, sizeof(file_path), "%s/skills/%s/SKILL.md", cfg->workspace, skill_id);
-    if (dn < 0 || (size_t)dn >= sizeof(dir_path) || fn < 0 || (size_t)fn >= sizeof(file_path)) {
-        reply_error(c, 500, "skill path too long");
+    const char *sign_key = cfg->gateway.skill_signing_key;
+    int signing = sign_key[0] != '\0';
+    if (signing && (!version || !version[0])) {
+        reply_error(c, 400, "payload.version is required when signing is enabled");
         return;
     }
 
-    const char *sign_key = cfg->gateway.skill_signing_key;
+    char dir_path[PATH_MAX];
+    char file_path[PATH_MAX];
+    char *decoded = NULL;
+    size_t decoded_len = 0;
     if (is_delete) {
-        if (sign_key[0] != '\0' && !verify_hmac_hex(sign_key, skill_id, strlen(skill_id), signature)) {
+        if (signing &&
+            !check_update_signature(sign_key, "skill", operation, skill_id, version, NULL, 0,
+                                    signature)) {
             reply_error(c, 401, "invalid signature");
             return;
         }
-        if (unlink(file_path) != 0 && errno != ENOENT) {
-            reply_error(c, 500, "failed to delete skill file");
+        int exists = 0;
+        if (prepare_skill_paths(cfg, skill_id, 0, dir_path, sizeof(dir_path), file_path,
+                                sizeof(file_path), &exists) != 0) {
+            reply_error(c, 400, "unsafe or invalid skill path");
             return;
         }
-        (void)rmdir(dir_path);
+        if (signing) {
+            int vrc = version_check_and_record(gw, 0, skill_id, version, err, sizeof(err));
+            if (vrc == 1) {
+                reply_error(c, 409, err);
+                return;
+            }
+            if (vrc < 0) {
+                reply_error(c, 500, err);
+                return;
+            }
+        }
+        if (exists) {
+            if (unlink(file_path) != 0 && errno != ENOENT) {
+                reply_error(c, 500, "failed to delete skill file");
+                return;
+            }
+            fsync_parent_dir(file_path);
+            (void)rmdir(dir_path);
+        }
     } else {
         const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
         if (!cJSON_IsString(content_j) || !content_j->valuestring) {
             reply_error(c, 400, "payload.content must be a base64 string");
             return;
         }
-        char *decoded = NULL;
-        size_t decoded_len = 0;
         if (decode_base64_alloc(content_j->valuestring, GW_SKILL_MAX_BYTES, &decoded, &decoded_len) != 0) {
             reply_error(c, 400, "invalid or oversized base64 payload.content");
             return;
         }
-        if (sign_key[0] != '\0' && !verify_hmac_hex(sign_key, decoded, decoded_len, signature)) {
+        if (signing &&
+            !check_update_signature(sign_key, "skill", operation, skill_id, version,
+                                    (const unsigned char *)decoded, decoded_len, signature)) {
             free(decoded);
             reply_error(c, 401, "invalid signature");
             return;
         }
-        if (fs_mkdir_p(dir_path) != 0 || write_file_atomic(file_path, decoded, decoded_len) != 0) {
+        int exists = 0;
+        if (prepare_skill_paths(cfg, skill_id, 1, dir_path, sizeof(dir_path), file_path,
+                                sizeof(file_path), &exists) != 0) {
+            free(decoded);
+            reply_error(c, 400, "unsafe or invalid skill path");
+            return;
+        }
+        if (signing) {
+            int vrc = version_check_and_record(gw, 0, skill_id, version, err, sizeof(err));
+            if (vrc == 1) {
+                free(decoded);
+                reply_error(c, 409, err);
+                return;
+            }
+            if (vrc < 0) {
+                free(decoded);
+                reply_error(c, 500, err);
+                return;
+            }
+        }
+        if (write_file_atomic(file_path, decoded, decoded_len) != 0) {
             free(decoded);
             reply_error(c, 500, "failed to write skill file");
             return;
@@ -1008,23 +1373,46 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
     const char *sign_key = cfg->gateway.prompt_signing_key[0]
                                ? cfg->gateway.prompt_signing_key
                                : cfg->gateway.skill_signing_key;
+    int signing = sign_key[0] != '\0';
+    if (signing && (!version || !version[0])) {
+        reply_error(c, 400, "payload.version is required when signing is enabled");
+        return;
+    }
+    char *decoded = NULL;
     size_t decoded_len = 0;
     if (is_delete) {
-        if (sign_key[0] != '\0' && !verify_hmac_hex(sign_key, "delete", 6, signature)) {
+        if (signing &&
+            !check_update_signature(sign_key, "prompt", operation, "", version, NULL, 0,
+                                    signature)) {
             reply_error(c, 401, "invalid signature");
             return;
+        }
+        if (prepare_prompt_path(prompt_path, 0) != 0) {
+            reply_error(c, 400, "unsafe or invalid system prompt path");
+            return;
+        }
+        if (signing) {
+            int vrc = version_check_and_record(gw, 1, NULL, version, err, sizeof(err));
+            if (vrc == 1) {
+                reply_error(c, 409, err);
+                return;
+            }
+            if (vrc < 0) {
+                reply_error(c, 500, err);
+                return;
+            }
         }
         if (unlink(prompt_path) != 0 && errno != ENOENT) {
             reply_error(c, 500, "failed to delete custom system prompt");
             return;
         }
+        fsync_parent_dir(prompt_path);
     } else {
         const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
         if (!cJSON_IsString(content_j) || !content_j->valuestring) {
             reply_error(c, 400, "payload.content must be a base64 string");
             return;
         }
-        char *decoded = NULL;
         if (decode_base64_alloc(content_j->valuestring, GW_PROMPT_MAX_BYTES, &decoded, &decoded_len) != 0) {
             reply_error(c, 400, "invalid or oversized base64 payload.content");
             return;
@@ -1046,23 +1434,29 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
             reply_error(c, 400, "prompt content must not be whitespace-only");
             return;
         }
-        if (sign_key[0] != '\0' && !verify_hmac_hex(sign_key, decoded, decoded_len, signature)) {
+        if (signing &&
+            !check_update_signature(sign_key, "prompt", operation, "", version,
+                                    (const unsigned char *)decoded, decoded_len, signature)) {
             free(decoded);
             reply_error(c, 401, "invalid signature");
             return;
         }
-        char *slash = strrchr(prompt_path, '/');
-        if (slash && slash != prompt_path) {
-            char parent[640];
-            size_t plen = (size_t)(slash - prompt_path);
-            if (plen < sizeof(parent)) {
-                memcpy(parent, prompt_path, plen);
-                parent[plen] = '\0';
-                if (fs_mkdir_p(parent) != 0) {
-                    free(decoded);
-                    reply_error(c, 500, "failed to create system prompt directory");
-                    return;
-                }
+        if (prepare_prompt_path(prompt_path, 1) != 0) {
+            free(decoded);
+            reply_error(c, 400, "unsafe or invalid system prompt path");
+            return;
+        }
+        if (signing) {
+            int vrc = version_check_and_record(gw, 1, NULL, version, err, sizeof(err));
+            if (vrc == 1) {
+                free(decoded);
+                reply_error(c, 409, err);
+                return;
+            }
+            if (vrc < 0) {
+                free(decoded);
+                reply_error(c, 500, err);
+                return;
             }
         }
         if (write_file_atomic(prompt_path, decoded, decoded_len) != 0) {
@@ -1153,10 +1547,6 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
         prc = parse_policy_lines(content_j->valuestring, &next->commands_allow[0][0],
                                  SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
                                  &next->commands_allow_count);
-    } else if (strcmp(file, "commands.user.allow") == 0) {
-        prc = parse_policy_lines(content_j->valuestring, &next->commands_user_allow[0][0],
-                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
-                                 &next->commands_user_allow_count);
     } else if (strcmp(file, "commands.deny") == 0) {
         prc = parse_policy_lines(content_j->valuestring, &next->commands_deny[0][0],
                                  SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
@@ -1165,10 +1555,6 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
         prc = parse_policy_lines(content_j->valuestring, &next->prompt_guard[0][0],
                                  SECURITY_RULE_MAX, SECURITY_MAX_RULES,
                                  &next->prompt_guard_count);
-    } else if (strcmp(file, "channels.role") == 0) {
-        prc = parse_policy_lines(content_j->valuestring, &next->channels_role[0][0],
-                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_ROLES,
-                                 &next->channels_role_count);
     } else {
         free(next);
         reply_error(c, 400, "unsupported security policy file");

@@ -458,6 +458,9 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("/exit", out)
         self.assertIn("/skills", out)
         self.assertIn("/tools", out)
+        cw.send("   ")
+        out = cw.read_prompt()
+        self.assertNotIn("assistant>", out)
         cw.send("/exit")
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
@@ -2766,6 +2769,387 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read(timeout=5)
         self.assertEqual(code, 0)
 
+    def test_env_api_key_and_gateway_token_override_and_reload(self):
+        import urllib.error
+        import urllib.request
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        gw_port = probe.getsockname()[1]
+        probe.close()
+
+        cw = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="envgw",
+            tui_mode=False,
+            overrides={
+                "api_key": "config-key",
+                "gateway": {
+                    "enabled": True,
+                    "listen": f"127.0.0.1:{gw_port}",
+                    "auth_token": "config-gw-token",
+                },
+            },
+            env={
+                "IOT_CLAW_API_KEY": "env-key",
+                "IOT_CLAW_GATEWAY_TOKEN": "env-gw-token",
+            },
+        )
+        self.addCleanup(cw.close)
+        base = f"http://127.0.0.1:{gw_port}"
+
+        def http_req(method, path, body=None, headers=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            hdrs = {"Content-Type": "application/json"}
+            if headers:
+                hdrs.update(headers)
+            req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                st, _ = http_req("GET", "/health")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        st, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer config-gw-token"})
+        self.assertEqual(st, 401)
+        st, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer env-gw-token"})
+        self.assertEqual(st, 200)
+
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_ping",
+            "payload": {},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp.get("status"), "ok")
+        reqs = self.server.get_requests()
+        self.assertGreaterEqual(len(reqs), 1)
+        self.assertEqual(reqs[-1]["headers"].get("authorization"), "Bearer env-key")
+
+        # Reload again and verify the environment key/token still win over config values.
+        st, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer env-gw-token"})
+        self.assertEqual(st, 200)
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_ping",
+            "payload": {},
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp.get("status"), "ok")
+        reqs = self.server.get_requests()
+        self.assertEqual(reqs[-1]["headers"].get("authorization"), "Bearer env-key")
+
+        # Persisting model config must not write the environment-provided key to disk.
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "model_config",
+            "payload": {"model": "mock-model-2"},
+        })
+        self.assertEqual(st, 200)
+        with open(cw._cfg_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved.get("api_key"), "config-key")
+        self.assertNotIn("env-key", json.dumps(saved))
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "model_ping",
+            "payload": {},
+        })
+        self.assertEqual(st, 200)
+        reqs = self.server.get_requests()
+        self.assertEqual(reqs[-1]["headers"].get("authorization"), "Bearer env-key")
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
+    def test_cron_duplicate_json_keys_force_current_scope(self):
+        dup_args = json.dumps({
+            "action": "add",
+            "prompt": "scoped cron",
+            "at_sec": 3600,
+            "channel": "victim",
+            "peer": "alice",
+        })
+        # Inject duplicate attacker-controlled keys that would be returned first by cJSON.
+        dup_args = dup_args[:-1] + ',"channel":"victim2","peer":"bob"}'
+        self.server.script([
+            tool_call_response("cron", dup_args, call_id="call_dup"),
+            text_response("cron-ok"),
+        ])
+        cw = self.start_session(session="crondup")
+        cw.send("schedule")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> cron-ok", out)
+        cron_file = os.path.join(self.workspace, "cron", "jobs.json")
+        with open(cron_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        job = next(j for j in data if j.get("prompt") == "scoped cron")
+        self.assertEqual(job.get("channel"), "tui")
+        self.assertNotIn("peer", job)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_cron_scheduler_missing_channel_blocked_and_valid_jobs(self):
+        cron_dir = os.path.join(self.workspace, "cron")
+        os.makedirs(cron_dir, exist_ok=True)
+        now = time.time()
+        jobs = [
+            {"id": "job_1", "name": "missing", "prompt": "missing prompt",
+             "channel": "missing", "every_sec": 0, "next_run": now - 5},
+            {"id": "job_2", "name": "blocked", "prompt": "blocked prompt",
+             "channel": "tui", "every_sec": 0, "next_run": now - 5},
+            {"id": "job_3", "name": "valid", "prompt": "valid prompt",
+             "channel": "tui", "every_sec": 0, "next_run": now - 5},
+        ]
+        with open(os.path.join(cron_dir, "jobs.json"), "w", encoding="utf-8") as f:
+            json.dump(jobs, f)
+        self.server.script([text_response("cron-ran")])
+        cw = self.start_session(
+            overrides={"security": {"prompt_guard": ["blocked prompt"]}},
+            session="cronrun",
+        )
+        self.server.wait_for_requests(1, timeout=6)
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["json"]["messages"][-1]["content"], "valid prompt")
+        deadline = time.time() + 2.0
+        data = None
+        while time.time() < deadline:
+            try:
+                with open(os.path.join(cron_dir, "jobs.json"), "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if data == []:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.05)
+        self.assertEqual(data, [])
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_wechat_cron_peer_mismatch_does_not_reuse_previous_context(self):
+        sent = []
+        cond = threading.Condition()
+        poll_count = [0]
+
+        class CronPeerHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, obj):
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if self.path.endswith("/ilink/bot/getupdates"):
+                    poll_count[0] += 1
+                    msgs = []
+                    if poll_count[0] == 1:
+                        msgs = [{
+                            "from_user_id": "userA",
+                            "context_token": "tok-A",
+                            "item_list": [{"type": 1, "text_item": {"text": "hello A"}}],
+                        }]
+                    else:
+                        time.sleep(0.05)
+                    self._send_json({"ret": 0, "errcode": 0, "msgs": msgs})
+                elif self.path.endswith("/ilink/bot/sendmessage"):
+                    with cond:
+                        sent.append(body["msg"])
+                        cond.notify_all()
+                    self._send_json({"ret": 0, "errcode": 0})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), CronPeerHandler)
+        wx_port = wx_srv.server_address[1]
+        threading.Thread(target=wx_srv.serve_forever, daemon=True).start()
+        self.addCleanup(wx_srv.shutdown)
+        self.addCleanup(wx_srv.server_close)
+
+        cron_dir = os.path.join(self.workspace, "cron")
+        os.makedirs(cron_dir, exist_ok=True)
+        with open(os.path.join(cron_dir, "jobs.json"), "w", encoding="utf-8") as f:
+            json.dump([{
+                "id": "job_1",
+                "name": "proactive",
+                "prompt": "cron for B",
+                "channel": "wechat",
+                "peer": "userB",
+                "every_sec": 0,
+                "next_run": time.time() + 2.0,
+            }], f)
+
+        self.server.script([text_response("answer-A"), text_response("cron-B")])
+        cw = self.start_session(
+            overrides={
+                "wechat": {
+                    "enabled": True,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 5,
+                    "session": "wechat-cron",
+                }
+            },
+            env={"IOT_CLAW_WECHAT_TOKEN": "wx-secret-token"},
+            session="ignored-cron",
+            tui_mode=False,
+        )
+
+        def wait_sent(pred, timeout=5.0):
+            deadline = time.monotonic() + timeout
+            with cond:
+                while True:
+                    if any(pred(m) for m in sent):
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise AssertionError(f"timeout waiting sendmessage; sent={sent}")
+                    cond.wait(remaining)
+
+        wait_sent(lambda m: m["item_list"][0]["text_item"]["text"] == "answer-A")
+        self.server.wait_for_requests(2, timeout=7)
+        reqs = self.server.get_requests()
+        self.assertEqual(reqs[1]["json"]["messages"][-1]["content"], "cron for B")
+        time.sleep(0.3)
+        with cond:
+            self.assertFalse(any(m["item_list"][0]["text_item"]["text"] == "cron-B" for m in sent))
+            self.assertTrue(all(m["to_user_id"] == "userA" for m in sent))
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
+    def test_gateway_mqtt_connect_verifies_ip_literal_certificate_identity(self):
+        import urllib.error
+        import urllib.request
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cert = os.path.join(repo_root, "tests", "tls_cert.pem")
+        key = os.path.join(repo_root, "tests", "tls_key.pem")
+
+        class TlsBroker:
+            def __init__(self, host):
+                self.host = host
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self.sock.bind((host, 0))
+                self.port = self.sock.getsockname()[1]
+                self.sock.listen(1)
+                self.sock.settimeout(6)
+                self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                self.ctx.load_cert_chain(certfile=cert, keyfile=key)
+                self.sent_connack = False
+                self.errors = []
+                self.thread = threading.Thread(target=self.run, daemon=True)
+
+            def run(self):
+                try:
+                    raw, _ = self.sock.accept()
+                    raw.settimeout(5)
+                    with self.ctx.wrap_socket(raw, server_side=True) as conn:
+                        conn.settimeout(2)
+                        data = conn.recv(4096)
+                        if data:
+                            conn.sendall(bytes([0x20, 0x03, 0x00, 0x00, 0x00]))
+                            self.sent_connack = True
+                            try:
+                                conn.recv(4096)
+                            except Exception:
+                                pass
+                except Exception as exc:
+                    self.errors.append(exc)
+
+            def start(self):
+                self.thread.start()
+                return self
+
+            def close(self):
+                try:
+                    self.sock.close()
+                except Exception:
+                    pass
+                self.thread.join(timeout=2)
+
+        good = TlsBroker("127.0.0.1").start()
+        bad = TlsBroker("127.0.0.2").start()
+        self.addCleanup(good.close)
+        self.addCleanup(bad.close)
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        gw_port = probe.getsockname()[1]
+        probe.close()
+
+        cw = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="gwtls",
+            tui_mode=False,
+            overrides={"gateway": {"enabled": True, "listen": f"127.0.0.1:{gw_port}"}},
+        )
+        self.addCleanup(cw.close)
+        base = f"http://127.0.0.1:{gw_port}"
+
+        def http_req(method, path, body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(
+                base + path, data=data, headers={"Content-Type": "application/json"}, method=method
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                st, _ = http_req("GET", "/health")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "mqtt_connect",
+            "payload": {
+                "broker": f"mqtts://127.0.0.1:{good.port}",
+                "agent_id": "DEV-TLS1",
+                "tls_ca": cert,
+            },
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"status": "connected"})
+        self.assertTrue(good.sent_connack)
+
+        # Same certificate has IP SAN 127.0.0.1 only; connecting to 127.0.0.2 must fail.
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "mqtt_connect",
+            "payload": {
+                "broker": f"mqtts://127.0.0.2:{bad.port}",
+                "agent_id": "DEV-TLS2",
+                "tls_ca": cert,
+            },
+        })
+        self.assertEqual(st, 502)
+        self.assertFalse(bad.sent_connack)
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
     def test_cli_help(self):
         res = subprocess.run([CLAW_BIN, "-h"], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0)
@@ -2957,6 +3341,20 @@ class IntegrationTests(unittest.TestCase):
         with open(cw._cfg_path, "r", encoding="utf-8") as f:
             saved_cfg = json.load(f)
         self.assertIn("model_list", saved_cfg)
+
+        # Changing api_base without an explicit api_key must not reuse the stored credential.
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_config",
+            "payload": {"model_name": "deepseek-chat", "api_base": "http://127.0.0.1:1/v1"},
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("api_key", resp.get("error", ""))
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_ping",
+            "payload": {"api_base": "http://127.0.0.1:1/v1", "model": "deepseek/deepseek-chat"},
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("api_key", resp.get("error", ""))
 
         # model_ping with Connection: close closes socket cleanly after response
         ping_body = json.dumps({
@@ -3246,10 +3644,16 @@ class IntegrationTests(unittest.TestCase):
             except Exception:
                 time.sleep(0.05)
 
+        def sign_update(kind, operation, target, version, content):
+            digest = hashlib.sha256(content).hexdigest()
+            payload = f"{kind}\n{operation}\n{target}\n{version}\n{digest}\n".encode("utf-8")
+            return hmac.new(sign_key.encode(), payload, hashlib.sha256).hexdigest()
+
         # 1) skill_update: reject path traversal, bad base64 padding, embedded NUL, and bad signature
         skill_md = b"---\nname: wifi_diag\ndescription: WiFi diagnostics\n---\nRun iwinfo.\n"
         skill_b64 = base64.b64encode(skill_md).decode("ascii")
-        skill_sig = hmac.new(sign_key.encode(), skill_md, hashlib.sha256).hexdigest()
+        skill_ver = "1.0.0"
+        skill_sig = sign_update("skill", "update", "wifi_diag", skill_ver, skill_md)
 
         st, _ = http_req("POST", "/api/hermit/command", {
             "action": "skill_update",
@@ -3272,23 +3676,50 @@ class IntegrationTests(unittest.TestCase):
 
         st, _ = http_req("POST", "/api/hermit/command", {
             "action": "skill_update",
-            "payload": {"skill_id": "wifi_diag", "version": "1.0.0", "operation": "update", "content": skill_b64, "signature": "0" * 64},
+            "payload": {"skill_id": "wifi_diag", "version": skill_ver, "operation": "update", "content": skill_b64, "signature": "0" * 64},
         })
         self.assertEqual(st, 401)
 
         st, resp = http_req("POST", "/api/hermit/command", {
             "action": "skill_update",
-            "payload": {"skill_id": "wifi_diag", "version": "1.0.0", "operation": "update", "content": skill_b64, "signature": skill_sig},
+            "payload": {"skill_id": "wifi_diag", "version": skill_ver, "operation": "update", "content": skill_b64, "signature": skill_sig},
         })
         self.assertEqual(st, 200)
         self.assertEqual(resp, {"status": "updated", "skill_id": "wifi_diag", "version": "1.0.0"})
         skill_file = os.path.join(self.workspace, "skills", "wifi_diag", "SKILL.md")
         self.assertTrue(os.path.exists(skill_file))
 
-        del_sig = hmac.new(sign_key.encode(), b"wifi_diag", hashlib.sha256).hexdigest()
+        # Replay of the same version/signature and cross-skill reuse must be rejected.
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "wifi_diag", "version": skill_ver, "operation": "update", "content": skill_b64, "signature": skill_sig},
+        })
+        self.assertEqual(st, 409)
+
+        cross_sig = sign_update("skill", "update", "wifi_diag", "1.0.1", skill_md)
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "other_skill", "version": "1.0.1", "operation": "update", "content": skill_b64, "signature": cross_sig},
+        })
+        self.assertEqual(st, 401)
+
+        # Symlinked skill directory must not redirect writes outside the workspace.
+        outside = tempfile.mkdtemp(prefix="iot-claw-skill-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        os.symlink(outside, os.path.join(self.workspace, "skills", "evil"))
+        evil_sig = sign_update("skill", "update", "evil", "1.0.0", skill_md)
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "skill_update",
+            "payload": {"skill_id": "evil", "version": "1.0.0", "operation": "update", "content": skill_b64, "signature": evil_sig},
+        })
+        self.assertEqual(st, 400)
+        self.assertFalse(os.path.exists(os.path.join(outside, "SKILL.md")))
+
+        del_ver = "1.0.1"
+        del_sig = sign_update("skill", "delete", "wifi_diag", del_ver, b"")
         st, resp = http_req("POST", "/api/hermit/command", {
             "action": "skill_update",
-            "payload": {"skill_id": "wifi_diag", "version": "1.0.0", "operation": "delete", "signature": del_sig},
+            "payload": {"skill_id": "wifi_diag", "version": del_ver, "operation": "delete", "signature": del_sig},
         })
         self.assertEqual(st, 200)
         self.assertEqual(resp["status"], "deleted")
@@ -3312,30 +3743,49 @@ class IntegrationTests(unittest.TestCase):
         prompt_bytes = (b"You are Hermit router diagnostics assistant. " * 3)
         self.assertGreaterEqual(len(prompt_bytes), 100)
         prompt_b64 = base64.b64encode(prompt_bytes).decode("ascii")
-        prompt_sig = hmac.new(sign_key.encode(), prompt_bytes, hashlib.sha256).hexdigest()
+        prompt_ver = "1.1.0"
+        prompt_sig = sign_update("prompt", "update", "", prompt_ver, prompt_bytes)
 
         st, resp = http_req("POST", "/api/hermit/command", {
             "action": "prompt_update",
-            "payload": {"version": "1.1.0", "operation": "update", "content": prompt_b64, "signature": prompt_sig},
+            "payload": {"version": prompt_ver, "operation": "update", "content": prompt_b64, "signature": prompt_sig},
         })
         self.assertEqual(st, 200)
         self.assertEqual(resp, {"status": "updated", "version": "1.1.0", "size": len(prompt_bytes)})
         prompt_file = os.path.join(self.workspace, "system_prompt.txt")
         self.assertTrue(os.path.exists(prompt_file))
 
-        reset_sig = hmac.new(sign_key.encode(), b"delete", hashlib.sha256).hexdigest()
+        reset_ver = "1.1.1"
+        reset_sig = sign_update("prompt", "delete", "", reset_ver, b"")
         st, resp = http_req("POST", "/api/hermit/command", {
             "action": "prompt_update",
-            "payload": {"version": "1.1.0", "operation": "delete", "signature": reset_sig},
+            "payload": {"version": reset_ver, "operation": "delete", "signature": reset_sig},
         })
         self.assertEqual(st, 200)
-        self.assertEqual(resp, {"status": "reset", "version": "1.1.0"})
+        self.assertEqual(resp, {"status": "reset", "version": "1.1.1"})
         self.assertFalse(os.path.exists(prompt_file))
+
+        # Downgrade/replay to older prompt version must be rejected.
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "prompt_update",
+            "payload": {"version": prompt_ver, "operation": "update", "content": prompt_b64, "signature": prompt_sig},
+        })
+        self.assertEqual(st, 409)
 
         # 3) security_policy_update: stored inside config.json (no extra policy files)
         st, _ = http_req("POST", "/api/hermit/command", {
             "action": "security_policy_update",
             "payload": {"file": "unknown.txt", "content": "foo"},
+        })
+        self.assertEqual(st, 400)
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "security_policy_update",
+            "payload": {"file": "commands.user.allow", "content": "foo\n"},
+        })
+        self.assertEqual(st, 400)
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "security_policy_update",
+            "payload": {"file": "channels.role", "content": "tui admin\n"},
         })
         self.assertEqual(st, 400)
 

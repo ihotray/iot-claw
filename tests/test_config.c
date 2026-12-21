@@ -148,6 +148,14 @@ static void test_validate(void) {
     cfg.sessions_dir[0] = '\0';
 
     config_defaults(&cfg);
+    cfg.security.commands_user_allow_count = 1;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    cfg.security.commands_user_allow_count = 0;
+    cfg.security.channels_role_count = 1;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    cfg.security.channels_role_count = 0;
+
+    config_defaults(&cfg);
     cfg.max_tool_iterations = 256;
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
     cfg.max_tool_iterations = 257;

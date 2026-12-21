@@ -110,6 +110,8 @@ time_t cron_expr_next(const char *expr, time_t after) {
         parse_cron_field(fields[4], 0, 6, 1, &m_dow) != 0) {
         return (time_t)-1;
     }
+    int dom_wild = fields[2][0] == '*';
+    int dow_wild = fields[4][0] == '*';
 
     time_t t = ((after / 60) + 1) * 60;
     time_t limit = after + (time_t)(4 * 366 * 86400);
@@ -128,7 +130,10 @@ time_t cron_expr_next(const char *expr, time_t after) {
             else t = nt;
             continue;
         }
-        if (!(m_dom & (1ULL << tm_v.tm_mday)) || !(m_dow & (1ULL << tm_v.tm_wday))) {
+        int dom_ok = (m_dom & (1ULL << tm_v.tm_mday)) != 0;
+        int dow_ok = (m_dow & (1ULL << tm_v.tm_wday)) != 0;
+        int day_ok = (!dom_wild && !dow_wild) ? (dom_ok || dow_ok) : (dom_ok && dow_ok);
+        if (!day_ok) {
             tm_v.tm_mday += 1;
             tm_v.tm_hour = 0;
             tm_v.tm_min = 0;
@@ -332,34 +337,54 @@ int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t 
     if (!store || !id || !id[0]) return -1;
     int rc = -1;
     pthread_mutex_lock(&store->mu);
+    size_t idx = store->count;
     for (size_t i = 0; i < store->count; i++) {
-        if (strcmp(store->jobs[i].id, id) != 0) continue;
-        if (store->jobs[i].cron_expr[0]) {
-            time_t next = cron_expr_next(store->jobs[i].cron_expr, now);
-            if (next == (time_t)-1) {
-                if (i + 1 < store->count) {
-                    memmove(&store->jobs[i], &store->jobs[i + 1],
-                            (store->count - i - 1) * sizeof(store->jobs[0]));
-                }
-                store->count--;
-            } else {
-                store->jobs[i].next_run = next;
-            }
-        } else if (store->jobs[i].every_sec > 0) {
-            time_t next = store->jobs[i].next_run + store->jobs[i].every_sec;
-            if (next <= now) next = now + store->jobs[i].every_sec;
-            store->jobs[i].next_run = next;
-        } else {
+        if (strcmp(store->jobs[i].id, id) == 0) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= store->count) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    size_t old_count = store->count;
+    struct cron_job *backup = old_count ? (struct cron_job *)malloc(old_count * sizeof(*backup)) : NULL;
+    if (old_count && !backup) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    if (backup) memcpy(backup, store->jobs, old_count * sizeof(*backup));
+
+    size_t i = idx;
+    if (store->jobs[i].cron_expr[0]) {
+        time_t next = cron_expr_next(store->jobs[i].cron_expr, now);
+        if (next == (time_t)-1) {
             if (i + 1 < store->count) {
                 memmove(&store->jobs[i], &store->jobs[i + 1],
                         (store->count - i - 1) * sizeof(store->jobs[0]));
             }
             store->count--;
+        } else {
+            store->jobs[i].next_run = next;
         }
-        (void)save_jobs_locked(store);
-        rc = 0;
-        break;
+    } else if (store->jobs[i].every_sec > 0) {
+        time_t next = store->jobs[i].next_run + store->jobs[i].every_sec;
+        if (next <= now) next = now + store->jobs[i].every_sec;
+        store->jobs[i].next_run = next;
+    } else {
+        if (i + 1 < store->count) {
+            memmove(&store->jobs[i], &store->jobs[i + 1],
+                    (store->count - i - 1) * sizeof(store->jobs[0]));
+        }
+        store->count--;
     }
+    rc = save_jobs_locked(store);
+    if (rc != 0 && backup) {
+        memcpy(store->jobs, backup, old_count * sizeof(*backup));
+        store->count = old_count;
+    }
+    free(backup);
     pthread_mutex_unlock(&store->mu);
     return rc;
 }
@@ -417,6 +442,13 @@ char *cron_store_format_list(struct cron_store *store, const char *channel, cons
 int cron_store_clear(struct cron_store *store, const char *channel, const char *peer) {
     if (!store) return -1;
     pthread_mutex_lock(&store->mu);
+    struct cron_job *backup = store->count ? (struct cron_job *)malloc(store->count * sizeof(*backup)) : NULL;
+    if (store->count && !backup) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    if (backup) memcpy(backup, store->jobs, store->count * sizeof(*backup));
+    size_t old_count = store->count;
     size_t kept = 0;
     for (size_t i = 0; i < store->count; i++) {
         if (!cron_job_matches_scope(&store->jobs[i], channel, peer)) {
@@ -427,6 +459,11 @@ int cron_store_clear(struct cron_store *store, const char *channel, const char *
     size_t removed = store->count - kept;
     store->count = kept;
     int rc = (removed > 0) ? save_jobs_locked(store) : 0;
+    if (rc != 0 && backup) {
+        memcpy(store->jobs, backup, old_count * sizeof(*backup));
+        store->count = old_count;
+    }
+    free(backup);
     pthread_mutex_unlock(&store->mu);
     MG_INFO(("cron: cleared %zu jobs (ch=%s peer=%s)",
              removed, channel ? channel : "*", peer ? peer : "-"));
@@ -556,12 +593,25 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         for (size_t i = 0; i < s->count; i++) {
             if (strcmp(s->jobs[i].id, id_j->valuestring) == 0 &&
                 cron_job_matches_scope(&s->jobs[i], scope_ch, scope_peer)) {
+                struct cron_job removed_job = s->jobs[i];
+                size_t old_count = s->count;
                 if (i + 1 < s->count) {
                     memmove(&s->jobs[i], &s->jobs[i + 1],
                             (s->count - i - 1) * sizeof(s->jobs[0]));
                 }
                 s->count--;
-                (void)save_jobs_locked(s);
+                if (save_jobs_locked(s) != 0) {
+                    if (s->count > i) {
+                        memmove(&s->jobs[i + 1], &s->jobs[i],
+                                (s->count - i) * sizeof(s->jobs[0]));
+                    }
+                    s->jobs[i] = removed_job;
+                    s->count = old_count;
+                    pthread_mutex_unlock(&s->mu);
+                    cJSON_Delete(args);
+                    if (is_error) *is_error = 1;
+                    return tools_make_error_json("failed to save cron jobs");
+                }
                 removed = 1;
                 break;
             }

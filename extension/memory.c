@@ -731,13 +731,17 @@ int memory_apply_compaction(struct memory *mem, int split_idx, const char *summa
         cJSON_AddItemToArray(next, dup);
     }
 
-    cJSON_Delete(mem->history);
+    cJSON *old_history = mem->history;
     mem->history = next;
     trim_history(mem->history, mem->max_history_messages);
     trim_history_bytes(mem->history);
     if (memory_compact(mem) != 0) {
         fprintf(stderr, "memory: failed to persist compacted history to %s\n", mem->path);
+        cJSON_Delete(mem->history);
+        mem->history = old_history;
+        return -1;
     }
+    cJSON_Delete(old_history);
     return 0;
 }
 

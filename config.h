@@ -115,7 +115,8 @@ int config_save_wechat_credentials(const char *path, const char *token, const ch
 int config_save_wechat_binding(const char *path, int enabled, const char *token,
                                const char *base_url, const char *account_id,
                                char *err, size_t errlen);
-int config_save_models(const char *path, const struct claw_config *cfg, char *err, size_t errlen);
+int config_save_models(const char *path, const struct claw_config *cfg,
+                       const char *env_api_key, char *err, size_t errlen);
 int config_save_security(const char *path, const struct security_config *sec, char *err, size_t errlen);
 size_t config_active_model_index(const struct claw_config *cfg);
 void config_sync_active_model(struct claw_config *cfg);

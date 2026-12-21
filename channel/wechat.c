@@ -467,22 +467,26 @@ static void fetch_typing_ticket(struct wechat_channel *w) {
 static void wechat_bind_turn(struct channel *ch) {
     struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
     if (!w) return;
-    if (ch->inbound_peer && ch->inbound_peer[0] &&
-        strcmp(ch->inbound_peer, w->inbound_user_id) != 0) {
+    /* Fail closed: never reuse a previous turn's peer/context token. */
+    int peer_matches = ch->inbound_peer && ch->inbound_peer[0] && w->inbound_user_id[0] &&
+                       strcmp(ch->inbound_peer, w->inbound_user_id) == 0;
+    if (!peer_matches || !w->inbound_context_token[0]) {
+        w->task_user_id[0] = '\0';
+        w->task_context_token[0] = '\0';
+        w->typing_active = 0;
+        w->typing_sent = 0;
         return;
     }
-    if (w->inbound_user_id[0] && w->inbound_context_token[0]) {
-        snprintf(w->task_user_id, sizeof(w->task_user_id), "%s", w->inbound_user_id);
-        snprintf(w->task_context_token, sizeof(w->task_context_token), "%s", w->inbound_context_token);
-        w->typing_active = 1;
-        w->typing_sent = 0;
-        const char *ticket = typing_cache_get(w, w->task_user_id);
-        if (ticket) {
-            send_typing_status(w, w->task_user_id, ticket, WECHAT_TYPING_STATUS_START);
-            start_typing_timer(w);
-        } else {
-            fetch_typing_ticket(w);
-        }
+    snprintf(w->task_user_id, sizeof(w->task_user_id), "%s", w->inbound_user_id);
+    snprintf(w->task_context_token, sizeof(w->task_context_token), "%s", w->inbound_context_token);
+    w->typing_active = 1;
+    w->typing_sent = 0;
+    const char *ticket = typing_cache_get(w, w->task_user_id);
+    if (ticket) {
+        send_typing_status(w, w->task_user_id, ticket, WECHAT_TYPING_STATUS_START);
+        start_typing_timer(w);
+    } else {
+        fetch_typing_ticket(w);
     }
 }
 
@@ -490,7 +494,7 @@ static void wechat_unbind_turn(struct channel *ch) {
     struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
     if (!w) return;
     stop_typing_timer(w);
-    if (w->typing_active && w->typing_sent && !w->stopped) {
+    if (w->typing_active && w->typing_sent && !w->stopped && w->task_user_id[0]) {
         const char *ticket = typing_cache_get(w, w->task_user_id);
         if (ticket) {
             send_typing_status(w, w->task_user_id, ticket, WECHAT_TYPING_STATUS_CANCEL);
@@ -498,6 +502,8 @@ static void wechat_unbind_turn(struct channel *ch) {
     }
     w->typing_active = 0;
     w->typing_sent = 0;
+    w->task_user_id[0] = '\0';
+    w->task_context_token[0] = '\0';
 }
 
 static void on_getupdates_done(void *userdata, const struct http_response *resp) {
@@ -1157,9 +1163,10 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
                 cJSON_Delete(root);
                 break;
             }
+            int orig_is_https = (strncmp(orig_base, "https://", 8) == 0);
             int valid_bu = cJSON_IsString(bu) && valid_wechat_field(bu->valuestring, 256) &&
-                           (strncmp(bu->valuestring, "http://", 7) == 0 ||
-                            strncmp(bu->valuestring, "https://", 8) == 0);
+                           (strncmp(bu->valuestring, "https://", 8) == 0 ||
+                            (!orig_is_https && strncmp(bu->valuestring, "http://", 7) == 0));
             const char *res_base = valid_bu ? bu->valuestring : orig_base;
             if (out) {
                 snprintf(out->token, sizeof(out->token), "%s", tok->valuestring);

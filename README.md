@@ -246,6 +246,18 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 - `-v LEVEL`：日志级别（0=关闭, 1=ERROR 默认, 2=INFO 业务轮次/工具/压缩/定时任务, 3=DEBUG 请求/响应/通道收发, 4=VERBOSE 含 Mongoose 底层日志；统一输出到 `stderr`）
 - `-h`：显示帮助
 
+### Gateway HTTP IPC
+
+启用 `gateway.enabled` 后监听 `gateway.listen`（默认 `127.0.0.1:19980`），提供 `/health`、`/ready`、`/reload` 及 `POST /api/hermit/command`（`action` 字段选择 `log_level_switch`、`model_config`/`model_status`/`model_ping`/`model_list`、`weixin_qrcode`/`weixin_status`/`weixin_unbind`、`skill_update`、`prompt_update`、`security_policy_update`、`mqtt_connect`）。回环地址按设计免 Bearer 鉴权；非回环访问需配置 `gateway.auth_token`（或环境变量 `IOT_CLAW_GATEWAY_TOKEN`）并携带 `Authorization: Bearer <token>`；`/reload` 始终要求 Bearer token。修改 `api_base` 时必须显式提供 `api_key`，禁止沿用旧 Key 到新地址。
+
+`skill_update` / `prompt_update` 配置 `gateway.skill_signing_key`（或 `prompt_signing_key`）后，`version` 必须非空且按目标严格递增（状态保存在 `<workspace>/.gateway_versions.json`）。签名原文为：
+
+```text
+<kind>\n<operation>\n<target>\n<version>\n<sha256_hex(decoded_content)>\n
+```
+
+其中 `kind` 为 `skill` 或 `prompt`，`target` 对 skill 为 `skill_id`、对 prompt 为空字符串，delete 操作的 `decoded_content` 按空字节串计算 SHA-256，最终以 HMAC-SHA256（hex）作为 `signature`。`security_policy_update` 仅支持 `commands.allow`、`commands.deny`、`prompt_guard.txt`；未实现的 `commands.user.allow`、`channels.role` 会被拒绝。`mqtt_connect` 的 `tls_ca`/`tls_cert`/`tls_key` 支持 PEM 字符串或文件路径；IP 字面量 broker 会省略 SNI 并依据证书 IP SAN 校验身份。
+
 ## 对话命令与 TUI 使用
 
 所有通道（TUI、MQTT、微信）统一支持以下斜杠命令：

@@ -556,6 +556,36 @@ static void test_compaction_split_format_and_apply(void) {
     test_remove_tree(ws);
 }
 
+static void test_compaction_persist_failure_rolls_back(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct memory *m = create_mem(ws, "compactfail", 6);
+    TEST_ASSERT(m != NULL);
+    for (int i = 0; i < 3; i++) {
+        cJSON *t = make_pair("question", "answer");
+        TEST_ASSERT(memory_append_turn(m, t) == 0);
+        cJSON_Delete(t);
+    }
+    int split = 0;
+    TEST_ASSERT(memory_compaction_split(m, 0, &split) == 1);
+    TEST_ASSERT(split == 4);
+    char dir[700];
+    snprintf(dir, sizeof(dir), "%s/sessions", ws);
+    TEST_ASSERT(chmod(dir, 0555) == 0);
+    int rc = memory_apply_compaction(m, split, "Summary", 1024);
+    TEST_ASSERT(chmod(dir, 0755) == 0);
+    TEST_ASSERT(rc == -1);
+    TEST_ASSERT(memory_history_count(m) == 6);
+    const cJSON *h = memory_history(m);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetArrayItem(h, 0), "content")),
+                       "question") == 0);
+    memory_destroy(m);
+    m = create_mem(ws, "compactfail", 6);
+    TEST_ASSERT(m != NULL && memory_history_count(m) == 6);
+    memory_destroy(m);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_create_sanitize_append_reload();
     test_peer_filenames_collision_free_and_bounded();
@@ -567,6 +597,7 @@ int main(void) {
     test_large_messages_and_history_byte_budget();
     test_compaction_bounds_disk_growth();
     test_compaction_split_format_and_apply();
+    test_compaction_persist_failure_rolls_back();
     printf("test_memory: OK\n");
     return 0;
 }
