@@ -556,6 +556,53 @@ static void test_compaction_split_format_and_apply(void) {
     test_remove_tree(ws);
 }
 
+static void test_fifo_session_rejected_without_blocking(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char dir[700], path[800];
+    snprintf(dir, sizeof(dir), "%s/sessions", ws);
+    TEST_ASSERT(fs_mkdir_p(dir) == 0);
+    snprintf(path, sizeof(path), "%s/fifo.jsonl", dir);
+    TEST_ASSERT(mkfifo(path, 0644) == 0);
+    struct memory *m = create_mem(ws, "fifo", 10);
+    TEST_ASSERT(m == NULL);
+    test_remove_tree(ws);
+}
+
+static void test_emergency_drop_persist_failure_rolls_back(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct memory *m = create_mem(ws, "edrop", 20);
+    TEST_ASSERT(m != NULL);
+    for (int i = 0; i < 4; i++) {
+        char u[16];
+        snprintf(u, sizeof(u), "u%d", i);
+        cJSON *t = make_pair(u, "a");
+        TEST_ASSERT(memory_append_turn(m, t) == 0);
+        cJSON_Delete(t);
+    }
+    TEST_ASSERT(memory_history_count(m) == 8);
+    char dir[700];
+    snprintf(dir, sizeof(dir), "%s/sessions", ws);
+    TEST_ASSERT(chmod(dir, 0555) == 0);
+    int rc = memory_emergency_drop(m);
+    TEST_ASSERT(chmod(dir, 0755) == 0);
+    TEST_ASSERT(rc == 0);
+    TEST_ASSERT(memory_history_count(m) == 8);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(
+                           cJSON_GetArrayItem(memory_history(m), 0), "content")), "u0") == 0);
+    /* Same in-memory history must allow a later retry that persists successfully. */
+    TEST_ASSERT(memory_emergency_drop(m) == 1);
+    TEST_ASSERT(memory_history_count(m) == 4);
+    TEST_ASSERT(strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(
+                           cJSON_GetArrayItem(memory_history(m), 0), "content")), "u2") == 0);
+    memory_destroy(m);
+    m = create_mem(ws, "edrop", 20);
+    TEST_ASSERT(m != NULL && memory_history_count(m) == 4);
+    memory_destroy(m);
+    test_remove_tree(ws);
+}
+
 static void test_compaction_persist_failure_rolls_back(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
@@ -597,6 +644,8 @@ int main(void) {
     test_large_messages_and_history_byte_budget();
     test_compaction_bounds_disk_growth();
     test_compaction_split_format_and_apply();
+    test_fifo_session_rejected_without_blocking();
+    test_emergency_drop_persist_failure_rolls_back();
     test_compaction_persist_failure_rolls_back();
     printf("test_memory: OK\n");
     return 0;

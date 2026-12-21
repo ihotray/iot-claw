@@ -1,5 +1,7 @@
 #include "extension/skills.h"
 #include "tests/test_util.h"
+#include <sys/stat.h>
+
 #include "utils/fs_util.h"
 
 static void write_skill(const char *ws, const char *dir_name, const char *content) {
@@ -138,12 +140,81 @@ static void test_repo_weather_skill(void) {
     free(buf);
 }
 
+static void test_fifo_skill_rejected_without_blocking(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char dir[700], path[800];
+    snprintf(dir, sizeof(dir), "%s/skills/fifo", ws);
+    TEST_ASSERT(fs_mkdir_p(dir) == 0);
+    snprintf(path, sizeof(path), "%s/SKILL.md", dir);
+    TEST_ASSERT(mkfifo(path, 0644) == 0);
+    struct skills *sk = skills_load(ws);
+    TEST_ASSERT(sk != NULL);
+    TEST_ASSERT(skills_count(sk) == 0);
+    skills_destroy(sk);
+    test_remove_tree(ws);
+}
+
+static void test_skill_bounds_and_prompt_list_caps(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char desc[310];
+    memset(desc, 'd', sizeof(desc) - 1);
+    desc[sizeof(desc) - 1] = '\0';
+    for (int i = 0; i < 70; i++) {
+        char dir[32], content[512];
+        snprintf(dir, sizeof(dir), "s%02d", i);
+        snprintf(content, sizeof(content),
+                 "---\nname: %s\ndescription: %s\n---\nBody\n", dir, desc);
+        write_skill(ws, dir, content);
+    }
+    struct skills *sk = skills_load(ws);
+    TEST_ASSERT(sk != NULL);
+    TEST_ASSERT(skills_count(sk) == 64);
+    char *prompt = skills_build_prompt(sk);
+    TEST_ASSERT(prompt != NULL);
+    TEST_ASSERT(strlen(prompt) <= 16384);
+    TEST_ASSERT(strstr(prompt, "[skills truncated]") != NULL);
+    free(prompt);
+    char *list = skills_format_list(sk);
+    TEST_ASSERT(list != NULL);
+    TEST_ASSERT(strlen(list) <= 16384);
+    TEST_ASSERT(strstr(list, "[skills truncated]") != NULL);
+    free(list);
+    skills_destroy(sk);
+    test_remove_tree(ws);
+
+    /* Total loaded bytes are capped as well (five ~250 KiB skills). */
+    test_make_tmpdir(ws, sizeof(ws));
+    char body[250 * 1024 + 1];
+    memset(body, 'b', sizeof(body) - 1);
+    body[sizeof(body) - 1] = '\0';
+    for (int i = 0; i < 5; i++) {
+        char dir[32], content[256 * 1024 + 256];
+        snprintf(dir, sizeof(dir), "big%02d", i);
+        snprintf(content, sizeof(content),
+                 "---\nname: %s\ndescription: big\n---\n%s\n", dir, body);
+        write_skill(ws, dir, content);
+    }
+    sk = skills_load(ws);
+    TEST_ASSERT(sk != NULL);
+    TEST_ASSERT(skills_count(sk) <= 4);
+    TEST_ASSERT(skills_count(sk) >= 1);
+    prompt = skills_build_prompt(sk);
+    TEST_ASSERT(prompt != NULL && strlen(prompt) <= 16384);
+    free(prompt);
+    skills_destroy(sk);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_frontmatter_parse();
     test_no_frontmatter_fallback_and_sorting();
     test_empty_and_truncation();
     test_list_text();
     test_repo_weather_skill();
+    test_fifo_skill_rejected_without_blocking();
+    test_skill_bounds_and_prompt_list_caps();
     printf("test_skills: OK\n");
     return 0;
 }

@@ -226,7 +226,7 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 - `workspace` 下包含 `AGENT.md`（系统提示词，不存在时回退内置默认提示词）、`SOUL.md`（助手人格与原则，可选）、`USER.md`（用户画像与偏好，可选）、`memory/MEMORY.md`（跨会话长期记忆，可选，上限 2 KB、超限时保留最新内容，也兼容 `workspace/MEMORY.md`，修改后下一轮对话自动热加载）、`skills/`、`tools/`、运行时自动创建的 `cron/jobs.json`（持久化定时任务）和 `sessions/`（JSONL 会话历史与微信同步游标）；`sessions_dir` 可单独配置会话文件目录，留空时默认 `<workspace>/sessions`。
 - 内置工具包含受限在 `workspace/` 目录内的 `read_file` / `write_file`（防 `..` 与符号链接逃逸，即使关闭 `shell` 也能安全更新 `USER.md` / `memory/MEMORY.md`）、持久化定时任务 `cron`（支持 `add` 的一次性 `at_sec`、周期 `every_sec` 与 5 字段日历表达式 `cron_expr` 如 `"0 9 * * *"`，自动绑定当前会话 `channel`/`peer` 并在到期时定向推送；支持 `list`、`remove`，由主循环 1 秒定时器在目标通道空闲时触发执行），以及可选的 `shell` 与 Lua 沙箱工具。
 - `max_history_messages`（默认 128）与 `max_history_bytes`（默认 65536，范围 4096..1048576）共同作为会话历史高水位阈值：任意一项达到高水位时，下一轮请求前自动调用一次模型将前半段旧轮次摘要压缩为一条摘要对话并落盘，同时保留约 50% 的最新完整轮次作为低水位窗口，使后续多轮保持纯尾部追加以提升大模型 Prompt Cache 命中率；若摘要调用失败则自动回退为按完整轮次滑动裁剪。单条进入上下文的 `tool_result` 上限为 16 KB（UTF-8 安全截断），若仍遇到模型返回上下文超限错误，会自动按完整轮次应急丢弃前半段旧历史并重试一次。系统提示词每次固定位于 `messages[0]`，不受压缩影响。磁盘 JSONL 超过阈值（`max_history_messages * 4` 行或 4 MiB）或完成摘要压缩时原子重写，启动时读取尾部 8 MiB（跨边界行向前对齐到行首）；`/clear` 清空当前通道会话文件。
-- MQTT 自定义 `reply_topic`、微信 `from_user_id` 与企业微信 `chatid`/`userid` 会作为独立 peer 会话隔离历史（`<sessions_dir>/<session>_<percent-encoded-peer>.jsonl`；超长 peer 名使用 `~<hash>` 独立标记与普通转义隔离，避免跨 peer 碰撞），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线；peer 会话表有界 LRU，空闲只读命令（`/help`、`/skills`、`/tools`、`/stop`）不占用 peer 槽位（`/clear` 会按需打开当前 peer 会话以清空历史）。
+- MQTT 自定义 `reply_topic`、微信 `from_user_id` 与企业微信 `chatid`/`userid` 会作为独立 peer 会话隔离历史（`<sessions_dir>/<session>_<percent-encoded-peer>.jsonl`；超长 peer 名使用 `~<hash>` 独立标记与普通转义隔离，避免跨 peer 碰撞），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线；peer 会话表有界 LRU，空闲只读命令（`/help`、`/skills`、`/tools`、`/stop`）不占用 peer 槽位（`/clear` 会按需打开当前 peer 会话以清空历史）。配置了 `wechat.account_id` 时，微信有效会话名和同步游标文件会追加账号 SHA-256 后缀，避免换绑账号复用旧历史或游标；解绑或切换账号时会清理微信通道的旧定时任务。
 - `shell.cwd` 留空时默认使用 `workspace` 目录；`shell.deny_patterns` 支持自定义禁止执行的命令子串列表（不配置时加载默认高危规则，配置为 `[]` 时关闭拦截，详见 `config.example.json`）。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON，非 JSON 或缺少 `prompt`/`text` 的纯文本按原样作为提示词），回复发布到 `resp_topic` 或指定 `reply_topic`；`client_id` 配置为空字符串时启动时生成随机 `iot-claw-...` 客户端 ID。
 - `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息（收到图片/文件等非文本消息时回复友好提示），通过 `ilink/bot/sendmessage` 回复并自动维护 `sendtyping` 输入中状态；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`，可通过 `./iot-claw wechat_login` 交互式扫码获取并自动回填到 `config.json`。
@@ -248,7 +248,7 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 
 ### Gateway HTTP IPC
 
-启用 `gateway.enabled` 后监听 `gateway.listen`（默认 `127.0.0.1:19980`），提供 `/health`、`/ready`、`/reload` 及 `POST /api/hermit/command`（`action` 字段选择 `log_level_switch`、`model_config`/`model_status`/`model_ping`/`model_list`、`weixin_qrcode`/`weixin_status`/`weixin_unbind`、`skill_update`、`prompt_update`、`security_policy_update`、`mqtt_connect`）。回环地址按设计免 Bearer 鉴权；非回环访问需配置 `gateway.auth_token`（或环境变量 `IOT_CLAW_GATEWAY_TOKEN`）并携带 `Authorization: Bearer <token>`；`/reload` 始终要求 Bearer token。修改 `api_base` 时必须显式提供 `api_key`，禁止沿用旧 Key 到新地址。
+启用 `gateway.enabled` 后监听 `gateway.listen`（默认 `127.0.0.1:19980`），提供 `/health`、`/ready`、`/reload` 及 `POST /api/hermit/command`（`action` 字段选择 `log_level_switch`、`model_config`/`model_status`/`model_list`/`model_ping`、`weixin_qrcode`/`weixin_status`/`weixin_unbind`、`skill_update`、`prompt_update`、`security_policy_update`、`mqtt_connect`）。回环地址按设计免 Bearer 鉴权；非回环访问需配置 `gateway.auth_token`（或环境变量 `IOT_CLAW_GATEWAY_TOKEN`）并携带 `Authorization: Bearer <token>`；`/reload` 始终要求 Bearer token。修改 `api_base` 时必须显式提供 `api_key`，禁止沿用旧 Key 到新地址。`model_list` 返回 `models` 数组（含 `active` 标记与脱敏后的 `api_key`）、`count` 和 `active_model`。
 
 `skill_update` / `prompt_update` 配置 `gateway.skill_signing_key`（或 `prompt_signing_key`）后，`version` 必须非空且按目标严格递增（状态保存在 `<workspace>/.gateway_versions.json`）。签名原文为：
 
@@ -336,7 +336,7 @@ return {
 
 注意：`shell` 与主进程同一用户运行，仍可读取配置文件、进程内存/文件系统；环境变量白名单和擦除不是完整的密钥隔离边界。面向不可信网络输入（MQTT/微信）时请谨慎开启 `shell`，必要时使用独立系统用户/权限隔离，或在配置中关闭 `shell`。
 
-仍可通过配置 `"shell": {"enabled": false}` 关闭 `shell` 工具（天气技能将无法执行）。不要在不信任的输入或生产设备上开放无约束 shell。
+仍可通过配置 `"shell": {"enabled": false}` 关闭 `shell` 工具（天气技能将无法执行），启动时生效，也可在运行中修改配置后调用 `/reload` 即时禁用或重新启用。不要在不信任的输入或生产设备上开放无约束 shell。
 
 ## 手动验证天气查询
 

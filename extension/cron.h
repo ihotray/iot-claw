@@ -31,5 +31,6 @@ int cron_store_peek_due(struct cron_store *store, time_t now, size_t *cursor, st
 int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t now);
 char *cron_store_format_list(struct cron_store *store, const char *channel, const char *peer);
 int cron_store_clear(struct cron_store *store, const char *channel, const char *peer);
+int cron_store_clear_channel(struct cron_store *store, const char *channel);
 
 #endif

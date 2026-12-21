@@ -1,6 +1,7 @@
 #include "agent.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #include <unistd.h>
 
 #include "secret.h"
+#include "utils/json_size.h"
 #include "utils/mongoose.h"
 
 #define BASE_SYSTEM_PROMPT \
@@ -22,6 +24,8 @@
 #define AGENT_COMPACT_INPUT_MAX_BYTES (32 * 1024)
 #define AGENT_MAX_INPUT_BYTES (32 * 1024)
 #define AGENT_MAX_TOOL_RESULT_BYTES (16 * 1024)
+#define AGENT_MAX_TOOL_ARGS_BYTES (256 * 1024)
+#define AGENT_MAX_STAGED_BYTES (8 * 1024 * 1024)
 #define AGENT_MAX_TOOL_CALLS_PER_RESPONSE 16
 #define AGENT_MAX_TOTAL_TOOL_CALLS 512
 #define AGENT_MAX_PEER_SESSIONS 16
@@ -70,6 +74,7 @@ struct agent_session {
     int streamed_output;
     int exit_pending;
     cJSON *staged;
+    size_t staged_bytes;
     int tool_rounds;
     int total_tool_calls;
     cJSON *pending_calls;
@@ -142,6 +147,7 @@ static void session_reset_turn(struct agent_session *s) {
         cJSON_Delete(s->staged);
         s->staged = NULL;
     }
+    s->staged_bytes = 0;
     free(s->active_peer);
     s->active_peer = NULL;
     s->compact_split_idx = 0;
@@ -232,7 +238,13 @@ static int append_tool_result(struct agent_session *s, const char *result) {
     } else {
         cJSON_AddStringToObject(tool, "content", text);
     }
+    size_t sz = json_measure_bounded(tool, AGENT_MAX_STAGED_BYTES, 0);
+    if (sz > AGENT_MAX_STAGED_BYTES || s->staged_bytes > AGENT_MAX_STAGED_BYTES - sz) {
+        cJSON_Delete(tool);
+        return -2;
+    }
     cJSON_AddItemToArray(s->staged, tool);
+    s->staged_bytes += sz;
     return 0;
 }
 
@@ -255,7 +267,10 @@ static int cron_copy_arg_field(const cJSON *in, cJSON *out, const char *key) {
 /* Rebuild cron args from scratch so duplicate JSON keys cannot bypass scope forcing. */
 static char *rewrite_cron_scope_args(const struct agent_session *s, const char *args_json) {
     cJSON *in = cJSON_Parse(args_json);
-    if (!in) return NULL;
+    if (!in) {
+        /* Let the cron tool report malformed JSON itself with the proper tool_call_id. */
+        return strdup(args_json);
+    }
     if (!cJSON_IsObject(in)) {
         cJSON_Delete(in);
         return strdup(args_json);
@@ -303,14 +318,17 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
     if (!cJSON_IsObject(call)) return -1;
     cJSON *id = cJSON_GetObjectItemCaseSensitive(call, "id");
     char fallback[64];
-    char *call_id = NULL;
+    char *new_call_id = NULL;
     if (cJSON_IsString(id) && id->valuestring && id->valuestring[0]) {
-        call_id = strdup(id->valuestring);
+        new_call_id = strdup(id->valuestring);
     } else {
         snprintf(fallback, sizeof(fallback), "call_%d", index + 1);
-        call_id = strdup(fallback);
+        new_call_id = strdup(fallback);
     }
-    if (!call_id) return -1;
+    if (!new_call_id) return -1;
+    free(s->current_call_id);
+    s->current_call_id = new_call_id;
+    new_call_id = NULL;
 
     cJSON *fn = cJSON_GetObjectItemCaseSensitive(call, "function");
     cJSON *name = fn ? cJSON_GetObjectItemCaseSensitive(fn, "name") : NULL;
@@ -329,7 +347,6 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
         char *rewritten = rewrite_cron_scope_args(s, args_json);
         if (!rewritten) {
             free(args_json);
-            free(call_id);
             return -1;
         }
         free(args_json);
@@ -338,14 +355,11 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
     struct turn_cb_ctx *cb = (struct turn_cb_ctx *)malloc(sizeof(*cb));
     if (!args_json || !cb) {
         free(args_json);
-        free(call_id);
         free(cb);
         return -1;
     }
     cb->session = s;
     cb->turn_id = s->turn_id;
-    free(s->current_call_id);
-    s->current_call_id = call_id;
     MG_INFO(("agent: tool start ch=%s name=%s", session_ch_name(s), name_str));
     unsigned long job_id = 0;
     int rc = tool_executor_run_ex(s->core->executor, name_str, args_json, on_tool_done, cb, &job_id);
@@ -368,8 +382,9 @@ static void pump_tool_calls(struct agent_session *s) {
             return;
         }
         if (dispatch_tool_call(s, s->pending_index) == 0) return;
-        if (append_tool_result(s, "{\"error\":\"tool failed to start\"}") != 0) {
-            session_fail(s, "out of memory");
+        int arc = append_tool_result(s, "{\"error\":\"tool failed to start\"}");
+        if (arc != 0) {
+            session_fail(s, arc == -2 ? "staged conversation exceeds size limit" : "out of memory");
             return;
         }
         free(s->current_call_id);
@@ -389,8 +404,10 @@ static void on_tool_done(void *ud, int is_error, const char *result) {
     s->current_tool_job_id = 0;
     MG_INFO(("agent: tool done ch=%s is_error=%d result_len=%zu",
              session_ch_name(s), is_error, result ? strlen(result) : 0));
-    if (append_tool_result(s, result) != 0) {
-        session_fail(s, "internal error: no staged conversation");
+    int arc = append_tool_result(s, result);
+    if (arc != 0) {
+        session_fail(s, arc == -2 ? "staged conversation exceeds size limit"
+                                  : "internal error: no staged conversation");
         return;
     }
     free(s->current_call_id);
@@ -417,6 +434,33 @@ static void handle_tool_calls(struct agent_session *s, cJSON *msg, cJSON *tool_c
         session_fail(s, "max tool iterations exceeded");
         return;
     }
+    const cJSON *tc = NULL;
+    cJSON_ArrayForEach(tc, tool_calls) {
+        if (!cJSON_IsObject(tc)) continue;
+        const cJSON *fn = cJSON_GetObjectItemCaseSensitive(tc, "function");
+        const cJSON *args = fn ? cJSON_GetObjectItemCaseSensitive(fn, "arguments") : NULL;
+        if (!args) continue;
+        size_t alen;
+        if (cJSON_IsString(args)) {
+            alen = args->valuestring
+                       ? json_escaped_len_bounded(args->valuestring, AGENT_MAX_TOOL_ARGS_BYTES)
+                       : 0;
+        } else {
+            alen = json_measure_bounded(args, AGENT_MAX_TOOL_ARGS_BYTES, 0);
+        }
+        if (alen > AGENT_MAX_TOOL_ARGS_BYTES) {
+            cJSON_Delete(msg);
+            session_fail(s, "tool call arguments too large");
+            return;
+        }
+    }
+    size_t msg_size = json_measure_bounded(msg, AGENT_MAX_STAGED_BYTES, 0);
+    if (msg_size > AGENT_MAX_STAGED_BYTES ||
+        s->staged_bytes > AGENT_MAX_STAGED_BYTES - msg_size) {
+        cJSON_Delete(msg);
+        session_fail(s, "staged conversation exceeds size limit");
+        return;
+    }
     s->total_tool_calls += call_count;
     cJSON *copy = cJSON_Duplicate(msg, 1);
     cJSON *calls = cJSON_Duplicate(tool_calls, 1);
@@ -428,6 +472,7 @@ static void handle_tool_calls(struct agent_session *s, cJSON *msg, cJSON *tool_c
         return;
     }
     cJSON_AddItemToArray(s->staged, copy);
+    s->staged_bytes += msg_size;
     clear_pending_tools(s);
     s->pending_calls = calls;
     s->pending_index = 0;
@@ -500,6 +545,13 @@ static void on_llm_result(void *ud, struct provider_result result) {
         session_fail(s, "missing assistant content");
         return;
     }
+    size_t msg_size = json_measure_bounded(msg, AGENT_MAX_STAGED_BYTES, 0);
+    if (msg_size > AGENT_MAX_STAGED_BYTES ||
+        s->staged_bytes > AGENT_MAX_STAGED_BYTES - msg_size) {
+        cJSON_Delete(msg);
+        session_fail(s, "staged conversation exceeds size limit");
+        return;
+    }
     char *reply = strdup(content->valuestring);
     if (!reply) {
         cJSON_Delete(msg);
@@ -514,6 +566,7 @@ static void on_llm_result(void *ud, struct provider_result result) {
         return;
     }
     cJSON_AddItemToArray(s->staged, copy);
+    s->staged_bytes += msg_size;
     if (memory_append_turn(s->mem, s->staged) != 0) {
         free(reply);
         session_fail(s, "failed to save conversation history");
@@ -724,6 +777,7 @@ static void start_task(struct agent_session *s, const char *msg, const char *pee
     clear_pending_tools(s);
     channel_bind_turn(s->ch);
     s->staged = cJSON_CreateArray();
+    s->staged_bytes = 0;
     if (!s->staged) {
         session_fail(s, "out of memory");
         return;
@@ -735,7 +789,14 @@ static void start_task(struct agent_session *s, const char *msg, const char *pee
     }
     cJSON_AddStringToObject(user, "role", "user");
     cJSON_AddStringToObject(user, "content", msg);
+    size_t user_size = json_measure_bounded(user, AGENT_MAX_STAGED_BYTES, 0);
+    if (user_size > AGENT_MAX_STAGED_BYTES) {
+        cJSON_Delete(user);
+        session_fail(s, "input exceeds size limit");
+        return;
+    }
     cJSON_AddItemToArray(s->staged, user);
+    s->staged_bytes += user_size;
     int split_idx = 0;
     if (memory_compaction_split(s->mem, s->core->cfg->max_history_bytes, &split_idx) &&
         start_compaction(s, split_idx) == 0) {
@@ -1114,20 +1175,31 @@ static void resolve_custom_prompt_path(const struct claw_config *cfg, char *out,
 
 static char *load_text_file_bounded(const char *path, size_t max_bytes) {
     if (!path || !path[0]) return NULL;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
-        fclose(f);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
         return NULL;
     }
     char *buf = (char *)malloc(max_bytes + 1);
     if (!buf) {
-        fclose(f);
+        close(fd);
         return NULL;
     }
-    size_t n = fread(buf, 1, max_bytes, f);
-    fclose(f);
+    size_t n = 0;
+    while (n < max_bytes) {
+        ssize_t r = read(fd, buf + n, max_bytes - n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (r == 0) break;
+        n += (size_t)r;
+    }
+    close(fd);
     buf[n] = '\0';
     while (n > 0 && isspace((unsigned char)buf[n - 1])) buf[--n] = '\0';
     if (n == 0) {

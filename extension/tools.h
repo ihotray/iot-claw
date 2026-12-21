@@ -25,7 +25,11 @@ struct tool_def {
 struct tool_registry *tools_registry_create(void);
 int tools_register(struct tool_registry *reg, struct tool_def *def);
 struct tool_registry *tools_load(const struct claw_config *cfg);
-void tools_update_security(struct tool_registry *reg, const struct security_config *sec);
+struct tool_registry *tools_load_ex(const struct claw_config *cfg, const char *config_path);
+void tools_update_security(struct tool_registry *reg, const struct shell_config *shell,
+                           const struct security_config *sec);
+int tools_update_paths(struct tool_registry *reg, const struct claw_config *cfg,
+                       const char *config_path);
 void tools_destroy(struct tool_registry *reg);
 cJSON *tools_openai_schema(const struct tool_registry *reg);
 size_t tools_count(const struct tool_registry *reg);

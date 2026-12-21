@@ -1,7 +1,6 @@
 #include "config.h"
 #include "tests/test_util.h"
 #include <sys/stat.h>
-
 static void test_defaults_then_overrides(void) {
     struct claw_config cfg;
     config_defaults(&cfg);
@@ -322,7 +321,7 @@ static void test_save_wechat_credentials(void) {
 
     char err[256];
     TEST_ASSERT(config_save_wechat_credentials(
-                    path, "new-tok-123", "https://ilinkai.weixin.qq.com", err, sizeof(err)) == 0);
+                    path, "new-tok-123", "https://ilinkai.weixin.qq.com", "bot-acct", err, sizeof(err)) == 0);
 
     struct claw_config cfg;
     config_defaults(&cfg);
@@ -332,13 +331,14 @@ static void test_save_wechat_credentials(void) {
     TEST_ASSERT(cfg.wechat.enabled == 1);
     TEST_ASSERT(strcmp(cfg.wechat.token, "new-tok-123") == 0);
     TEST_ASSERT(strcmp(cfg.wechat.base_url, "https://ilinkai.weixin.qq.com") == 0);
+    TEST_ASSERT(strcmp(cfg.wechat.account_id, "bot-acct") == 0);
     TEST_ASSERT(strcmp(cfg.wechat.session, "wx-keep") == 0);
 
     /* Creating a new file when path does not exist */
     char fresh[600];
     snprintf(fresh, sizeof(fresh), "%s/fresh.json", dir);
     TEST_ASSERT(config_save_wechat_credentials(
-                    fresh, "fresh-tok", "https://ilinkai.weixin.qq.com", err, sizeof(err)) == 0);
+                    fresh, "fresh-tok", "https://ilinkai.weixin.qq.com", "bot-acct", err, sizeof(err)) == 0);
     config_defaults(&cfg);
     TEST_ASSERT(config_load_file(&cfg, fresh, err, sizeof(err)) == 0);
     TEST_ASSERT(strcmp(cfg.wechat.token, "fresh-tok") == 0);
@@ -349,22 +349,108 @@ static void test_save_wechat_credentials(void) {
     snprintf(bad, sizeof(bad), "%s/bad.json", dir);
     test_write_file(bad, "{ not json");
     TEST_ASSERT(config_save_wechat_credentials(
-                    bad, "tok", "https://ilinkai.weixin.qq.com", err, sizeof(err)) == -1);
+                    bad, "tok", "https://ilinkai.weixin.qq.com", "bot-acct", err, sizeof(err)) == -1);
 
     /* Invalid base_url scheme and overlong token/base_url rejected */
     TEST_ASSERT(config_save_wechat_credentials(
-                    path, "tok", "ftp://bad.example.com", err, sizeof(err)) == -1);
+                    path, "tok", "ftp://bad.example.com", "bot-acct", err, sizeof(err)) == -1);
     char big_tok[600];
     memset(big_tok, 'x', sizeof(big_tok) - 1);
     big_tok[sizeof(big_tok) - 1] = '\0';
     TEST_ASSERT(config_save_wechat_credentials(
-                    path, big_tok, "https://ilinkai.weixin.qq.com", err, sizeof(err)) == -1);
+                    path, big_tok, "https://ilinkai.weixin.qq.com", "bot-acct", err, sizeof(err)) == -1);
     char big_url[300];
     memcpy(big_url, "https://", 8);
     memset(big_url + 8, 'a', sizeof(big_url) - 9);
     big_url[sizeof(big_url) - 1] = '\0';
     TEST_ASSERT(config_save_wechat_credentials(
-                    path, "tok", big_url, err, sizeof(err)) == -1);
+                    path, "tok", big_url, "bot-acct", err, sizeof(err)) == -1);
+    char big_acct[200];
+    memset(big_acct, 'a', sizeof(big_acct) - 1);
+    big_acct[sizeof(big_acct) - 1] = '\0';
+    TEST_ASSERT(config_save_wechat_credentials(
+                    path, "tok", "https://ilinkai.weixin.qq.com", big_acct, err, sizeof(err)) == -1);
+
+    test_remove_tree(dir);
+}
+
+static void test_config_fifo_rejected_without_blocking(void) {
+    char dir[512];
+    test_make_tmpdir(dir, sizeof(dir));
+    char path[600];
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    TEST_ASSERT(mkfifo(path, 0644) == 0);
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    char err[256];
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == -1);
+    test_remove_tree(dir);
+}
+
+static void test_save_models_env_key_fallback(void) {
+    char dir[512];
+    test_make_tmpdir(dir, sizeof(dir));
+    char path[600];
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    char err[256];
+    struct claw_config cfg;
+
+    /* No old model_list: fall back to the stored top-level api_key, never persist env key. */
+    test_write_file(path,
+        "{\n"
+        "  \"model\": \"m1\",\n"
+        "  \"api_base\": \"http://127.0.0.1:1/v1\",\n"
+        "  \"api_key\": \"stored-key\"\n"
+        "}\n");
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(cfg.model_count >= 1);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "env-key");
+    snprintf(cfg.models[0].api_key, sizeof(cfg.models[0].api_key), "env-key");
+    TEST_ASSERT(config_save_models(path, &cfg, "env-key", err, sizeof(err)) == 0);
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(strcmp(cfg.api_key, "stored-key") == 0);
+    TEST_ASSERT(cfg.model_count >= 1);
+    TEST_ASSERT(strcmp(cfg.models[0].api_key, "stored-key") == 0);
+
+    /* Existing model_list entry's non-env key wins over the top-level key. */
+    test_write_file(path,
+        "{\n"
+        "  \"model\": \"m1\",\n"
+        "  \"api_base\": \"http://127.0.0.1:1/v1\",\n"
+        "  \"api_key\": \"top-key\",\n"
+        "  \"model_list\": [{\"model_name\":\"m1\",\"model\":\"m1\",\"provider\":\"openai\","
+        "\"api_base\":\"http://127.0.0.1:1/v1\",\"api_key\":\"old-model-key\",\"enabled\":true}]\n"
+        "}\n");
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(cfg.model_count >= 1);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "env-key");
+    snprintf(cfg.models[0].api_key, sizeof(cfg.models[0].api_key), "env-key");
+    TEST_ASSERT(config_save_models(path, &cfg, "env-key", err, sizeof(err)) == 0);
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(strcmp(cfg.api_key, "old-model-key") == 0);
+    TEST_ASSERT(strcmp(cfg.models[0].api_key, "old-model-key") == 0);
+
+    /* When no stored key exists, the environment key is not written to disk. */
+    test_write_file(path,
+        "{\n"
+        "  \"model\": \"m1\",\n"
+        "  \"api_base\": \"http://127.0.0.1:1/v1\",\n"
+        "  \"api_key\": \"\"\n"
+        "}\n");
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(cfg.model_count >= 1);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "env-key");
+    snprintf(cfg.models[0].api_key, sizeof(cfg.models[0].api_key), "env-key");
+    TEST_ASSERT(config_save_models(path, &cfg, "env-key", err, sizeof(err)) == 0);
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(cfg.api_key[0] == '\0');
+    TEST_ASSERT(cfg.models[0].api_key[0] == '\0');
 
     test_remove_tree(dir);
 }
@@ -398,6 +484,8 @@ int main(void) {
     test_validate();
     test_mqtt_and_wechat_parsing();
     test_save_wechat_credentials();
+    test_config_fifo_rejected_without_blocking();
+    test_save_models_env_key_fallback();
     test_model_list_sync_consistency();
     printf("test_config: OK\n");
     return 0;

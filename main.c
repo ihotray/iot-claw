@@ -90,7 +90,7 @@ static int claw_wechat_login(const struct claw_option *opts) {
     if (wechat_qr_login(cfg.wechat.base_url, &s_login_signo, &res) != 0) {
         return -1;
     }
-    if (config_save_wechat_credentials(config_path, res.token, res.base_url,
+    if (config_save_wechat_credentials(config_path, res.token, res.base_url, res.account_id,
                                        err, sizeof(err)) != 0) {
         fprintf(stderr, "iot-claw: warning: failed to save WeChat token to %s: %s\n",
                 config_path, err);

@@ -124,6 +124,15 @@ static int mqtt_valid_reply_topic(const struct mqtt_channel *m, const char *topi
     return 1;
 }
 
+static int mqtt_valid_hermit_client_id(const char *cid, size_t len) {
+    if (!cid || len == 0 || len >= 128) return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)cid[i];
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '+' || c == '#') return 0;
+    }
+    return 1;
+}
+
 static int mqtt_extract_hermit_client_id(const struct mqtt_channel *m,
                                          const struct mg_str *topic,
                                          char *out_client, size_t out_len) {
@@ -140,11 +149,7 @@ static int mqtt_extract_hermit_client_id(const struct mqtt_channel *m,
 
     const char *cid = topic->buf + plen;
     size_t clen = topic->len - plen - slen;
-    if (clen == 0 || clen >= out_len) return -1;
-    for (size_t i = 0; i < clen; i++) {
-        unsigned char c = (unsigned char)cid[i];
-        if (c < 0x20 || c == 0x7F || c == '/' || c == '+' || c == '#') return -1;
-    }
+    if (clen >= out_len || !mqtt_valid_hermit_client_id(cid, clen)) return -1;
     memcpy(out_client, cid, clen);
     out_client[clen] = '\0';
     return 0;
@@ -835,9 +840,30 @@ static void mqtt_bind_turn(struct channel *ch) {
     if (ch->in_inbound && m->inbound_reply_topic[0]) {
         snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", m->inbound_reply_topic);
         snprintf(m->task_session_id, sizeof(m->task_session_id), "%s", m->inbound_session_id);
-    } else {
+        return;
+    }
+    m->task_reply_topic[0] = '\0';
+    m->task_session_id[0] = '\0';
+    const char *peer = ch->inbound_peer;
+    if (peer && peer[0]) {
+        if (m->hermit_mode) {
+            if (mqtt_valid_hermit_client_id(peer, strlen(peer))) {
+                int n = snprintf(m->task_reply_topic, sizeof(m->task_reply_topic),
+                                 "%s/%s/%s/response", m->hermit_prefix, m->hermit_agent_id,
+                                 peer);
+                if (n < 0 || (size_t)n >= sizeof(m->task_reply_topic)) {
+                    m->task_reply_topic[0] = '\0';
+                }
+            }
+            return;
+        }
+        if (mqtt_valid_reply_topic(m, peer)) {
+            snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", peer);
+            return;
+        }
+    }
+    if (!m->hermit_mode) {
         snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", m->cfg.resp_topic);
-        m->task_session_id[0] = '\0';
     }
 }
 

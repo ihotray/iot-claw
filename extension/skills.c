@@ -2,13 +2,20 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define SKILLS_PROMPT_MAX 16384
+#define SKILLS_LIST_MAX_BYTES 16384
 #define SKILLS_MAX_FILE_BYTES (256L * 1024L)
+#define SKILLS_MAX_COUNT 64
+#define SKILLS_MAX_TOTAL_BYTES (1024L * 1024L)
 #define SKILLS_TRUNC_MARKER "\n[skills truncated]\n"
 
 struct skill {
@@ -54,6 +61,32 @@ static int sb_append(struct strbuf *sb, const char *text) {
     return 0;
 }
 
+static int sb_append_limited(struct strbuf *sb, const char *text, size_t limit, int *truncated) {
+    if (*truncated) return 0;
+    if (!text) text = "";
+    size_t n = strlen(text);
+    if (n == 0) return 0;
+    if (sb->len >= limit) {
+        *truncated = 1;
+        return 0;
+    }
+    size_t room = limit - sb->len;
+    if (n <= room) return sb_append(sb, text);
+    size_t take = room;
+    if (take > 0 && (((unsigned char)text[take]) & 0xC0) == 0x80) {
+        while (take > 0 && (((unsigned char)text[take - 1]) & 0xC0) == 0x80) take--;
+        if (take > 0) take--;
+    }
+    if (take > 0) {
+        if (sb_reserve(sb, take) != 0) return -1;
+        memcpy(sb->data + sb->len, text, take);
+        sb->len += take;
+        sb->data[sb->len] = '\0';
+    }
+    *truncated = 1;
+    return 0;
+}
+
 static int sb_appendf(struct strbuf *sb, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -76,30 +109,36 @@ static int sb_appendf(struct strbuf *sb, const char *fmt, ...) {
 }
 
 static char *read_file(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        st.st_size > SKILLS_MAX_FILE_BYTES) {
+        close(fd);
         return NULL;
     }
-    long size = ftell(f);
-    if (size < 0 || size > SKILLS_MAX_FILE_BYTES) {
-        fclose(f);
-        return NULL;
-    }
-    rewind(f);
-    char *buf = (char *)malloc((size_t)size + 1);
+    size_t size = (size_t)st.st_size;
+    char *buf = (char *)malloc(size + 1);
     if (!buf) {
-        fclose(f);
+        close(fd);
         return NULL;
     }
-    size_t n = fread(buf, 1, (size_t)size, f);
-    fclose(f);
-    if (n != (size_t)size) {
+    size_t off = 0;
+    while (off < size) {
+        ssize_t n = read(fd, buf + off, size - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (off != size) {
         free(buf);
         return NULL;
     }
-    buf[n] = '\0';
+    buf[size] = '\0';
     return buf;
 }
 
@@ -264,9 +303,11 @@ struct skills *skills_load(const char *workspace) {
     DIR *dir = opendir(dirpath);
     if (!dir) return sk;
 
+    size_t total_bytes = 0;
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (sk->count >= SKILLS_MAX_COUNT) break;
         char path[1800];
         snprintf(path, sizeof(path), "%s/%s/SKILL.md", dirpath, de->d_name);
         char *content = read_file(path);
@@ -281,6 +322,13 @@ struct skills *skills_load(const char *workspace) {
             free(item.body);
             continue;
         }
+        size_t item_bytes = strlen(item.name) + strlen(item.description) + strlen(item.body) + 1;
+        if (item_bytes > SKILLS_MAX_TOTAL_BYTES - total_bytes) {
+            free(item.name);
+            free(item.description);
+            free(item.body);
+            break;
+        }
         struct skill *grown = (struct skill *)realloc(sk->items, (sk->count + 1) * sizeof(*sk->items));
         if (!grown) {
             free(item.name);
@@ -290,6 +338,7 @@ struct skills *skills_load(const char *workspace) {
         }
         sk->items = grown;
         sk->items[sk->count++] = item;
+        total_bytes += item_bytes;
     }
     closedir(dir);
     if (sk->count > 1) qsort(sk->items, sk->count, sizeof(*sk->items), cmp_skill);
@@ -325,11 +374,21 @@ char *skills_format_list(const struct skills *skills) {
         }
         return sb.data;
     }
-    for (size_t i = 0; i < count; i++) {
-        if (sb_appendf(&sb, "\n- %s: %s", skills->items[i].name, skills->items[i].description) != 0) {
+    size_t marker_len = strlen(SKILLS_TRUNC_MARKER);
+    size_t limit = SKILLS_LIST_MAX_BYTES - marker_len;
+    int truncated = 0;
+    for (size_t i = 0; i < count && !truncated; i++) {
+        if (sb_append_limited(&sb, "\n- ", limit, &truncated) != 0 ||
+            sb_append_limited(&sb, skills->items[i].name, limit, &truncated) != 0 ||
+            sb_append_limited(&sb, ": ", limit, &truncated) != 0 ||
+            sb_append_limited(&sb, skills->items[i].description, limit, &truncated) != 0) {
             sb_free(&sb);
             return NULL;
         }
+    }
+    if (truncated && sb_append(&sb, SKILLS_TRUNC_MARKER) != 0) {
+        sb_free(&sb);
+        return NULL;
     }
     return sb.data;
 }
@@ -337,38 +396,36 @@ char *skills_format_list(const struct skills *skills) {
 char *skills_build_prompt(const struct skills *skills) {
     if (!skills || skills->count == 0) return strdup("");
     struct strbuf sb = {0};
-    if (sb_append(&sb, "## Available skills\n\n") != 0) return NULL;
-    for (size_t i = 0; i < skills->count; i++) {
-        if (sb_appendf(&sb, "- %s: %s\n", skills->items[i].name, skills->items[i].description) != 0) {
-            sb_free(&sb);
-            return NULL;
-        }
-    }
-    for (size_t i = 0; i < skills->count; i++) {
-        if (sb_appendf(&sb, "\n### Skill: %s\n\n%s\n", skills->items[i].name, skills->items[i].body) != 0) {
-            sb_free(&sb);
-            return NULL;
-        }
-    }
-
-    if (sb.len > SKILLS_PROMPT_MAX) {
-        size_t marker_len = strlen(SKILLS_TRUNC_MARKER);
-        size_t keep = SKILLS_PROMPT_MAX - marker_len;
-        if (keep > 0 && (((unsigned char)sb.data[keep]) & 0xC0) == 0x80) {
-            while (keep > 0 && (((unsigned char)sb.data[keep - 1]) & 0xC0) == 0x80) keep--;
-            if (keep > 0) keep--;
-        }
-        char *out = (char *)malloc(keep + marker_len + 1);
-        if (!out) {
-            sb_free(&sb);
-            return NULL;
-        }
-        memcpy(out, sb.data, keep);
-        memcpy(out + keep, SKILLS_TRUNC_MARKER, marker_len);
-        out[keep + marker_len] = '\0';
+    size_t marker_len = strlen(SKILLS_TRUNC_MARKER);
+    size_t limit = SKILLS_PROMPT_MAX - marker_len;
+    int truncated = 0;
+    if (sb_append_limited(&sb, "## Available skills\n\n", limit, &truncated) != 0) {
         sb_free(&sb);
-        return out;
+        return NULL;
     }
-    char *out = sb.data ? sb.data : strdup("");
-    return out;
+    for (size_t i = 0; i < skills->count && !truncated; i++) {
+        if (sb_append_limited(&sb, "- ", limit, &truncated) != 0 ||
+            sb_append_limited(&sb, skills->items[i].name, limit, &truncated) != 0 ||
+            sb_append_limited(&sb, ": ", limit, &truncated) != 0 ||
+            sb_append_limited(&sb, skills->items[i].description, limit, &truncated) != 0 ||
+            sb_append_limited(&sb, "\n", limit, &truncated) != 0) {
+            sb_free(&sb);
+            return NULL;
+        }
+    }
+    for (size_t i = 0; i < skills->count && !truncated; i++) {
+        if (sb_append_limited(&sb, "\n### Skill: ", limit, &truncated) != 0 ||
+            sb_append_limited(&sb, skills->items[i].name, limit, &truncated) != 0 ||
+            sb_append_limited(&sb, "\n\n", limit, &truncated) != 0 ||
+            sb_append_limited(&sb, skills->items[i].body, limit, &truncated) != 0 ||
+            sb_append_limited(&sb, "\n", limit, &truncated) != 0) {
+            sb_free(&sb);
+            return NULL;
+        }
+    }
+    if (truncated && sb_append(&sb, SKILLS_TRUNC_MARKER) != 0) {
+        sb_free(&sb);
+        return NULL;
+    }
+    return sb.data ? sb.data : strdup("");
 }

@@ -6,6 +6,24 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include "utils/mongoose.h"
+
+int fs_sha256_hex(const char *data, char *out, size_t out_cap) {
+    if (!data || !out || out_cap < 65) return -1;
+    unsigned char digest[32];
+    mg_sha256_ctx ctx;
+    mg_sha256_init(&ctx);
+    mg_sha256_update(&ctx, (const unsigned char *)data, strlen(data));
+    mg_sha256_final(digest, &ctx);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+    out[64] = '\0';
+    return 0;
+}
+
 int fs_mkdir_p(const char *path) {
     if (!path || path[0] == '\0') return -1;
     char tmp[1024];

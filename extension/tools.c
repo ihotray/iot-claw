@@ -45,11 +45,26 @@ struct shell_tool_ctx {
     struct security_config sec;
 };
 
+struct fs_tool_ctx;
+static int fs_tool_ctx_add_protected(struct fs_tool_ctx *fctx, const char *path);
+
 static void shell_tool_ctx_destroy(void *ctx) {
     struct shell_tool_ctx *sctx = (struct shell_tool_ctx *)ctx;
     if (!sctx) return;
     pthread_mutex_destroy(&sctx->mu);
     free(sctx);
+}
+
+static int entry_enabled(const struct tool_entry *e) {
+    if (!e) return 0;
+    if (strcmp(e->name, "shell") == 0 && e->destroy_ctx == shell_tool_ctx_destroy && e->ctx) {
+        struct shell_tool_ctx *sctx = (struct shell_tool_ctx *)e->ctx;
+        pthread_mutex_lock(&sctx->mu);
+        int enabled = sctx->cfg.enabled;
+        pthread_mutex_unlock(&sctx->mu);
+        return enabled;
+    }
+    return 1;
 }
 
 static void set_error_flag(int *is_error, int value) {
@@ -182,6 +197,12 @@ static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
     memcpy(snap->commands_deny, sctx->sec.commands_deny,
            snap->commands_deny_count * sizeof(snap->commands_deny[0]));
     pthread_mutex_unlock(&sctx->mu);
+    if (!snap->cfg.enabled) {
+        free(snap);
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("shell tool is disabled");
+    }
 
     const char *deny_ptrs[SHELL_MAX_DENY_PATTERNS + SECURITY_MAX_RULES];
     size_t deny_count = 0;
@@ -266,17 +287,44 @@ static int register_builtin_shell(struct tool_registry *reg, const struct claw_c
     return 0;
 }
 
-void tools_update_security(struct tool_registry *reg, const struct security_config *sec) {
-    if (!reg || !sec) return;
+void tools_update_security(struct tool_registry *reg, const struct shell_config *shell,
+                           const struct security_config *sec) {
+    if (!reg || (!sec && !shell)) return;
     for (size_t i = 0; i < reg->count; i++) {
         if (strcmp(reg->entries[i].name, "shell") == 0 && reg->entries[i].ctx) {
             struct shell_tool_ctx *sctx = (struct shell_tool_ctx *)reg->entries[i].ctx;
             pthread_mutex_lock(&sctx->mu);
-            sctx->sec = *sec;
+            if (shell) sctx->cfg = *shell;
+            if (sec) sctx->sec = *sec;
             pthread_mutex_unlock(&sctx->mu);
             return;
         }
     }
+}
+
+int tools_update_paths(struct tool_registry *reg, const struct claw_config *cfg,
+                       const char *config_path) {
+    if (!reg || !cfg) return -1;
+    int rc = 0;
+    for (size_t i = 0; i < reg->count; i++) {
+        const char *name = reg->entries[i].name;
+        if (strcmp(name, "read_file") != 0 && strcmp(name, "write_file") != 0) continue;
+        if (!reg->entries[i].ctx) continue;
+        struct fs_tool_ctx *fctx = (struct fs_tool_ctx *)reg->entries[i].ctx;
+        if (cfg->sessions_dir[0] &&
+            fs_tool_ctx_add_protected(fctx, cfg->sessions_dir) != 0) {
+            rc = -1;
+        }
+        if (cfg->system_prompt_path[0] &&
+            fs_tool_ctx_add_protected(fctx, cfg->system_prompt_path) != 0) {
+            rc = -1;
+        }
+        if (config_path && config_path[0] &&
+            fs_tool_ctx_add_protected(fctx, config_path) != 0) {
+            rc = -1;
+        }
+    }
+    return rc;
 }
 
 static int path_has_dotdot(const char *rel) {
@@ -299,6 +347,7 @@ static int path_within_root(const char *root, const char *cand) {
 }
 
 struct fs_tool_ctx {
+    pthread_mutex_t mu;
     char *workspace;
     char **protected_paths;
     size_t protected_count;
@@ -363,7 +412,7 @@ static int canonicalize_maybe_missing(const char *path, char *out, size_t out_ca
         }
         if (slash == cur) {
             if (strcmp(cur, "/") == 0) return -1;
-            cur[0] = '/';
+            cur[1] = '\0';
         } else {
             *slash = '\0';
         }
@@ -383,17 +432,27 @@ static int fs_tool_ctx_add_protected(struct fs_tool_ctx *fctx, const char *path)
     if (!fctx || !path || !path[0]) return 0;
     char canon[PATH_MAX];
     if (canonicalize_maybe_missing(path, canon, sizeof(canon)) != 0) return -1;
+    int rc = 0;
+    pthread_mutex_lock(&fctx->mu);
     for (size_t i = 0; i < fctx->protected_count; i++) {
-        if (strcmp(fctx->protected_paths[i], canon) == 0) return 0;
+        if (strcmp(fctx->protected_paths[i], canon) == 0) goto out;
     }
     char **grown = (char **)realloc(fctx->protected_paths,
                                     (fctx->protected_count + 1) * sizeof(char *));
-    if (!grown) return -1;
+    if (!grown) {
+        rc = -1;
+        goto out;
+    }
     fctx->protected_paths = grown;
     char *copy = strdup(canon);
-    if (!copy) return -1;
+    if (!copy) {
+        rc = -1;
+        goto out;
+    }
     fctx->protected_paths[fctx->protected_count++] = copy;
-    return 0;
+out:
+    pthread_mutex_unlock(&fctx->mu);
+    return rc;
 }
 
 static int fs_tool_ctx_add_relative(struct fs_tool_ctx *fctx, const char *rel) {
@@ -409,13 +468,18 @@ static void fs_tool_ctx_destroy(void *ctx) {
     free(fctx->workspace);
     for (size_t i = 0; i < fctx->protected_count; i++) free(fctx->protected_paths[i]);
     free(fctx->protected_paths);
+    pthread_mutex_destroy(&fctx->mu);
     free(fctx);
 }
 
-static struct fs_tool_ctx *fs_tool_ctx_create(const struct claw_config *cfg) {
+static struct fs_tool_ctx *fs_tool_ctx_create(const struct claw_config *cfg, const char *config_path) {
     if (!cfg || !cfg->workspace[0]) return NULL;
     struct fs_tool_ctx *fctx = (struct fs_tool_ctx *)calloc(1, sizeof(*fctx));
     if (!fctx) return NULL;
+    if (pthread_mutex_init(&fctx->mu, NULL) != 0) {
+        free(fctx);
+        return NULL;
+    }
     fctx->workspace = strdup(cfg->workspace);
     if (!fctx->workspace) {
         fs_tool_ctx_destroy(fctx);
@@ -440,6 +504,10 @@ static struct fs_tool_ctx *fs_tool_ctx_create(const struct claw_config *cfg) {
         fs_tool_ctx_destroy(fctx);
         return NULL;
     }
+    if (config_path && config_path[0] && fs_tool_ctx_add_protected(fctx, config_path) != 0) {
+        fs_tool_ctx_destroy(fctx);
+        return NULL;
+    }
     return fctx;
 }
 
@@ -447,10 +515,17 @@ static int path_is_internal_protected(const struct fs_tool_ctx *fctx, const char
                                       const char *cand) {
     if (!fctx || !path_within_root(ws_real, cand)) return 1;
     if (strcmp(cand, ws_real) == 0) return 1;
-    for (size_t i = 0; i < fctx->protected_count; i++) {
-        if (path_within_root(fctx->protected_paths[i], cand)) return 1;
+    struct fs_tool_ctx *mutable_fctx = (struct fs_tool_ctx *)fctx;
+    int protected = 0;
+    pthread_mutex_lock(&mutable_fctx->mu);
+    for (size_t i = 0; i < mutable_fctx->protected_count; i++) {
+        if (path_within_root(mutable_fctx->protected_paths[i], cand)) {
+            protected = 1;
+            break;
+        }
     }
-    return 0;
+    pthread_mutex_unlock(&mutable_fctx->mu);
+    return protected;
 }
 
 static _Atomic unsigned long s_write_tmp_seq = 0;
@@ -732,9 +807,10 @@ static char *execute_write_file_tool(void *ctx, const char *args_json, int *is_e
     return out ? out : tools_make_error_json("out of memory");
 }
 
-static int register_builtin_fs_tools(struct tool_registry *reg, const struct claw_config *cfg) {
-    struct fs_tool_ctx *read_ctx = fs_tool_ctx_create(cfg);
-    struct fs_tool_ctx *write_ctx = fs_tool_ctx_create(cfg);
+static int register_builtin_fs_tools(struct tool_registry *reg, const struct claw_config *cfg,
+                                     const char *config_path) {
+    struct fs_tool_ctx *read_ctx = fs_tool_ctx_create(cfg, config_path);
+    struct fs_tool_ctx *write_ctx = fs_tool_ctx_create(cfg, config_path);
     cJSON *rp = build_read_file_parameters();
     cJSON *wp = build_write_file_parameters();
     if (!read_ctx || !write_ctx || !rp || !wp) {
@@ -775,17 +851,16 @@ static int register_builtin_fs_tools(struct tool_registry *reg, const struct cla
     return 0;
 }
 
-struct tool_registry *tools_load(const struct claw_config *cfg) {
+struct tool_registry *tools_load_ex(const struct claw_config *cfg, const char *config_path) {
     if (!cfg) return NULL;
     struct tool_registry *reg = tools_registry_create();
     if (!reg) return NULL;
-    if (cfg->shell.enabled) {
-        if (register_builtin_shell(reg, cfg) != 0) {
-            tools_destroy(reg);
-            return NULL;
-        }
+    /* Always register shell so /reload can toggle shell.enabled without moving entries. */
+    if (register_builtin_shell(reg, cfg) != 0) {
+        tools_destroy(reg);
+        return NULL;
     }
-    if (register_builtin_fs_tools(reg, cfg) != 0) {
+    if (register_builtin_fs_tools(reg, cfg, config_path) != 0) {
         tools_destroy(reg);
         return NULL;
     }
@@ -795,6 +870,10 @@ struct tool_registry *tools_load(const struct claw_config *cfg) {
     (void)lua_tools_register_dir(reg, dirpath);
 #endif
     return reg;
+}
+
+struct tool_registry *tools_load(const struct claw_config *cfg) {
+    return tools_load_ex(cfg, NULL);
 }
 
 void tools_destroy(struct tool_registry *reg) {
@@ -816,6 +895,7 @@ cJSON *tools_openai_schema(const struct tool_registry *reg) {
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return NULL;
     for (size_t i = 0; i < reg->count; i++) {
+        if (!entry_enabled(&reg->entries[i])) continue;
         cJSON *item = cJSON_CreateObject();
         if (!item) continue;
         cJSON_AddStringToObject(item, "type", "function");
@@ -839,14 +919,23 @@ cJSON *tools_openai_schema(const struct tool_registry *reg) {
 }
 
 size_t tools_count(const struct tool_registry *reg) {
-    return reg ? reg->count : 0;
+    if (!reg) return 0;
+    size_t count = 0;
+    for (size_t i = 0; i < reg->count; i++) {
+        if (entry_enabled(&reg->entries[i])) count++;
+    }
+    return count;
 }
 
 char *tools_format_list(const struct tool_registry *reg) {
-    size_t count = reg ? reg->count : 0;
+    size_t count = 0;
     size_t cap = 64;
-    for (size_t i = 0; i < count; i++) {
-        cap += strlen(reg->entries[i].name) + strlen(reg->entries[i].description) + 8;
+    if (reg) {
+        for (size_t i = 0; i < reg->count; i++) {
+            if (!entry_enabled(&reg->entries[i])) continue;
+            count++;
+            cap += strlen(reg->entries[i].name) + strlen(reg->entries[i].description) + 8;
+        }
     }
     char *out = (char *)malloc(cap);
     if (!out) return NULL;
@@ -855,7 +944,8 @@ char *tools_format_list(const struct tool_registry *reg) {
         snprintf(out + len, cap - len, " none");
         return out;
     }
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < reg->count; i++) {
+        if (!entry_enabled(&reg->entries[i])) continue;
         len += (size_t)snprintf(out + len, cap - len, "\n- %s: %s",
                                 reg->entries[i].name, reg->entries[i].description);
     }
@@ -863,7 +953,8 @@ char *tools_format_list(const struct tool_registry *reg) {
 }
 
 int tools_has(const struct tool_registry *reg, const char *name) {
-    return find_entry(reg, name) != NULL;
+    const struct tool_entry *e = find_entry(reg, name);
+    return e != NULL && entry_enabled(e);
 }
 
 char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char *name,
@@ -878,6 +969,10 @@ char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char 
     if (!e || !e->execute) {
         set_error_flag(is_error, 1);
         return tools_make_error_json("unknown tool: %s", name);
+    }
+    if (!entry_enabled(e)) {
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("tool disabled: %s", name);
     }
     return e->execute(e->ctx, args_json, is_error, cancel);
 }

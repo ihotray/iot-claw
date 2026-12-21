@@ -18,6 +18,8 @@ typedef void (*wechat_qr_ready_fn)(void *ud, int ok, const char *qrcode,
 typedef void (*wechat_qr_confirmed_fn)(void *ud, const struct wechat_login_result *res);
 
 struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_config *cfg);
+int wechat_sync_buf_path(const char *state_dir, const char *account_id,
+                         char *out, size_t out_cap);
 int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
                     struct wechat_login_result *out);
 struct wechat_qr_session *wechat_qr_async_start(struct mg_mgr *mgr, const char *base_url,

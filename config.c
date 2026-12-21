@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
@@ -91,44 +92,53 @@ void config_defaults(struct claw_config *cfg) {
 }
 
 static char *read_entire_file(const char *path, size_t *out_len, char *err, size_t errlen) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
         if (errno == ENOENT) return NULL;
         set_err(err, errlen, "cannot open config file");
         return NULL;
     }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        set_err(err, errlen, "cannot seek config file");
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        set_err(err, errlen, "config file is not a regular file");
         return NULL;
     }
-    long size = ftell(f);
-    if (size < 0) {
-        fclose(f);
+    if (st.st_size < 0) {
+        close(fd);
         set_err(err, errlen, "cannot stat config file");
         return NULL;
     }
-    if (size > CONFIG_MAX_FILE_BYTES) {
-        fclose(f);
+    if (st.st_size > CONFIG_MAX_FILE_BYTES) {
+        close(fd);
         set_err(err, errlen, "config file is too large");
         return NULL;
     }
-    rewind(f);
-    char *buf = (char *)malloc((size_t)size + 1);
+    size_t size = (size_t)st.st_size;
+    char *buf = (char *)malloc(size + 1);
     if (!buf) {
-        fclose(f);
+        close(fd);
         set_err(err, errlen, "out of memory reading config");
         return NULL;
     }
-    size_t n = fread(buf, 1, (size_t)size, f);
-    fclose(f);
-    if (n != (size_t)size) {
+    size_t off = 0;
+    while (off < size) {
+        ssize_t n = read(fd, buf + off, size - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (off != size) {
         free(buf);
         set_err(err, errlen, "cannot read config file");
         return NULL;
     }
-    buf[n] = '\0';
-    *out_len = n;
+    buf[size] = '\0';
+    *out_len = size;
     return buf;
 }
 
@@ -798,13 +808,17 @@ static cJSON *load_or_create_config_json(const char *path, char *err, size_t err
 }
 
 int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
-                                   char *err, size_t errlen) {
+                                   const char *account_id, char *err, size_t errlen) {
     if (!path || !path[0]) {
         set_err(err, errlen, "config path is empty");
         return -1;
     }
     if (!token || !token[0] || strlen(token) >= sizeof(((struct wechat_config *)0)->token)) {
         set_err(err, errlen, "wechat token is empty or too long");
+        return -1;
+    }
+    if (account_id && strlen(account_id) >= sizeof(((struct wechat_config *)0)->account_id)) {
+        set_err(err, errlen, "wechat account_id is too long");
         return -1;
     }
     if (base_url && base_url[0]) {
@@ -838,6 +852,7 @@ int config_save_wechat_credentials(const char *path, const char *token, const ch
     }
 
     if (set_json_string(wx, "token", token) != 0 ||
+        set_json_string(wx, "account_id", account_id ? account_id : "") != 0 ||
         (base_url && base_url[0] && set_json_string(wx, "base_url", base_url) != 0)) {
         cJSON_Delete(root);
         set_err(err, errlen, "out of memory setting wechat credentials");
@@ -942,6 +957,7 @@ int config_save_models(const char *path, const struct claw_config *cfg,
         const char *key_to_save = m->api_key;
         if (env_key_active && key_to_save && strcmp(key_to_save, env_api_key) == 0) {
             key_to_save = "";
+            int found_old = 0;
             if (cJSON_IsArray(old_model_list)) {
                 const cJSON *old = NULL;
                 cJSON_ArrayForEach(old, old_model_list) {
@@ -953,9 +969,13 @@ int config_save_models(const char *path, const struct claw_config *cfg,
                     if (cJSON_IsString(okey) && okey->valuestring &&
                         strcmp(okey->valuestring, env_api_key) != 0) {
                         key_to_save = okey->valuestring;
+                        found_old = 1;
                     }
                     break;
                 }
+            }
+            if (!found_old && old_api_key && strcmp(old_api_key, env_api_key) != 0) {
+                key_to_save = old_api_key;
             }
         }
         cJSON_AddStringToObject(obj, "model_name", m->model_name);
@@ -983,7 +1003,7 @@ int config_save_models(const char *path, const struct claw_config *cfg,
 
     const char *top_key = cfg->api_key;
     if (env_key_active && top_key && strcmp(top_key, env_api_key) == 0) {
-        top_key = old_api_key ? old_api_key : "";
+        top_key = (old_api_key && strcmp(old_api_key, env_api_key) != 0) ? old_api_key : "";
     }
     if (set_json_string(root, "model", cfg->model) != 0 ||
         set_json_string(root, "api_base", cfg->api_base) != 0 ||

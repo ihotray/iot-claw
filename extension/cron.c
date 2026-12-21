@@ -1,11 +1,14 @@
 #include "extension/cron.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "utils/cJSON.h"
@@ -170,6 +173,7 @@ struct cron_store {
     struct cron_job jobs[CRON_MAX_JOBS];
     size_t count;
     unsigned long next_seq;
+    int save_dirty;
 };
 
 static int save_jobs_locked(struct cron_store *s) {
@@ -208,30 +212,41 @@ static int save_jobs_locked(struct cron_store *s) {
         unlink(tmp);
         return -1;
     }
+    s->save_dirty = 0;
     return 0;
 }
 
 static void load_jobs_locked(struct cron_store *s) {
-    FILE *f = fopen(s->file_path, "rb");
-    if (!f) return;
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
+    int fd = open(s->file_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size > CRON_MAX_FILE_BYTES) {
+        close(fd);
         return;
     }
-    long sz = ftell(f);
-    if (sz <= 0 || sz > CRON_MAX_FILE_BYTES) {
-        fclose(f);
-        return;
-    }
-    rewind(f);
-    char *buf = (char *)malloc((size_t)sz + 1);
+    size_t sz = (size_t)st.st_size;
+    char *buf = (char *)malloc(sz + 1);
     if (!buf) {
-        fclose(f);
+        close(fd);
         return;
     }
-    size_t n = fread(buf, 1, (size_t)sz, f);
-    fclose(f);
-    buf[n] = '\0';
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t n = read(fd, buf + off, sz - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (off != sz) {
+        free(buf);
+        return;
+    }
+    buf[sz] = '\0';
 
     cJSON *arr = cJSON_Parse(buf);
     free(buf);
@@ -253,6 +268,19 @@ static void load_jobs_locked(struct cron_store *s) {
         if (!cJSON_IsString(id) || !id->valuestring || !id->valuestring[0] ||
             !cJSON_IsString(prompt) || !prompt->valuestring || !prompt->valuestring[0] ||
             !cJSON_IsNumber(next_r)) {
+            continue;
+        }
+        if (strlen(id->valuestring) >= sizeof(s->jobs[0].id) ||
+            strlen(prompt->valuestring) >= sizeof(s->jobs[0].prompt) ||
+            (cJSON_IsString(name) && name->valuestring &&
+             strlen(name->valuestring) >= sizeof(s->jobs[0].name)) ||
+            (cJSON_IsString(ch) && ch->valuestring &&
+             strlen(ch->valuestring) >= sizeof(s->jobs[0].channel)) ||
+            (cJSON_IsString(peer) && peer->valuestring &&
+             strlen(peer->valuestring) >= sizeof(s->jobs[0].peer)) ||
+            (cJSON_IsString(cexpr) && cexpr->valuestring && cexpr->valuestring[0] &&
+             strlen(cexpr->valuestring) >= sizeof(s->jobs[0].cron_expr))) {
+            fprintf(stderr, "cron: skipping oversized job entry\n");
             continue;
         }
         struct cron_job *j = &s->jobs[s->count++];
@@ -313,6 +341,10 @@ int cron_store_peek_due(struct cron_store *store, time_t now, size_t *cursor, st
     size_t start = cursor ? *cursor : 0;
     int found = 0;
     pthread_mutex_lock(&store->mu);
+    if (store->save_dirty) {
+        /* Retry persistence of already-dispatched in-memory state without re-triggering. */
+        (void)save_jobs_locked(store);
+    }
     for (size_t i = start; i < store->count; i++) {
         if (store->jobs[i].next_run <= now) {
             memset(out, 0, sizeof(*out));
@@ -348,13 +380,6 @@ int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t 
         pthread_mutex_unlock(&store->mu);
         return -1;
     }
-    size_t old_count = store->count;
-    struct cron_job *backup = old_count ? (struct cron_job *)malloc(old_count * sizeof(*backup)) : NULL;
-    if (old_count && !backup) {
-        pthread_mutex_unlock(&store->mu);
-        return -1;
-    }
-    if (backup) memcpy(backup, store->jobs, old_count * sizeof(*backup));
 
     size_t i = idx;
     if (store->jobs[i].cron_expr[0]) {
@@ -380,11 +405,8 @@ int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t 
         store->count--;
     }
     rc = save_jobs_locked(store);
-    if (rc != 0 && backup) {
-        memcpy(store->jobs, backup, old_count * sizeof(*backup));
-        store->count = old_count;
-    }
-    free(backup);
+    /* Keep advanced/removed in-memory state even if persistence fails; retry via save_dirty. */
+    if (rc != 0) store->save_dirty = 1;
     pthread_mutex_unlock(&store->mu);
     return rc;
 }
@@ -405,10 +427,14 @@ char *cron_store_format_list(struct cron_store *store, const char *channel, cons
     if (!store) return strdup("Cron jobs (0): none");
     pthread_mutex_lock(&store->mu);
     size_t matched = 0;
+    size_t cap = 64;
     for (size_t i = 0; i < store->count; i++) {
-        if (cron_job_matches_scope(&store->jobs[i], channel, peer)) matched++;
+        const struct cron_job *j = &store->jobs[i];
+        if (!cron_job_matches_scope(j, channel, peer)) continue;
+        matched++;
+        cap += strlen(j->id) + strlen(j->name) + strlen(j->prompt) +
+               strlen(j->cron_expr) + 64;
     }
-    size_t cap = 64 + matched * 256;
     char *out = (char *)malloc(cap);
     if (!out) {
         pthread_mutex_unlock(&store->mu);
@@ -467,6 +493,36 @@ int cron_store_clear(struct cron_store *store, const char *channel, const char *
     pthread_mutex_unlock(&store->mu);
     MG_INFO(("cron: cleared %zu jobs (ch=%s peer=%s)",
              removed, channel ? channel : "*", peer ? peer : "-"));
+    return rc;
+}
+
+int cron_store_clear_channel(struct cron_store *store, const char *channel) {
+    if (!store || !channel || !channel[0]) return -1;
+    pthread_mutex_lock(&store->mu);
+    struct cron_job *backup = store->count ? (struct cron_job *)malloc(store->count * sizeof(*backup)) : NULL;
+    if (store->count && !backup) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
+    if (backup) memcpy(backup, store->jobs, store->count * sizeof(*backup));
+    size_t old_count = store->count;
+    size_t kept = 0;
+    for (size_t i = 0; i < store->count; i++) {
+        if (strcmp(store->jobs[i].channel, channel) != 0) {
+            if (kept != i) store->jobs[kept] = store->jobs[i];
+            kept++;
+        }
+    }
+    size_t removed = store->count - kept;
+    store->count = kept;
+    int rc = (removed > 0) ? save_jobs_locked(store) : 0;
+    if (rc != 0 && backup) {
+        memcpy(store->jobs, backup, old_count * sizeof(*backup));
+        store->count = old_count;
+    }
+    free(backup);
+    pthread_mutex_unlock(&store->mu);
+    MG_INFO(("cron: cleared %zu jobs (ch=%s all-peers)", removed, channel));
     return rc;
 }
 
@@ -639,6 +695,22 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
             cJSON_Delete(args);
             if (is_error) *is_error = 1;
             return tools_make_error_json("cron add requires non-empty 'prompt'");
+        }
+        if (strlen(prompt_j->valuestring) >= sizeof(s->jobs[0].prompt)) {
+            cJSON_Delete(args);
+            if (is_error) *is_error = 1;
+            return tools_make_error_json("cron prompt too long (max %zu bytes)",
+                                         sizeof(s->jobs[0].prompt) - 1);
+        }
+        if ((name_j && cJSON_IsString(name_j) && name_j->valuestring &&
+             strlen(name_j->valuestring) >= sizeof(s->jobs[0].name)) ||
+            (ch_j && cJSON_IsString(ch_j) && ch_j->valuestring &&
+             strlen(ch_j->valuestring) >= sizeof(s->jobs[0].channel)) ||
+            (peer_j && cJSON_IsString(peer_j) && peer_j->valuestring &&
+             strlen(peer_j->valuestring) >= sizeof(s->jobs[0].peer))) {
+            cJSON_Delete(args);
+            if (is_error) *is_error = 1;
+            return tools_make_error_json("cron name/channel/peer is too long");
         }
         const char *cexpr_str = (cJSON_IsString(cexpr_j) && cexpr_j->valuestring && cexpr_j->valuestring[0])
                                     ? cexpr_j->valuestring

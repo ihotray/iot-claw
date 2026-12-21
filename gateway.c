@@ -130,7 +130,7 @@ static void mask_api_key(const char *key, char *out, size_t outlen) {
         snprintf(out, outlen, "***");
         return;
     }
-    snprintf(out, outlen, "%.5s...%s", key, key + len - 4);
+    snprintf(out, outlen, "***%s", key + len - 4);
 }
 
 static int parse_log_level(const char *s, int *out_level) {
@@ -392,6 +392,54 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
         return;
     }
     cJSON_AddStringToObject(res, "status", "updated");
+    reply_json(c, 200, res);
+    cJSON_Delete(res);
+}
+
+static void handle_model_list(struct gateway *gw, struct mg_connection *c, const cJSON *payload) {
+    struct claw_config *cfg = gw ? gw->hooks.cfg : NULL;
+    if (!cfg) {
+        reply_error(c, 500, "missing config");
+        return;
+    }
+    if (payload && !cJSON_IsNull(payload) && !cJSON_IsObject(payload)) {
+        reply_error(c, 400, "payload must be an object");
+        return;
+    }
+    if (cfg->model_count == 0) config_sync_active_model(cfg);
+    size_t active = config_active_model_index(cfg);
+
+    cJSON *res = cJSON_CreateObject();
+    cJSON *arr = res ? cJSON_AddArrayToObject(res, "models") : NULL;
+    if (!res || !arr) {
+        cJSON_Delete(res);
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    for (size_t i = 0; i < cfg->model_count; i++) {
+        const struct model_config *m = &cfg->models[i];
+        cJSON *obj = cJSON_CreateObject();
+        if (!obj) {
+            cJSON_Delete(res);
+            reply_error(c, 500, "out of memory");
+            return;
+        }
+        char masked[64];
+        mask_api_key(m->api_key, masked, sizeof(masked));
+        cJSON_AddStringToObject(obj, "model_name", m->model_name);
+        cJSON_AddStringToObject(obj, "model", m->model);
+        cJSON_AddStringToObject(obj, "provider", m->provider[0] ? m->provider : "openai");
+        cJSON_AddStringToObject(obj, "api_base", m->api_base);
+        cJSON_AddStringToObject(obj, "api_key", masked);
+        cJSON_AddBoolToObject(obj, "has_api_key", m->api_key[0] != '\0' ? 1 : 0);
+        cJSON_AddBoolToObject(obj, "enabled", m->enabled ? 1 : 0);
+        cJSON_AddBoolToObject(obj, "active", i == active ? 1 : 0);
+        cJSON_AddItemToArray(arr, obj);
+    }
+    cJSON_AddNumberToObject(res, "count", (double)cfg->model_count);
+    if (cfg->model_count > 0) {
+        cJSON_AddStringToObject(res, "active_model", cfg->models[active].model_name);
+    }
     reply_json(c, 200, res);
     cJSON_Delete(res);
 }
@@ -971,29 +1019,43 @@ static cJSON *load_version_state(const struct gateway *gw, char *err, size_t err
         snprintf(err, errlen, "gateway version state path too long");
         return NULL;
     }
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
         if (errno == ENOENT) return cJSON_CreateObject();
         snprintf(err, errlen, "failed to open gateway version state");
         return NULL;
     }
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 65536) {
-        fclose(f);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 65536) {
+        close(fd);
         snprintf(err, errlen, "invalid gateway version state file");
         return NULL;
     }
     size_t sz = (size_t)st.st_size;
     char *buf = (char *)malloc(sz + 1);
     if (!buf) {
-        fclose(f);
+        close(fd);
         snprintf(err, errlen, "out of memory");
         return NULL;
     }
-    size_t n = sz > 0 ? fread(buf, 1, sz, f) : 0;
-    fclose(f);
-    buf[n] = '\0';
-    cJSON *root = cJSON_ParseWithLength(buf, n);
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t n = read(fd, buf + off, sz - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (off != sz) {
+        free(buf);
+        snprintf(err, errlen, "invalid gateway version state file");
+        return NULL;
+    }
+    buf[sz] = '\0';
+    cJSON *root = cJSON_ParseWithLength(buf, sz);
     free(buf);
     if (!cJSON_IsObject(root)) {
         cJSON_Delete(root);
@@ -1024,9 +1086,38 @@ static int save_version_state(const struct gateway *gw, const cJSON *state, char
     return 0;
 }
 
-/* Returns 0 when recorded, 1 on version replay/rollback, -1 on internal error. */
-static int version_check_and_record(struct gateway *gw, int is_prompt, const char *skill_id,
-                                    const char *version, char *err, size_t errlen) {
+static int version_state_last(const cJSON *state, int is_prompt, const char *skill_id,
+                              const char **last, char *err, size_t errlen) {
+    *last = NULL;
+    if (is_prompt) {
+        const cJSON *cur = cJSON_GetObjectItemCaseSensitive(state, "prompt");
+        if (!cur) return 0;
+        if (!cJSON_IsString(cur) || !cur->valuestring) {
+            snprintf(err, errlen, "corrupt gateway version state");
+            return -1;
+        }
+        *last = cur->valuestring;
+        return 0;
+    }
+    const cJSON *skills = cJSON_GetObjectItemCaseSensitive(state, "skills");
+    if (!skills) return 0;
+    if (!cJSON_IsObject(skills)) {
+        snprintf(err, errlen, "corrupt gateway version state");
+        return -1;
+    }
+    const cJSON *cur = cJSON_GetObjectItemCaseSensitive(skills, skill_id);
+    if (!cur) return 0;
+    if (!cJSON_IsString(cur) || !cur->valuestring) {
+        snprintf(err, errlen, "corrupt gateway version state");
+        return -1;
+    }
+    *last = cur->valuestring;
+    return 0;
+}
+
+/* Returns 0 when version can be applied, 1 on replay/rollback, -1 on internal error. */
+static int version_check(const struct gateway *gw, int is_prompt, const char *skill_id,
+                         const char *version, char *err, size_t errlen) {
     if (!version || !version[0]) {
         snprintf(err, errlen, "payload.version must not be empty when signing is enabled");
         return -1;
@@ -1034,20 +1125,34 @@ static int version_check_and_record(struct gateway *gw, int is_prompt, const cha
     cJSON *state = load_version_state(gw, err, errlen);
     if (!state) return -1;
     const char *last = NULL;
+    if (version_state_last(state, is_prompt, skill_id, &last, err, errlen) != 0) {
+        cJSON_Delete(state);
+        return -1;
+    }
+    if (last && version_cmp(version, last) <= 0) {
+        cJSON_Delete(state);
+        snprintf(err, errlen, "version must be greater than previously applied version");
+        return 1;
+    }
+    cJSON_Delete(state);
+    return 0;
+}
+
+static int version_record(struct gateway *gw, int is_prompt, const char *skill_id,
+                          const char *version, char *err, size_t errlen) {
+    if (!version || !version[0]) {
+        snprintf(err, errlen, "payload.version must not be empty when signing is enabled");
+        return -1;
+    }
+    cJSON *state = load_version_state(gw, err, errlen);
+    if (!state) return -1;
+    cJSON *v = cJSON_CreateString(version);
+    if (!v) {
+        cJSON_Delete(state);
+        snprintf(err, errlen, "out of memory");
+        return -1;
+    }
     if (is_prompt) {
-        const cJSON *cur = cJSON_GetObjectItemCaseSensitive(state, "prompt");
-        if (cJSON_IsString(cur) && cur->valuestring) last = cur->valuestring;
-        if (last && version_cmp(version, last) <= 0) {
-            cJSON_Delete(state);
-            snprintf(err, errlen, "version must be greater than previously applied version");
-            return 1;
-        }
-        cJSON *v = cJSON_CreateString(version);
-        if (!v) {
-            cJSON_Delete(state);
-            snprintf(err, errlen, "out of memory");
-            return -1;
-        }
         if (cJSON_GetObjectItemCaseSensitive(state, "prompt")) {
             if (!cJSON_ReplaceItemInObjectCaseSensitive(state, "prompt", v)) {
                 cJSON_Delete(v);
@@ -1064,32 +1169,19 @@ static int version_check_and_record(struct gateway *gw, int is_prompt, const cha
     } else {
         cJSON *skills = cJSON_GetObjectItemCaseSensitive(state, "skills");
         if (skills && !cJSON_IsObject(skills)) {
+            cJSON_Delete(v);
             cJSON_Delete(state);
             snprintf(err, errlen, "corrupt gateway version state");
             return -1;
         }
-        if (skills) {
-            const cJSON *cur = cJSON_GetObjectItemCaseSensitive(skills, skill_id);
-            if (cJSON_IsString(cur) && cur->valuestring) last = cur->valuestring;
-        }
-        if (last && version_cmp(version, last) <= 0) {
-            cJSON_Delete(state);
-            snprintf(err, errlen, "version must be greater than previously applied version");
-            return 1;
-        }
         if (!skills) {
             skills = cJSON_AddObjectToObject(state, "skills");
             if (!skills) {
+                cJSON_Delete(v);
                 cJSON_Delete(state);
                 snprintf(err, errlen, "out of memory");
                 return -1;
             }
-        }
-        cJSON *v = cJSON_CreateString(version);
-        if (!v) {
-            cJSON_Delete(state);
-            snprintf(err, errlen, "out of memory");
-            return -1;
         }
         if (cJSON_GetObjectItemCaseSensitive(skills, skill_id)) {
             if (!cJSON_ReplaceItemInObjectCaseSensitive(skills, skill_id, v)) {
@@ -1252,7 +1344,7 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
             return;
         }
         if (signing) {
-            int vrc = version_check_and_record(gw, 0, skill_id, version, err, sizeof(err));
+            int vrc = version_check(gw, 0, skill_id, version, err, sizeof(err));
             if (vrc == 1) {
                 reply_error(c, 409, err);
                 return;
@@ -1269,6 +1361,10 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
             }
             fsync_parent_dir(file_path);
             (void)rmdir(dir_path);
+        }
+        if (signing && version_record(gw, 0, skill_id, version, err, sizeof(err)) != 0) {
+            reply_error(c, 500, err[0] ? err : "failed to persist gateway version state");
+            return;
         }
     } else {
         const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
@@ -1287,15 +1383,8 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
             reply_error(c, 401, "invalid signature");
             return;
         }
-        int exists = 0;
-        if (prepare_skill_paths(cfg, skill_id, 1, dir_path, sizeof(dir_path), file_path,
-                                sizeof(file_path), &exists) != 0) {
-            free(decoded);
-            reply_error(c, 400, "unsafe or invalid skill path");
-            return;
-        }
         if (signing) {
-            int vrc = version_check_and_record(gw, 0, skill_id, version, err, sizeof(err));
+            int vrc = version_check(gw, 0, skill_id, version, err, sizeof(err));
             if (vrc == 1) {
                 free(decoded);
                 reply_error(c, 409, err);
@@ -1307,12 +1396,23 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
                 return;
             }
         }
+        int exists = 0;
+        if (prepare_skill_paths(cfg, skill_id, 1, dir_path, sizeof(dir_path), file_path,
+                                sizeof(file_path), &exists) != 0) {
+            free(decoded);
+            reply_error(c, 400, "unsafe or invalid skill path");
+            return;
+        }
         if (write_file_atomic(file_path, decoded, decoded_len) != 0) {
             free(decoded);
             reply_error(c, 500, "failed to write skill file");
             return;
         }
         free(decoded);
+        if (signing && version_record(gw, 0, skill_id, version, err, sizeof(err)) != 0) {
+            reply_error(c, 500, err[0] ? err : "failed to persist gateway version state");
+            return;
+        }
     }
 
     err[0] = '\0';
@@ -1392,7 +1492,7 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
             return;
         }
         if (signing) {
-            int vrc = version_check_and_record(gw, 1, NULL, version, err, sizeof(err));
+            int vrc = version_check(gw, 1, NULL, version, err, sizeof(err));
             if (vrc == 1) {
                 reply_error(c, 409, err);
                 return;
@@ -1407,6 +1507,10 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
             return;
         }
         fsync_parent_dir(prompt_path);
+        if (signing && version_record(gw, 1, NULL, version, err, sizeof(err)) != 0) {
+            reply_error(c, 500, err[0] ? err : "failed to persist gateway version state");
+            return;
+        }
     } else {
         const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
         if (!cJSON_IsString(content_j) || !content_j->valuestring) {
@@ -1441,13 +1545,8 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
             reply_error(c, 401, "invalid signature");
             return;
         }
-        if (prepare_prompt_path(prompt_path, 1) != 0) {
-            free(decoded);
-            reply_error(c, 400, "unsafe or invalid system prompt path");
-            return;
-        }
         if (signing) {
-            int vrc = version_check_and_record(gw, 1, NULL, version, err, sizeof(err));
+            int vrc = version_check(gw, 1, NULL, version, err, sizeof(err));
             if (vrc == 1) {
                 free(decoded);
                 reply_error(c, 409, err);
@@ -1459,12 +1558,21 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
                 return;
             }
         }
+        if (prepare_prompt_path(prompt_path, 1) != 0) {
+            free(decoded);
+            reply_error(c, 400, "unsafe or invalid system prompt path");
+            return;
+        }
         if (write_file_atomic(prompt_path, decoded, decoded_len) != 0) {
             free(decoded);
             reply_error(c, 500, "failed to write custom system prompt");
             return;
         }
         free(decoded);
+        if (signing && version_record(gw, 1, NULL, version, err, sizeof(err)) != 0) {
+            reply_error(c, 500, err[0] ? err : "failed to persist gateway version state");
+            return;
+        }
     }
 
     if (gw->hooks.on_prompt_changed) {
@@ -1655,43 +1763,53 @@ static int load_pem_or_file(const char *val, char **out_buf, size_t *out_len,
         *out_len = len;
         return 0;
     }
-    FILE *f = fopen(val, "rb");
-    if (!f) {
+    int fd = open(val, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
         snprintf(err, errlen, "cannot open TLS PEM file: %s", val);
         return -1;
     }
     struct stat st;
-    if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
-        fclose(f);
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
         snprintf(err, errlen, "TLS PEM path is not a regular file");
         return -1;
     }
     if (st.st_size <= 0 || st.st_size > GW_PEM_MAX_BYTES) {
-        fclose(f);
+        close(fd);
         snprintf(err, errlen, "TLS PEM file empty or exceeds %d bytes", GW_PEM_MAX_BYTES);
         return -1;
     }
     char *buf = (char *)malloc((size_t)st.st_size + 1);
     if (!buf) {
-        fclose(f);
+        close(fd);
         snprintf(err, errlen, "out of memory");
         return -1;
     }
-    size_t n = fread(buf, 1, (size_t)st.st_size, f);
-    fclose(f);
-    if (n == 0 || memchr(buf, '\0', n) != NULL) {
+    size_t want = (size_t)st.st_size;
+    size_t off = 0;
+    while (off < want) {
+        ssize_t r = read(fd, buf + off, want - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+    if (off != want || memchr(buf, '\0', off) != NULL) {
         free(buf);
         snprintf(err, errlen, "invalid TLS PEM file content");
         return -1;
     }
-    buf[n] = '\0';
+    buf[off] = '\0';
     if (strstr(buf, "-----BEGIN ") == NULL) {
         free(buf);
         snprintf(err, errlen, "TLS PEM file missing PEM header");
         return -1;
     }
     *out_buf = buf;
-    *out_len = n;
+    *out_len = off;
     return 0;
 }
 
@@ -1994,6 +2112,8 @@ static void handle_command(struct gateway *gw, struct mg_connection *c, const st
         handle_model_config(gw, c, payload);
     } else if (strcmp(action, "model_status") == 0) {
         handle_model_status(gw, c, payload);
+    } else if (strcmp(action, "model_list") == 0) {
+        handle_model_list(gw, c, payload);
     } else if (strcmp(action, "model_ping") == 0) {
         handle_model_ping(gw, c, hm, payload);
     } else if (strcmp(action, "weixin_qrcode") == 0) {

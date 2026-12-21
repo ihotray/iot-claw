@@ -1,10 +1,14 @@
 #include "channel/wechat.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "utils/cJSON.h"
 #include "utils/fs_util.h"
@@ -64,6 +68,7 @@ struct wechat_channel {
     int poll_timeout_sec;
     int poll_in_flight;
     int consecutive_fails;
+    int healthy;
     unsigned long client_seq;
     int started;
     int stopped;
@@ -119,38 +124,82 @@ static void build_headers(const struct wechat_channel *w, char *dst, size_t dstl
 
 static void load_sync_buf(struct wechat_channel *w) {
     if (!w->sync_buf_path[0]) return;
-    FILE *f = fopen(w->sync_buf_path, "rb");
-    if (!f) return;
-    if (fseek(f, 0, SEEK_END) == 0) {
-        long sz = ftell(f);
-        if (sz > 0 && sz < 1024 * 1024) {
-            rewind(f);
-            char *buf = (char *)malloc((size_t)sz + 1);
-            if (buf) {
-                size_t n = fread(buf, 1, (size_t)sz, f);
-                buf[n] = '\0';
-                free(w->get_updates_buf);
-                w->get_updates_buf = buf;
-            }
-        }
+    int fd = open(w->sync_buf_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        st.st_size >= 1024 * 1024) {
+        close(fd);
+        return;
     }
-    fclose(f);
+    size_t sz = (size_t)st.st_size;
+    char *buf = (char *)malloc(sz + 1);
+    if (!buf) {
+        close(fd);
+        return;
+    }
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t n = read(fd, buf + off, sz - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (off != sz || memchr(buf, '\0', sz) != NULL) {
+        free(buf);
+        return;
+    }
+    buf[sz] = '\0';
+    free(w->get_updates_buf);
+    w->get_updates_buf = buf;
+}
+
+int wechat_sync_buf_path(const char *state_dir, const char *account_id,
+                         char *out, size_t out_cap) {
+    if (!state_dir || !state_dir[0] || !out || out_cap == 0) return -1;
+    int n;
+    if (account_id && account_id[0]) {
+        char hash[65];
+        if (fs_sha256_hex(account_id, hash, sizeof(hash)) != 0) return -1;
+        n = snprintf(out, out_cap, "%s/wechat_sync_buf_%s.txt", state_dir, hash);
+    } else {
+        n = snprintf(out, out_cap, "%s/wechat_sync_buf.txt", state_dir);
+    }
+    return (n < 0 || (size_t)n >= out_cap) ? -1 : 0;
 }
 
 static void save_sync_buf(const struct wechat_channel *w) {
     if (!w->sync_buf_path[0] || !w->get_updates_buf) return;
-    char tmp[656];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp", w->sync_buf_path);
+    char tmp[704];
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", w->sync_buf_path);
     if (n < 0 || (size_t)n >= sizeof(tmp)) return;
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return;
     size_t len = strlen(w->get_updates_buf);
+    size_t off = 0;
     int ok = 1;
-    if (len > 0 && fwrite(w->get_updates_buf, 1, len, f) != len) ok = 0;
-    if (fflush(f) != 0) ok = 0;
-    if (fclose(f) != 0) ok = 0;
+    while (off < len) {
+        ssize_t r = write(fd, w->get_updates_buf + off, len - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (r == 0) {
+            ok = 0;
+            break;
+        }
+        off += (size_t)r;
+    }
+    if (ok && fchmod(fd, 0644) != 0) ok = 0;
+    if (ok && fsync(fd) != 0) ok = 0;
+    if (close(fd) != 0) ok = 0;
     if (!ok || rename(tmp, w->sync_buf_path) != 0) {
-        remove(tmp);
+        unlink(tmp);
     }
 }
 
@@ -175,6 +224,7 @@ static void schedule_poll_retry(struct wechat_channel *w) {
     w->consecutive_fails++;
     uint64_t delay = WECHAT_RETRY_DELAY_MS;
     if (w->consecutive_fails >= WECHAT_MAX_CONSECUTIVE_FAILS) {
+        w->healthy = 0;
         w->consecutive_fails = 0;
         delay = WECHAT_BACKOFF_DELAY_MS;
     }
@@ -546,6 +596,7 @@ static void on_getupdates_done(void *userdata, const struct http_response *resp)
     }
 
     w->consecutive_fails = 0;
+    w->healthy = 1;
 
     cJSON *timeout_j = cJSON_GetObjectItemCaseSensitive(root, "longpolling_timeout_ms");
     if (cJSON_IsNumber(timeout_j)) {
@@ -735,6 +786,8 @@ static int wechat_start(struct channel *ch) {
     if (!w || w->started) return 0;
     w->stopped = 0;
     w->started = 1;
+    w->healthy = 1;
+    w->consecutive_fails = 0;
     load_sync_buf(w);
     start_getupdates(w);
     return 0;
@@ -744,6 +797,7 @@ static void wechat_stop(struct channel *ch) {
     struct wechat_channel *w = (struct wechat_channel *)ch->ctx;
     if (!w) return;
     w->stopped = 1;
+    w->healthy = 0;
     if (w->poll_timer) {
         mg_timer_free(&w->mgr->timers, w->poll_timer);
         mg_free(w->poll_timer);
@@ -856,7 +910,7 @@ static int wechat_send(struct channel *ch, const char *text, int is_error) {
 
 static int wechat_is_running(const struct channel *ch) {
     const struct wechat_channel *w = (const struct wechat_channel *)ch->ctx;
-    return w && w->started && !w->stopped;
+    return w && w->started && !w->stopped && w->healthy;
 }
 
 static const struct channel_ops s_wechat_ops = {
@@ -881,7 +935,8 @@ struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_conf
     const char *state_dir = cfg->sessions_dir[0] ? cfg->sessions_dir : cfg->workspace;
     if (state_dir[0]) {
         (void)fs_mkdir_p(state_dir);
-        snprintf(w->sync_buf_path, sizeof(w->sync_buf_path), "%s/wechat_sync_buf.txt", state_dir);
+        (void)wechat_sync_buf_path(state_dir, cfg->wechat.account_id,
+                                  w->sync_buf_path, sizeof(w->sync_buf_path));
     }
     w->ch.ops = &s_wechat_ops;
     w->ch.ctx = w;
@@ -1168,14 +1223,22 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
                            (strncmp(bu->valuestring, "https://", 8) == 0 ||
                             (!orig_is_https && strncmp(bu->valuestring, "http://", 7) == 0));
             const char *res_base = valid_bu ? bu->valuestring : orig_base;
+            char account_id[sizeof(((struct wechat_login_result *)0)->account_id)];
+            account_id[0] = '\0';
+            if (cJSON_IsString(bid) && valid_wechat_field(bid->valuestring, sizeof(account_id))) {
+                snprintf(account_id, sizeof(account_id), "%s", bid->valuestring);
+            } else if (cJSON_IsString(uid) && valid_wechat_field(uid->valuestring, sizeof(account_id))) {
+                snprintf(account_id, sizeof(account_id), "%s", uid->valuestring);
+            }
+            if (!account_id[0]) {
+                fprintf(stderr, "iot-claw: wechat login: confirmed with missing/invalid account id\n");
+                cJSON_Delete(root);
+                break;
+            }
             if (out) {
                 snprintf(out->token, sizeof(out->token), "%s", tok->valuestring);
                 snprintf(out->base_url, sizeof(out->base_url), "%s", res_base);
-                if (cJSON_IsString(bid) && valid_wechat_field(bid->valuestring, sizeof(out->account_id))) {
-                    snprintf(out->account_id, sizeof(out->account_id), "%s", bid->valuestring);
-                } else if (cJSON_IsString(uid) && valid_wechat_field(uid->valuestring, sizeof(out->account_id))) {
-                    snprintf(out->account_id, sizeof(out->account_id), "%s", uid->valuestring);
-                }
+                snprintf(out->account_id, sizeof(out->account_id), "%s", account_id);
             }
             printf("\nWeChat login confirmed!\n");
             printf("bot_token: %s\n", tok->valuestring);
@@ -1327,13 +1390,21 @@ static void on_async_qr_poll_done(void *userdata, const struct http_response *re
                         (!orig_is_https && strncmp(bu->valuestring, "http://", 7) == 0));
         struct wechat_login_result res;
         memset(&res, 0, sizeof(res));
-        snprintf(res.token, sizeof(res.token), "%s", tok->valuestring);
-        snprintf(res.base_url, sizeof(res.base_url), "%s", valid_bu ? bu->valuestring : sess->orig_base);
         if (cJSON_IsString(bid) && valid_wechat_field(bid->valuestring, sizeof(res.account_id))) {
             snprintf(res.account_id, sizeof(res.account_id), "%s", bid->valuestring);
         } else if (cJSON_IsString(uid) && valid_wechat_field(uid->valuestring, sizeof(res.account_id))) {
             snprintf(res.account_id, sizeof(res.account_id), "%s", uid->valuestring);
         }
+        if (!res.account_id[0]) {
+            MG_ERROR(("wechat: async QR confirmed with missing/invalid account id"));
+            cJSON_Delete(root);
+            wechat_qr_confirmed_fn cb = sess->on_confirmed;
+            void *ud = sess->ud;
+            if (cb) cb(ud, NULL);
+            return;
+        }
+        snprintf(res.token, sizeof(res.token), "%s", tok->valuestring);
+        snprintf(res.base_url, sizeof(res.base_url), "%s", valid_bu ? bu->valuestring : sess->orig_base);
         cJSON_Delete(root);
         wechat_qr_confirmed_fn cb = sess->on_confirmed;
         void *ud = sess->ud;

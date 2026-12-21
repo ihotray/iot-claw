@@ -1012,6 +1012,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(reqs[3]["json"]["messages"][-1]["content"], '{"x":1}')
 
     def test_wechat_channel_roundtrip(self):
+        import hashlib
         wx_sent = []
         wx_headers = []
         wx_sent_event = threading.Event()
@@ -1081,6 +1082,7 @@ class IntegrationTests(unittest.TestCase):
                     "base_url": f"http://127.0.0.1:{wx_port}",
                     "poll_timeout_sec": 5,
                     "session": "wechat-test",
+                    "account_id": "wx-acct-roundtrip",
                 }
             },
             env={"IOT_CLAW_WECHAT_TOKEN": "wx-secret-token"},
@@ -1102,10 +1104,16 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(hdrs.get("authorization"), "Bearer wx-secret-token")
         self.assertEqual(hdrs.get("ilink-app-id"), "bot")
         self.assertTrue(hdrs.get("x-wechat-uin"))
-        sync_file = os.path.join(self.workspace, "sessions", "wechat_sync_buf.txt")
+        acct_hash = hashlib.sha256(b"wx-acct-roundtrip").hexdigest()
+        sync_file = os.path.join(self.workspace, "sessions",
+                                 f"wechat_sync_buf_{acct_hash}.txt")
         self.assertTrue(os.path.exists(sync_file))
         with open(sync_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "cursor-v2")
+        hist_file = os.path.join(self.workspace, "sessions",
+                                 f"wechat-test_{acct_hash}_wx-user-1.jsonl")
+        self.assertTrue(os.path.exists(hist_file))
+        self.assertEqual(len(read_jsonl(hist_file)), 2)
 
     def test_wechat_send_retries_on_failure(self):
         sent = []
@@ -1555,6 +1563,27 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
 
+    def test_tool_call_arguments_size_limit(self):
+        huge_args = json.dumps({"command": "x" * (300 * 1024)})
+        self.server.script([
+            tool_call_response("shell", huge_args, call_id="call_huge"),
+            text_response("after-huge"),
+        ])
+        cw = self.start_session(session="toolhuge")
+        cw.send("huge")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("error>", out)
+        self.assertIn("tool call arguments too large", out)
+        self.assertEqual(self.server.request_count(), 1)
+        session_file = os.path.join(self.workspace, "sessions", "toolhuge.jsonl")
+        self.assertEqual(read_jsonl(session_file), [])
+        cw.send("normal")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> after-huge", out)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
     def test_wechat_peer_reply_binding_and_history_isolation(self):
         wx_sent = []
         wx_cond = threading.Condition()
@@ -1945,6 +1974,126 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(broker_err, [])
         self.assertEqual(received, [("iot-claw/response", "reconnected-ok")])
 
+    def test_mqtt_cron_reply_targets_peer_topic(self):
+        def encode_rem_len(n):
+            out = bytearray()
+            while True:
+                b = n % 128
+                n //= 128
+                if n:
+                    b |= 0x80
+                out.append(b)
+                if not n:
+                    break
+            return bytes(out)
+
+        def read_packet(conn):
+            hdr = conn.recv(1)
+            if not hdr:
+                return None, b""
+            mult = 1
+            length = 0
+            while True:
+                b = conn.recv(1)
+                if not b:
+                    return hdr[0], b""
+                length += (b[0] & 0x7F) * mult
+                if not (b[0] & 0x80):
+                    break
+                mult *= 128
+            data = b""
+            while len(data) < length:
+                chunk = conn.recv(length - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            return hdr[0], data
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+        srv.settimeout(6)
+        self.addCleanup(srv.close)
+
+        received = []
+        got_reply = threading.Event()
+        broker_err = []
+
+        def broker_thread():
+            try:
+                conn, _ = srv.accept()
+                conn.settimeout(6)
+                with conn:
+                    read_packet(conn)
+                    conn.sendall(bytes([0x20, 0x03, 0x00, 0x00, 0x00]))
+                    hdr, payload = read_packet(conn)
+                    assert (hdr >> 4) == 8
+                    pid = payload[:2]
+                    conn.sendall(bytes([0x90, 0x04]) + pid + bytes([0x00, 0x00]))
+                    while True:
+                        hdr, payload = read_packet(conn)
+                        if hdr is None:
+                            break
+                        if (hdr >> 4) != 3:
+                            continue
+                        tlen = int.from_bytes(payload[:2], "big")
+                        topic = payload[2 : 2 + tlen].decode("utf-8")
+                        off = 2 + tlen
+                        prop_len = payload[off]
+                        off += 1 + prop_len
+                        msg = payload[off:].decode("utf-8")
+                        received.append((topic, msg))
+                        got_reply.set()
+                        break
+            except Exception as exc:
+                broker_err.append(exc)
+
+        t = threading.Thread(target=broker_thread, daemon=True)
+        t.start()
+
+        cron_dir = os.path.join(self.workspace, "cron")
+        os.makedirs(cron_dir, exist_ok=True)
+        with open(os.path.join(cron_dir, "jobs.json"), "w", encoding="utf-8") as f:
+            json.dump([{
+                "id": "job_1",
+                "name": "mqtt_cron",
+                "prompt": "cron mqtt prompt",
+                "channel": "mqtt",
+                "peer": "topic/cron-target",
+                "every_sec": 0,
+                "next_run": time.time() + 2.5,
+            }], f)
+
+        self.server.script([text_response("cron-mqtt-answer")])
+        cw = self.start_session(
+            overrides={
+                "mqtt": {
+                    "enabled": True,
+                    "url": f"mqtt://127.0.0.1:{port}",
+                    "req_topic": "iot-claw/request",
+                    "resp_topic": "iot-claw/response",
+                    "qos": 0,
+                    "keepalive": 60,
+                    "session": "mqtt-cron",
+                }
+            },
+            session="ignored",
+            tui_mode=False,
+        )
+        self.assertTrue(got_reply.wait(timeout=8))
+        t.join(timeout=2)
+        self.assertEqual(broker_err, [])
+        self.assertGreaterEqual(len(received), 1)
+        self.assertEqual(received[0][0], "topic/cron-target")
+        self.assertEqual(received[0][1], "cron-mqtt-answer")
+        reqs = self.server.get_requests()
+        self.assertGreaterEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["json"]["messages"][-1]["content"], "cron mqtt prompt")
+        code, _ = cw.terminate()
+        self.assertEqual(code, 0)
+
     def test_wechat_rejects_overlong_user_and_token(self):
         wx_sent = []
         wx_sent_event = threading.Event()
@@ -2213,6 +2362,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(saved["wechat"]["session"], "wx-keep")
         self.assertEqual(saved["wechat"]["token"], "wx-fresh-bot-token")
         self.assertEqual(saved["wechat"]["base_url"], "https://ilinkai.weixin.qq.com")
+        self.assertEqual(saved["wechat"]["account_id"], "bot-42")
 
     def test_llm_history_compaction_and_prefix_stability(self):
         # max_history_messages = 8:
@@ -2351,6 +2501,21 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn("OLD_PREFIX_SHOULD_BE_DROPPED", c3)
         mem_section = c3.split("# Memory\n\n", 1)[1]
         self.assertLessEqual(len(mem_section.encode("utf-8")), 2048)
+
+    def test_fifo_system_prompt_does_not_block(self):
+        fifo_path = os.path.join(self.workspace, "prompt.fifo")
+        os.mkfifo(fifo_path)
+        self.server.script([text_response("fifo-prompt-ok")])
+        cw = self.start_session(
+            overrides={"system_prompt_path": fifo_path},
+            session="fifoprompt",
+        )
+        cw.send("hello")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> fifo-prompt-ok", out)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
 
     def test_wechat_typing_indicator(self):
         lock = threading.Lock()
@@ -2857,6 +3022,7 @@ class IntegrationTests(unittest.TestCase):
         with open(cw._cfg_path, "r", encoding="utf-8") as f:
             saved = json.load(f)
         self.assertEqual(saved.get("api_key"), "config-key")
+        self.assertEqual(saved["model_list"][0]["api_key"], "config-key")
         self.assertNotIn("env-key", json.dumps(saved))
         st, _ = http_req("POST", "/api/hermit/command", {
             "action": "model_ping",
@@ -2892,6 +3058,25 @@ class IntegrationTests(unittest.TestCase):
         job = next(j for j in data if j.get("prompt") == "scoped cron")
         self.assertEqual(job.get("channel"), "tui")
         self.assertNotIn("peer", job)
+        cw.send("/exit")
+        code, _ = cw.wait_and_read()
+        self.assertEqual(code, 0)
+
+    def test_cron_malformed_json_preserves_tool_call_id(self):
+        self.server.script([
+            tool_call_response("cron", "{not-valid-json", call_id="call_bad"),
+            text_response("cron-err-handled"),
+        ])
+        cw = self.start_session(session="cronbad")
+        cw.send("schedule broken")
+        out = cw.read_prompt(timeout=5)
+        self.assertIn("assistant> cron-err-handled", out)
+        reqs = self.server.get_requests()
+        self.assertEqual(len(reqs), 2)
+        tool_msgs = [m for m in reqs[1]["json"]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertEqual(tool_msgs[0]["tool_call_id"], "call_bad")
+        self.assertIn("invalid tool arguments JSON", tool_msgs[0]["content"])
         cw.send("/exit")
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
@@ -3337,10 +3522,30 @@ class IntegrationTests(unittest.TestCase):
         })
         self.assertEqual(status, 200)
         self.assertEqual(resp["model"], "deepseek/deepseek-chat")
-        self.assertEqual(resp["api_key"], "sk-ne...7654")
+        self.assertEqual(resp["api_key"], "***7654")
         with open(cw._cfg_path, "r", encoding="utf-8") as f:
             saved_cfg = json.load(f)
         self.assertIn("model_list", saved_cfg)
+
+        # model_list returns all configured models with masked keys and active marker.
+        status, resp = http_req("POST", "/api/hermit/command", {
+            "action": "model_list",
+        })
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(resp["count"], 2)
+        self.assertEqual(len(resp["models"]), resp["count"])
+        self.assertEqual(sum(1 for m in resp["models"] if m.get("active")), 1)
+        listed = {m["model_name"]: m for m in resp["models"]}
+        self.assertIn("deepseek-chat", listed)
+        self.assertEqual(listed["deepseek-chat"]["api_key"], "***7654")
+        self.assertEqual(listed["deepseek-chat"]["provider"], "openai")
+        self.assertNotIn("sk-new-secret-987654", json.dumps(resp))
+        self.assertTrue(any(m["model_name"] == resp["active_model"] for m in resp["models"]))
+        status, _ = http_req("POST", "/api/hermit/command", {
+            "action": "model_list",
+            "payload": "bad",
+        })
+        self.assertEqual(status, 400)
 
         # Changing api_base without an explicit api_key must not reuse the stored credential.
         status, resp = http_req("POST", "/api/hermit/command", {
@@ -3423,11 +3628,12 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
     def test_gateway_weixin_qrcode_status_and_unbind(self):
+        import hashlib
         import urllib.error
         import urllib.request
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        state = {"poll_calls": 0, "getupdates_calls": 0}
+        state = {"poll_calls": 0, "getupdates_calls": 0, "fail_polls": False}
 
         class MockWeChatHandler(BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -3449,6 +3655,11 @@ class IntegrationTests(unittest.TestCase):
                     self.wfile.write(body)
                 elif self.path.startswith("/ilink/bot/getupdates"):
                     state["getupdates_calls"] += 1
+                    if state["fail_polls"]:
+                        self.send_response(401)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
                     body = json.dumps({"ret": 0, "msgs": [], "get_updates_buf": "cur1"}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -3492,6 +3703,13 @@ class IntegrationTests(unittest.TestCase):
         probe.bind(("127.0.0.1", 0))
         gw_port = probe.getsockname()[1]
         probe.close()
+
+        # A FIFO at the account-scoped sync-buffer path must not block WeChat startup.
+        acct_hash = hashlib.sha256(b"wxid_async_bot@im.bot").hexdigest()
+        sync_file = os.path.join(self.workspace, "sessions",
+                                 f"wechat_sync_buf_{acct_hash}.txt")
+        os.makedirs(os.path.join(self.workspace, "sessions"), exist_ok=True)
+        os.mkfifo(sync_file)
 
         cw = ClawSession(
             self.workspace,
@@ -3570,6 +3788,25 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(saved["wechat"]["enabled"])
         self.assertEqual(saved["wechat"]["token"], "wx-bot-tok-async-999")
         self.assertEqual(saved["wechat"]["account_id"], "wxid_async_bot@im.bot")
+        deadline = time.time() + 2.0
+        while time.time() < deadline and not os.path.isfile(sync_file):
+            time.sleep(0.05)
+        self.assertTrue(os.path.isfile(sync_file))
+        with open(sync_file, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "cur1")
+
+        # Sustained getupdates API failures must make /ready report WeChat unhealthy.
+        state["fail_polls"] = True
+        deadline = time.time() + 9.0
+        while time.time() < deadline:
+            st, rdy = http_req("GET", "/ready")
+            if st == 503:
+                break
+            time.sleep(0.1)
+        state["fail_polls"] = False
+        self.assertEqual(st, 503)
+        self.assertTrue(rdy["checks"]["model"])
+        self.assertFalse(rdy["checks"]["channels"].get("wechat"))
 
         # Unbind -> stops wechat channel, clears config, /ready returns 503
         st, resp = http_req("POST", "/api/hermit/command", {"action": "weixin_unbind"})
@@ -3591,6 +3828,235 @@ class IntegrationTests(unittest.TestCase):
 
         cw.proc.terminate()
         code, _ = cw.wait_and_read(timeout=5)
+        self.assertEqual(code, 0)
+
+    def test_gateway_weixin_qrcode_confirmed_requires_account_id(self):
+        import urllib.error
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        polled = threading.Event()
+        state = {"getupdates": 0}
+
+        class MockWeChatHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, obj):
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                if self.path.startswith("/ilink/bot/get_bot_qrcode"):
+                    self._send_json({
+                        "qrcode": "qr_tok_no_acct",
+                        "qrcode_img_content": "https://ilinkai.weixin.qq.com/qr/noacct",
+                    })
+                elif self.path.startswith("/ilink/bot/getupdates"):
+                    state["getupdates"] += 1
+                    self._send_json({"ret": 0, "msgs": [], "get_updates_buf": "cur"})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_GET(self):
+                if self.path.startswith("/ilink/bot/get_qrcode_status"):
+                    polled.set()
+                    # Confirmed response without ilink_bot_id/ilink_user_id must be rejected.
+                    self._send_json({"status": "confirmed", "bot_token": "tok-no-account"})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        wx_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockWeChatHandler)
+        wx_port = wx_srv.server_address[1]
+        threading.Thread(target=wx_srv.serve_forever, daemon=True).start()
+        self.addCleanup(wx_srv.server_close)
+        self.addCleanup(wx_srv.shutdown)
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        gw_port = probe.getsockname()[1]
+        probe.close()
+
+        cw = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="gw_noacct",
+            tui_mode=False,
+            overrides={
+                "gateway": {"enabled": True, "listen": f"127.0.0.1:{gw_port}"},
+                "wechat": {
+                    "enabled": False,
+                    "base_url": f"http://127.0.0.1:{wx_port}",
+                    "poll_timeout_sec": 2,
+                },
+            },
+        )
+        self.addCleanup(cw.close)
+        base = f"http://127.0.0.1:{gw_port}"
+
+        def http_req(method, path, body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(
+                base + path, data=data, headers={"Content-Type": "application/json"}, method=method
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                st, _ = http_req("GET", "/health")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        st, resp = http_req("POST", "/api/hermit/command", {"action": "weixin_qrcode"})
+        self.assertEqual(st, 200)
+        self.assertEqual(resp["qrcode"], "qr_tok_no_acct")
+        self.assertTrue(polled.wait(timeout=4.0))
+        time.sleep(0.2)
+
+        st, resp = http_req("POST", "/api/hermit/command", {"action": "weixin_status"})
+        self.assertEqual(st, 200)
+        self.assertEqual(resp, {"bound": False, "account_id": ""})
+        self.assertEqual(state["getupdates"], 0)
+        with open(cw._cfg_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertFalse(saved["wechat"]["enabled"])
+        self.assertEqual(saved["wechat"].get("token", ""), "")
+        st, resp = http_req("GET", "/health")
+        self.assertEqual(st, 200)
+        cw.proc.terminate()
+        code, _ = cw.wait_and_read(timeout=5)
+        self.assertEqual(code, 0)
+
+    def test_gateway_skill_version_retry_fifo_and_pem_fifo(self):
+        import base64
+        import hashlib
+        import hmac
+        import urllib.error
+        import urllib.request
+
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        gw_port = probe.getsockname()[1]
+        probe.close()
+
+        sign_key = "retry-signing-key-2026"
+        cw = ClawSession(
+            self.workspace,
+            self.server.api_base,
+            session="gwretry",
+            tui_mode=False,
+            overrides={
+                "gateway": {
+                    "enabled": True,
+                    "listen": f"127.0.0.1:{gw_port}",
+                    "skill_signing_key": sign_key,
+                }
+            },
+        )
+        self.addCleanup(cw.close)
+        base = f"http://127.0.0.1:{gw_port}"
+
+        def http_req(method, path, body=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            req = urllib.request.Request(
+                base + path, data=data, headers={"Content-Type": "application/json"}, method=method
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read().decode("utf-8"))
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            try:
+                st, _ = http_req("GET", "/health")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        def sign_update(kind, operation, target, version, content):
+            digest = hashlib.sha256(content).hexdigest()
+            payload = f"{kind}\n{operation}\n{target}\n{version}\n{digest}\n".encode("utf-8")
+            return hmac.new(sign_key.encode(), payload, hashlib.sha256).hexdigest()
+
+        skill_md = b"---\nname: retry_skill\ndescription: Retry test\n---\nBody\n"
+        content_b64 = base64.b64encode(skill_md).decode("ascii")
+        sig = sign_update("skill", "update", "retry_skill", "1.0.0", skill_md)
+        payload = {
+            "skill_id": "retry_skill",
+            "version": "1.0.0",
+            "operation": "update",
+            "content": content_b64,
+            "signature": sig,
+        }
+        skill_file = os.path.join(self.workspace, "skills", "retry_skill", "SKILL.md")
+        state_file = os.path.join(self.workspace, ".gateway_versions.json")
+
+        # FIFO version-state file must be rejected without blocking or mutating skills.
+        os.mkfifo(state_file)
+        st, resp = http_req("POST", "/api/hermit/command",
+                            {"action": "skill_update", "payload": payload})
+        self.assertEqual(st, 500)
+        self.assertIn("version state", resp.get("error", ""))
+        self.assertFalse(os.path.exists(skill_file))
+        os.unlink(state_file)
+
+        # Version record failure after the skill write must allow retrying the same version.
+        os.makedirs(os.path.dirname(skill_file), exist_ok=True)
+        os.chmod(self.workspace, 0o555)
+        try:
+            st, resp = http_req("POST", "/api/hermit/command",
+                                {"action": "skill_update", "payload": payload})
+        finally:
+            os.chmod(self.workspace, 0o755)
+        self.assertEqual(st, 500)
+        self.assertIn("persist gateway version state", resp.get("error", ""))
+        self.assertTrue(os.path.exists(skill_file))
+        self.assertFalse(os.path.exists(state_file))
+
+        st, resp = http_req("POST", "/api/hermit/command",
+                            {"action": "skill_update", "payload": payload})
+        self.assertEqual(st, 200)
+        self.assertEqual(resp["status"], "updated")
+        self.assertTrue(os.path.exists(state_file))
+        st, _ = http_req("POST", "/api/hermit/command",
+                         {"action": "skill_update", "payload": payload})
+        self.assertEqual(st, 409)
+
+        # FIFO TLS PEM path must be rejected without blocking the event loop.
+        pem_fifo = os.path.join(self.workspace, "cert.fifo")
+        os.mkfifo(pem_fifo)
+        st, resp = http_req("POST", "/api/hermit/command", {
+            "action": "mqtt_connect",
+            "payload": {
+                "broker": "tcp://127.0.0.1:1",
+                "agent_id": "DEV-FIFO",
+                "tls_ca": pem_fifo,
+            },
+        })
+        self.assertEqual(st, 400)
+        self.assertIn("PEM", resp.get("error", ""))
+        code, _ = cw.terminate()
         self.assertEqual(code, 0)
 
     def test_gateway_skill_prompt_and_security_updates(self):
@@ -3910,6 +4376,7 @@ class IntegrationTests(unittest.TestCase):
         subscribed = []
         responses = []
         status_msgs = []
+        cron_reply = [None]
         saw_disconnect_pkt = [False]
         disconnected = threading.Event()
         broker_err = []
@@ -3919,7 +4386,21 @@ class IntegrationTests(unittest.TestCase):
             text_response("pong-from-hermit"),
             text_response("assembled-ok"),
             text_response(large_reply),
+            text_response("cron-hermit-answer"),
         ])
+
+        cron_dir = os.path.join(self.workspace, "cron")
+        os.makedirs(cron_dir, exist_ok=True)
+        with open(os.path.join(cron_dir, "jobs.json"), "w", encoding="utf-8") as f:
+            json.dump([{
+                "id": "job_1",
+                "name": "hermit_cron",
+                "prompt": "hermit cron prompt",
+                "channel": "mqtt",
+                "peer": "cli-99",
+                "every_sec": 0,
+                "next_run": time.time() + 5.0,
+            }], f)
 
         def broker_thread():
             try:
@@ -3985,6 +4466,9 @@ class IntegrationTests(unittest.TestCase):
                     c1 = wait_publish()
                     responses.append(c0)
                     responses.append(c1)
+
+                    # 3b) Proactive cron reply must target the peer client's response topic.
+                    cron_reply[0] = wait_publish()
 
                     # 4) Control topic: status
                     conn.sendall(build_publish(
@@ -4124,6 +4608,16 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(responses[3][1]["type"], "chunk")
         self.assertEqual(responses[3][1]["chunk_index"], 1)
         self.assertEqual(responses[2][1]["text"] + responses[3][1]["text"], large_reply)
+
+        # Verify proactive cron reply routed by Hermit peer client ID.
+        self.assertIsNotNone(cron_reply[0])
+        self.assertEqual(cron_reply[0][0], "/hermit/diag/DEV-2026-0001/cli-99/response")
+        self.assertEqual(cron_reply[0][1], {"type": "message", "text": "cron-hermit-answer"})
+        cron_prompts = [
+            r["json"]["messages"][-1]["content"] for r in self.server.get_requests()
+            if r["json"].get("messages") and r["json"]["messages"][-1].get("content") == "hermit cron prompt"
+        ]
+        self.assertEqual(len(cron_prompts), 1)
 
         # Verify status_response on status topic
         self.assertEqual(status_msgs[0][0], "/hermit/diag/DEV-2026-0001/status")

@@ -1,13 +1,16 @@
 #include "extension/memory.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "utils/fs_util.h"
+#include "utils/json_size.h"
 
 #define MEMORY_MAX_FILE_BYTES (4 * 1024 * 1024)
 #define MEMORY_LOAD_TAIL_BYTES (8 * 1024 * 1024)
@@ -287,15 +290,26 @@ struct memory *memory_create(const char *sessions_dir, const char *session_key, 
         return NULL;
     }
 
-    FILE *f = fopen(mem->path, "rb");
-    if (!f) {
+    int fd = open(mem->path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
         if (errno == ENOENT) return mem;
         memory_destroy(mem);
         return NULL;
     }
     struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        memory_destroy(mem);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) {
+        close(fd);
+        memory_destroy(mem);
+        return NULL;
+    }
     int skip_partial = 0;
-    if (fstat(fileno(f), &st) == 0 && st.st_size > (off_t)MEMORY_LOAD_TAIL_BYTES) {
+    if (st.st_size > (off_t)MEMORY_LOAD_TAIL_BYTES) {
         off_t offset = st.st_size - (off_t)MEMORY_LOAD_TAIL_BYTES;
         if (fseek(f, offset - 1, SEEK_SET) != 0) {
             fclose(f);
@@ -439,13 +453,21 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
     if (!mem || !cJSON_IsArray(turn_messages)) return -1;
     int count = cJSON_GetArraySize(turn_messages);
     if (count <= 0) return -1;
+    size_t measured = 0;
     for (int i = 0; i < count; i++) {
         cJSON *item = cJSON_GetArrayItem(turn_messages, i);
         if (!valid_message(item)) return -1;
+        size_t sz = json_measure_bounded(item, MEMORY_MAX_HISTORY_BYTES, 0);
+        if (sz > MEMORY_MAX_HISTORY_BYTES || measured > MEMORY_MAX_HISTORY_BYTES - sz) {
+            return -1;
+        }
+        measured += sz;
+        if (measured >= MEMORY_MAX_HISTORY_BYTES) return -1;
+        measured++; /* newline separator */
     }
 
     size_t buflen = 0;
-    size_t bufcap = 256;
+    size_t bufcap = measured + 1;
     char *buf = (char *)malloc(bufcap);
     if (!buf) return -1;
     buf[0] = '\0';
@@ -464,15 +486,20 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
             return -1;
         }
         if (buflen + plen + 2 > bufcap) {
-            size_t newcap = (buflen + plen + 2) * 2;
-            char *nbuf = (char *)realloc(buf, newcap);
+            size_t need = buflen + plen + 2;
+            if (need > MEMORY_MAX_HISTORY_BYTES + 1) {
+                cJSON_free(printed);
+                free(buf);
+                return -1;
+            }
+            char *nbuf = (char *)realloc(buf, need);
             if (!nbuf) {
                 cJSON_free(printed);
                 free(buf);
                 return -1;
             }
             buf = nbuf;
-            bufcap = newcap;
+            bufcap = need;
         }
         memcpy(buf + buflen, printed, plen);
         buflen += plen;
@@ -771,11 +798,24 @@ int memory_emergency_drop(struct memory *mem) {
         /* Single oversized turn in history: clear all prior history so current turn can retry. */
         drop_idx = n;
     }
-    for (int i = 0; i < drop_idx; i++) {
-        cJSON_DeleteItemFromArray(mem->history, 0);
+    cJSON *next = cJSON_CreateArray();
+    if (!next) return 0;
+    for (int i = drop_idx; i < n; i++) {
+        cJSON *dup = cJSON_Duplicate(cJSON_GetArrayItem(mem->history, i), 1);
+        if (!dup) {
+            cJSON_Delete(next);
+            return 0;
+        }
+        cJSON_AddItemToArray(next, dup);
     }
+    cJSON *old_history = mem->history;
+    mem->history = next;
     if (memory_compact(mem) != 0) {
         fprintf(stderr, "memory: failed to persist emergency drop to %s\n", mem->path);
+        cJSON_Delete(mem->history);
+        mem->history = old_history;
+        return 0;
     }
+    cJSON_Delete(old_history);
     return 1;
 }

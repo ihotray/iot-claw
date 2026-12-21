@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "agent.h"
 #include "channel/channel.h"
@@ -64,6 +65,18 @@ struct claw_private {
 static void on_request_exit(void *ud) {
     struct claw_private *p = (struct claw_private *)ud;
     if (p) p->stop = 1;
+}
+
+static int wechat_session_name(const struct claw_config *cfg, char *out, size_t out_cap) {
+    const char *base = (cfg && cfg->wechat.session[0]) ? cfg->wechat.session : "wechat";
+    if (!cfg || !cfg->wechat.account_id[0]) {
+        int n = snprintf(out, out_cap, "%s", base);
+        return (n < 0 || (size_t)n >= out_cap) ? -1 : 0;
+    }
+    char hash[65];
+    if (fs_sha256_hex(cfg->wechat.account_id, hash, sizeof(hash)) != 0) return -1;
+    int n = snprintf(out, out_cap, "%s_%s", base, hash);
+    return (n < 0 || (size_t)n >= out_cap) ? -1 : 0;
 }
 
 static int claw_attach_channel(struct claw_private *p, struct channel *ch, const char *session_key) {
@@ -209,11 +222,14 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
     next_cfg->mqtt = p->cfg.mqtt;
     next_cfg->wechat = p->cfg.wechat;
     next_cfg->wecom = p->cfg.wecom;
-    next_cfg->shell = p->cfg.shell;
     next_cfg->gateway.enabled = p->cfg.gateway.enabled;
     snprintf(next_cfg->gateway.listen, sizeof(next_cfg->gateway.listen), "%s", p->cfg.gateway.listen);
     snprintf(next_cfg->workspace, sizeof(next_cfg->workspace), "%s", p->cfg.workspace);
     snprintf(next_cfg->sessions_dir, sizeof(next_cfg->sessions_dir), "%s", p->cfg.sessions_dir);
+    /* Shell execution parameters and enabled state can be refreshed in place; registration stays fixed. */
+    if (next_cfg->shell.cwd[0] == '\0') {
+        snprintf(next_cfg->shell.cwd, sizeof(next_cfg->shell.cwd), "%s", next_cfg->workspace);
+    }
     if (p->env_api_key[0] != '\0') {
         if (next_cfg->model_count > 0) {
             size_t active = config_active_model_index(next_cfg);
@@ -237,6 +253,12 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
         if (err && errlen > 0) snprintf(err, errlen, "failed to reload skills");
         return -1;
     }
+    if (tools_update_paths(p->tools, next_cfg, p->config_path) != 0) {
+        skills_destroy(new_skills);
+        free(next_cfg);
+        if (err && errlen > 0) snprintf(err, errlen, "failed to update protected paths");
+        return -1;
+    }
     if (provider_openai_update(p->provider, next_cfg) != 0) {
         skills_destroy(new_skills);
         free(next_cfg);
@@ -245,7 +267,7 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
     }
     p->cfg = *next_cfg;
     free(next_cfg);
-    tools_update_security(p->tools, &p->cfg.security);
+    tools_update_security(p->tools, &p->cfg.shell, &p->cfg.security);
     struct skills *old_skills = p->skills;
     p->skills = new_skills;
     agent_core_set_skills(p->agent_core, p->skills);
@@ -281,15 +303,16 @@ static void gw_on_prompt_changed(void *ud) {
 static void gw_on_security_changed(void *ud) {
     struct claw_private *p = (struct claw_private *)ud;
     if (!p || !p->tools) return;
-    tools_update_security(p->tools, &p->cfg.security);
+    tools_update_security(p->tools, NULL, &p->cfg.security);
     MG_INFO(("gateway: security policy updated"));
 }
 
 static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *res) {
     struct claw_private *p = (struct claw_private *)ud;
-    if (!p || !res || !res->token[0]) return -1;
+    if (!p || !res || !res->token[0] || !res->account_id[0]) return -1;
 
     struct wechat_config prev = p->cfg.wechat;
+    int account_changed = strcmp(p->cfg.wechat.account_id, res->account_id) != 0;
     p->cfg.wechat.enabled = 1;
     snprintf(p->cfg.wechat.token, sizeof(p->cfg.wechat.token), "%s", res->token);
     if (res->base_url[0]) {
@@ -298,6 +321,12 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
     snprintf(p->cfg.wechat.account_id, sizeof(p->cfg.wechat.account_id), "%s", res->account_id);
     if (p->cfg.wechat.session[0] == '\0') {
         snprintf(p->cfg.wechat.session, sizeof(p->cfg.wechat.session), "%s", "wechat");
+    }
+    char wx_session[256];
+    if (wechat_session_name(&p->cfg, wx_session, sizeof(wx_session)) != 0) {
+        p->cfg.wechat = prev;
+        MG_ERROR(("gateway: wechat session name too long"));
+        return -1;
     }
 
     claw_detach_channel(p, "wechat");
@@ -308,12 +337,16 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
         MG_ERROR(("gateway: failed to create wechat channel after QR login"));
         return -1;
     }
-    if (claw_attach_channel(p, ch, p->cfg.wechat.session) != 0) {
+    if (claw_attach_channel(p, ch, wx_session) != 0) {
         channel_destroy(ch);
         p->cfg.wechat = prev;
         p->cfg.wechat.enabled = 0;
         MG_ERROR(("gateway: failed to start wechat channel after QR login"));
         return -1;
+    }
+    if (account_changed && p->cron &&
+        cron_store_clear_channel(p->cron, "wechat") != 0) {
+        MG_ERROR(("gateway: failed to clear previous WeChat account cron jobs"));
     }
 
     char err[256];
@@ -331,7 +364,18 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
 static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
     struct claw_private *p = (struct claw_private *)ud;
     if (!p) return -1;
+    char old_account[sizeof(p->cfg.wechat.account_id)];
+    snprintf(old_account, sizeof(old_account), "%s", p->cfg.wechat.account_id);
     claw_detach_channel(p, "wechat");
+    if (p->cron && cron_store_clear_channel(p->cron, "wechat") != 0) {
+        MG_ERROR(("gateway: failed to clear WeChat cron jobs on unbind"));
+    }
+    const char *state_dir = p->cfg.sessions_dir[0] ? p->cfg.sessions_dir : p->cfg.workspace;
+    char sync_path[640];
+    if (state_dir[0] &&
+        wechat_sync_buf_path(state_dir, old_account, sync_path, sizeof(sync_path)) == 0) {
+        (void)unlink(sync_path);
+    }
     p->cfg.wechat.enabled = 0;
     p->cfg.wechat.token[0] = '\0';
     p->cfg.wechat.account_id[0] = '\0';
@@ -499,7 +543,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         fprintf(stderr, "iot-claw: error: cannot load skills\n");
         goto fail;
     }
-    p->tools = tools_load(&p->cfg);
+    p->tools = tools_load_ex(&p->cfg, p->config_path);
     if (!p->tools) {
         fprintf(stderr, "iot-claw: error: cannot load tools\n");
         goto fail;
@@ -552,14 +596,23 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         {"wechat", p->cfg.wechat.enabled, p->cfg.wechat.session, channel_create_wechat},
         {"wecom",  p->cfg.wecom.enabled,  p->cfg.wecom.session,  channel_create_wecom},
     };
+    char wx_session[256];
     for (size_t i = 0; i < sizeof(channel_specs) / sizeof(channel_specs[0]); i++) {
         if (!channel_specs[i].enabled) continue;
+        const char *attach_session = channel_specs[i].session;
+        if (strcmp(channel_specs[i].name, "wechat") == 0) {
+            if (wechat_session_name(&p->cfg, wx_session, sizeof(wx_session)) != 0) {
+                fprintf(stderr, "iot-claw: error: wechat session name too long\n");
+                goto fail;
+            }
+            attach_session = wx_session;
+        }
         struct channel *ch = channel_specs[i].create(&p->mgr, &p->cfg);
         if (!ch) {
             fprintf(stderr, "iot-claw: error: cannot create %s channel\n", channel_specs[i].name);
             goto fail;
         }
-        if (claw_attach_channel(p, ch, channel_specs[i].session) != 0) {
+        if (claw_attach_channel(p, ch, attach_session) != 0) {
             channel_destroy(ch);
             goto fail;
         }

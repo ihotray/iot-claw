@@ -587,6 +587,126 @@ static void test_fs_tools_configured_protection_and_fifo(void) {
     test_remove_tree(ws);
 }
 
+static void test_fs_tools_config_path_and_missing_root(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char cfg_path[700];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/config.json", ws);
+    test_write_file(cfg_path, "{\"api_key\":\"secret-in-workspace\"}");
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    cfg.shell.enabled = 0;
+    struct tool_registry *reg = tools_load_ex(&cfg, cfg_path);
+    TEST_ASSERT(reg != NULL);
+    int err = 0;
+    char *r = tools_execute_blocking(reg, "read_file", "{\"path\":\"config.json\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"config.json\",\"content\":\"{}\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    tools_destroy(reg);
+
+    /* Missing absolute config path with a single top-level component must not loop. */
+    struct tool_registry *reg2 = tools_load_ex(&cfg, "/iot-claw-missing-top-level/config.json");
+    TEST_ASSERT(reg2 != NULL);
+    tools_destroy(reg2);
+    test_remove_tree(ws);
+}
+
+static void test_tools_update_security_refreshes_shell(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char sub[700];
+    snprintf(sub, sizeof(sub), "%s/sub", ws);
+    TEST_ASSERT(fs_mkdir_p(sub) == 0);
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+
+    struct shell_config sh = cfg.shell;
+    TEST_ASSERT(strlen(sub) < sizeof(sh.cwd));
+    memcpy(sh.cwd, sub, strlen(sub) + 1);
+    sh.timeout_sec = 2;
+    sh.max_output_bytes = 256;
+    struct security_config sec = cfg.security;
+    snprintf(sec.commands_deny[0], sizeof(sec.commands_deny[0]), "%s", "printf");
+    sec.commands_deny_count = 1;
+    tools_update_security(reg, &sh, &sec);
+
+    int err = 0;
+    char *r = tools_execute_blocking(reg, "shell", "{\"command\":\"pwd\"}", &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    TEST_ASSERT(strstr(r, "/sub") != NULL);
+    free(r);
+    r = tools_execute_blocking(reg, "shell", "{\"command\":\"printf hi\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+
+    /* Runtime disable must hide the tool and reject direct execution. */
+    sh.enabled = 0;
+    tools_update_security(reg, &sh, &sec);
+    TEST_ASSERT(tools_has(reg, "shell") == 0);
+    cJSON *schema = tools_openai_schema(reg);
+    TEST_ASSERT(schema != NULL && find_function(schema, "shell") == NULL);
+    cJSON_Delete(schema);
+    char *list = tools_format_list(reg);
+    TEST_ASSERT(list != NULL && strstr(list, "- shell:") == NULL);
+    free(list);
+    r = tools_execute_blocking(reg, "shell", "{\"command\":\"pwd\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1 && strstr(r, "disabled") != NULL);
+    free(r);
+
+    /* Runtime re-enable restores schema and execution. */
+    sh.enabled = 1;
+    tools_update_security(reg, &sh, &sec);
+    TEST_ASSERT(tools_has(reg, "shell") == 1);
+    schema = tools_openai_schema(reg);
+    TEST_ASSERT(schema != NULL && find_function(schema, "shell") != NULL);
+    cJSON_Delete(schema);
+
+    tools_destroy(reg);
+    test_remove_tree(ws);
+}
+
+static void test_tools_update_paths_protects_new_prompt(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char prompts[700], prompt_file[800];
+    snprintf(prompts, sizeof(prompts), "%s/prompts", ws);
+    TEST_ASSERT(fs_mkdir_p(prompts) == 0);
+    snprintf(prompt_file, sizeof(prompt_file), "%s/custom.md", prompts);
+    test_write_file(prompt_file, "original prompt\n");
+
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    cfg.shell.enabled = 0;
+    struct tool_registry *reg = tools_load_ex(&cfg, "/no-config-here.json");
+    TEST_ASSERT(reg != NULL);
+    TEST_ASSERT(strlen(prompt_file) < sizeof(cfg.system_prompt_path));
+    memcpy(cfg.system_prompt_path, prompt_file, strlen(prompt_file) + 1);
+    tools_update_paths(reg, &cfg, "/no-config-here.json");
+
+    int err = 0;
+    char *r = tools_execute_blocking(reg, "read_file",
+        "{\"path\":\"prompts/custom.md\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"prompts/custom.md\",\"content\":\"hijack\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"prompts/other.md\",\"content\":\"ok\"}", &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    free(r);
+
+    tools_destroy(reg);
+    test_remove_tree(ws);
+}
+
 static void test_cron_store_and_tool(void) {
     char ws[512];
     test_make_tmpdir(ws, sizeof(ws));
@@ -683,28 +803,203 @@ static void test_cron_store_and_tool(void) {
     cJSON_Delete(resp);
     free(r);
 
+    r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"name\":\"rollback_remove\",\"prompt\":\"remove prompt\",\"at_sec\":3600,"
+        "\"channel\":\"wecom\",\"peer\":\"dave\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    resp = cJSON_Parse(r);
+    TEST_ASSERT(resp != NULL);
+    rid = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(resp, "id"));
+    TEST_ASSERT(rid != NULL && rid[0]);
+    char remove_id[64];
+    snprintf(remove_id, sizeof(remove_id), "%s", rid);
+    cJSON_Delete(resp);
+    free(r);
+
     char cron_dir[700];
     snprintf(cron_dir, sizeof(cron_dir), "%s/cron", ws);
     TEST_ASSERT(chmod(cron_dir, 0555) == 0);
     TEST_ASSERT(cron_store_mark_dispatched(store, rollback_id, time(NULL) + 5) == -1);
+    /* Dispatched one-shot must not remain due even though persistence failed. */
+    struct cron_due_job due_check;
+    size_t due_cursor = 0;
+    TEST_ASSERT(cron_store_peek_due(store, time(NULL) + 10, &due_cursor, &due_check) == 0);
     char *carol_list = cron_store_format_list(store, "wecom", "carol");
-    TEST_ASSERT(carol_list != NULL && strstr(carol_list, "rollback prompt") != NULL);
+    TEST_ASSERT(carol_list != NULL && strstr(carol_list, "rollback prompt") == NULL);
     free(carol_list);
     char remove_args[256];
     snprintf(remove_args, sizeof(remove_args),
-             "{\"action\":\"remove\",\"id\":\"%s\",\"channel\":\"wecom\",\"peer\":\"carol\"}",
-             rollback_id);
+             "{\"action\":\"remove\",\"id\":\"%s\",\"channel\":\"wecom\",\"peer\":\"dave\"}",
+             remove_id);
     r = tools_execute_blocking(reg, "cron", remove_args, &err);
     TEST_ASSERT(r != NULL && err == 1 && strstr(r, "failed to save") != NULL);
     free(r);
     TEST_ASSERT(chmod(cron_dir, 0755) == 0);
-    carol_list = cron_store_format_list(store, "wecom", "carol");
-    TEST_ASSERT(carol_list != NULL && strstr(carol_list, "rollback prompt") != NULL);
-    free(carol_list);
-    TEST_ASSERT(cron_store_mark_dispatched(store, rollback_id, time(NULL) + 5) == 0);
-    carol_list = cron_store_format_list(store, "wecom", "carol");
-    TEST_ASSERT(carol_list != NULL && strstr(carol_list, "rollback prompt") == NULL);
-    free(carol_list);
+    char *dave_list = cron_store_format_list(store, "wecom", "dave");
+    TEST_ASSERT(dave_list != NULL && strstr(dave_list, "remove prompt") != NULL);
+    free(dave_list);
+    /* Next due peek retries the dirty write, persisting the completed dispatch. */
+    due_cursor = 0;
+    TEST_ASSERT(cron_store_peek_due(store, time(NULL) + 10, &due_cursor, &due_check) == 0);
+    char jobs_path[800];
+    snprintf(jobs_path, sizeof(jobs_path), "%s/jobs.json", cron_dir);
+    FILE *jf = fopen(jobs_path, "rb");
+    TEST_ASSERT(jf != NULL);
+    char jbuf[4096];
+    size_t jn = fread(jbuf, 1, sizeof(jbuf) - 1, jf);
+    fclose(jf);
+    jbuf[jn] = '\0';
+    TEST_ASSERT(strstr(jbuf, "rollback prompt") == NULL);
+    TEST_ASSERT(strstr(jbuf, "remove prompt") != NULL);
+    r = tools_execute_blocking(reg, "cron", remove_args, &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    free(r);
+    dave_list = cron_store_format_list(store, "wecom", "dave");
+    TEST_ASSERT(dave_list != NULL && strstr(dave_list, "remove prompt") == NULL);
+    free(dave_list);
+
+    tools_destroy(reg);
+    cron_store_destroy(store);
+    test_remove_tree(ws);
+}
+
+static void test_cron_clear_channel_removes_all_peers(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    struct tool_registry *reg = tools_registry_create();
+    struct cron_store *store = cron_store_create(ws);
+    TEST_ASSERT(reg != NULL && store != NULL);
+    TEST_ASSERT(cron_register_tool(reg, store) == 0);
+    int err = 0;
+    char *r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"prompt\":\"wx-a\",\"at_sec\":60,\"channel\":\"wechat\",\"peer\":\"a\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    free(r);
+    r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"prompt\":\"wx-b\",\"at_sec\":60,\"channel\":\"wechat\",\"peer\":\"b\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    free(r);
+    r = tools_execute_blocking(reg, "cron",
+        "{\"action\":\"add\",\"prompt\":\"tui-c\",\"at_sec\":60,\"channel\":\"tui\"}",
+        &err);
+    TEST_ASSERT(r != NULL && err == 0);
+    free(r);
+    TEST_ASSERT(cron_store_clear_channel(store, "wechat") == 0);
+    char *wx = cron_store_format_list(store, NULL, NULL);
+    TEST_ASSERT(wx != NULL && strstr(wx, "wx-a") == NULL && strstr(wx, "wx-b") == NULL);
+    TEST_ASSERT(strstr(wx, "tui-c") != NULL);
+    free(wx);
+    tools_destroy(reg);
+    cron_store_destroy(store);
+    test_remove_tree(ws);
+}
+
+static void test_cron_loader_fifo_oversized_and_long_list(void) {
+    char ws[512];
+    test_make_tmpdir(ws, sizeof(ws));
+    char cron_dir[700], jobs_path[800];
+    snprintf(cron_dir, sizeof(cron_dir), "%s/cron", ws);
+    TEST_ASSERT(fs_mkdir_p(cron_dir) == 0);
+    snprintf(jobs_path, sizeof(jobs_path), "%s/jobs.json", cron_dir);
+
+    /* FIFO jobs.json must be rejected without blocking loader. */
+    TEST_ASSERT(mkfifo(jobs_path, 0644) == 0);
+    struct cron_store *store = cron_store_create(ws);
+    TEST_ASSERT(store != NULL);
+    char *fmt = cron_store_format_list(store, NULL, NULL);
+    TEST_ASSERT(fmt != NULL && strcmp(fmt, "Cron jobs (0): none") == 0);
+    free(fmt);
+    cron_store_destroy(store);
+    TEST_ASSERT(unlink(jobs_path) == 0);
+
+    /* Oversized JSON entry is skipped; many max-size entries list without truncation. */
+    cJSON *arr = cJSON_CreateArray();
+    TEST_ASSERT(arr != NULL);
+    cJSON *bad = cJSON_CreateObject();
+    cJSON_AddStringToObject(bad, "id", "bad_big");
+    char oversized_prompt[1100];
+    memset(oversized_prompt, 'z', 1050);
+    oversized_prompt[1050] = '\0';
+    cJSON_AddStringToObject(bad, "prompt", oversized_prompt);
+    cJSON_AddNumberToObject(bad, "next_run", (double)(time(NULL) + 100));
+    cJSON_AddItemToArray(arr, bad);
+    for (int i = 0; i < 12; i++) {
+        cJSON *job = cJSON_CreateObject();
+        char id[32];
+        snprintf(id, sizeof(id), "job_%02d", i);
+        char name[64];
+        memset(name, 'n', sizeof(name) - 1);
+        name[sizeof(name) - 1] = '\0';
+        char prompt[1024];
+        int prefix = snprintf(prompt, sizeof(prompt), "job-%02d-", i);
+        memset(prompt + prefix, 'q', 1000 - (size_t)prefix);
+        prompt[1000] = '\0';
+        cJSON_AddStringToObject(job, "id", id);
+        cJSON_AddStringToObject(job, "name", name);
+        cJSON_AddStringToObject(job, "prompt", prompt);
+        cJSON_AddStringToObject(job, "channel", "tui");
+        cJSON_AddNumberToObject(job, "next_run", (double)(time(NULL) + 100));
+        cJSON_AddItemToArray(arr, job);
+    }
+    char *json = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    TEST_ASSERT(json != NULL);
+    test_write_file(jobs_path, json);
+    cJSON_free(json);
+
+    store = cron_store_create(ws);
+    TEST_ASSERT(store != NULL);
+    fmt = cron_store_format_list(store, "tui", NULL);
+    TEST_ASSERT(fmt != NULL);
+    TEST_ASSERT(strstr(fmt, "Cron jobs (12):") != NULL);
+    TEST_ASSERT(strstr(fmt, "bad_big") == NULL);
+    TEST_ASSERT(strstr(fmt, "job-00-") != NULL);
+    TEST_ASSERT(strstr(fmt, "job-11-") != NULL);
+    int lines = 0;
+    for (const char *p = fmt; *p; p++) {
+        if (*p == '\n') lines++;
+    }
+    TEST_ASSERT(lines == 12);
+    free(fmt);
+
+    struct tool_registry *reg = tools_registry_create();
+    TEST_ASSERT(reg != NULL && cron_register_tool(reg, store) == 0);
+    char args[4096];
+    char big[2048];
+    int is_err = 0;
+    memset(big, 'x', 1024);
+    big[1024] = '\0';
+    snprintf(args, sizeof(args), "{\"action\":\"add\",\"prompt\":\"%s\",\"at_sec\":10}", big);
+    char *r = tools_execute_blocking(reg, "cron", args, &is_err);
+    TEST_ASSERT(r != NULL && is_err == 1 && strstr(r, "too long") != NULL);
+    free(r);
+
+    memset(big, 'x', 64);
+    big[64] = '\0';
+    snprintf(args, sizeof(args),
+             "{\"action\":\"add\",\"name\":\"%s\",\"prompt\":\"p\",\"at_sec\":10}", big);
+    r = tools_execute_blocking(reg, "cron", args, &is_err);
+    TEST_ASSERT(r != NULL && is_err == 1 && strstr(r, "too long") != NULL);
+    free(r);
+
+    memset(big, 'x', 32);
+    big[32] = '\0';
+    snprintf(args, sizeof(args),
+             "{\"action\":\"add\",\"prompt\":\"p\",\"channel\":\"%s\",\"at_sec\":10}", big);
+    r = tools_execute_blocking(reg, "cron", args, &is_err);
+    TEST_ASSERT(r != NULL && is_err == 1 && strstr(r, "too long") != NULL);
+    free(r);
+
+    memset(big, 'x', 128);
+    big[128] = '\0';
+    snprintf(args, sizeof(args),
+             "{\"action\":\"add\",\"prompt\":\"p\",\"peer\":\"%s\",\"at_sec\":10}", big);
+    r = tools_execute_blocking(reg, "cron", args, &is_err);
+    TEST_ASSERT(r != NULL && is_err == 1 && strstr(r, "too long") != NULL);
+    free(r);
 
     tools_destroy(reg);
     cron_store_destroy(store);
@@ -728,7 +1023,12 @@ int main(void) {
 #endif
     test_fs_tools_and_sandbox();
     test_fs_tools_configured_protection_and_fifo();
+    test_fs_tools_config_path_and_missing_root();
+    test_tools_update_security_refreshes_shell();
+    test_tools_update_paths_protects_new_prompt();
     test_cron_store_and_tool();
+    test_cron_clear_channel_removes_all_peers();
+    test_cron_loader_fifo_oversized_and_long_list();
     printf("test_tools: OK\n");
     return 0;
 }
