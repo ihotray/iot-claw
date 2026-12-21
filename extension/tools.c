@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -297,6 +298,22 @@ static int path_within_root(const char *root, const char *cand) {
     return cand[rlen] == '\0' || cand[rlen] == '/';
 }
 
+static int path_is_internal_protected(const char *ws_real, const char *cand) {
+    size_t rlen = strlen(ws_real);
+    if (strncmp(cand, ws_real, rlen) != 0) return 1;
+    const char *sub = cand + rlen;
+    while (*sub == '/') sub++;
+    if (!sub[0]) return 1;
+    /* Protect internal runtime/security directories and system prompt from LLM file tools. */
+    if (strcmp(sub, "sessions") == 0 || strncmp(sub, "sessions/", 9) == 0 ||
+        strcmp(sub, "cron") == 0 || strncmp(sub, "cron/", 5) == 0 ||
+        strcmp(sub, "tools") == 0 || strncmp(sub, "tools/", 6) == 0 ||
+        strcmp(sub, "system_prompt.txt") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
 static _Atomic unsigned long s_write_tmp_seq = 0;
 
 static int resolve_workspace_path(const char *workspace, const char *rel, int for_write,
@@ -318,6 +335,7 @@ static int resolve_workspace_path(const char *workspace, const char *rel, int fo
         char target_real[PATH_MAX];
         if (!realpath(joined, target_real)) return -1;
         if (!path_within_root(ws_real, target_real)) return -1;
+        if (path_is_internal_protected(ws_real, target_real)) return -1;
         if (strlen(target_real) >= out_cap) return -1;
         snprintf(out, out_cap, "%s", target_real);
         return 0;
@@ -351,6 +369,8 @@ static int resolve_workspace_path(const char *workspace, const char *rel, int fo
         *pslash = '\0';
     }
 
+    if (path_is_internal_protected(ws_real, joined)) return -1;
+
     if (fs_mkdir_p(parent) != 0) return -1;
     char parent_real[PATH_MAX];
     if (!realpath(parent, parent_real)) return -1;
@@ -358,6 +378,7 @@ static int resolve_workspace_path(const char *workspace, const char *rel, int fo
 
     n = snprintf(out, out_cap, "%s/%s", parent_real, base);
     if (n <= 0 || (size_t)n >= out_cap) return -1;
+    if (path_is_internal_protected(ws_real, out)) return -1;
 
     struct stat lst;
     if (lstat(out, &lst) == 0 && (S_ISLNK(lst.st_mode) || S_ISDIR(lst.st_mode))) {
@@ -401,14 +422,22 @@ static char *execute_read_file_tool(void *ctx, const char *args_json, int *is_er
         set_error_flag(is_error, 1);
         return tools_make_error_json("path not found or outside workspace");
     }
+    int fd = open(resolved, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("cannot open file");
+    }
     struct stat st;
-    if (stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
         cJSON_Delete(args);
         set_error_flag(is_error, 1);
         return tools_make_error_json("path is not a regular file");
     }
-    FILE *f = fopen(resolved, "rb");
+    FILE *f = fdopen(fd, "rb");
     if (!f) {
+        close(fd);
         cJSON_Delete(args);
         set_error_flag(is_error, 1);
         return tools_make_error_json("cannot open file");
@@ -501,8 +530,10 @@ static char *execute_write_file_tool(void *ctx, const char *args_json, int *is_e
     int do_append = cJSON_IsBool(append_j) && cJSON_IsTrue(append_j);
     int wrc = 0;
     if (do_append) {
-        FILE *f = fopen(resolved, "ab");
+        int fd = open(resolved, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0644);
+        FILE *f = (fd >= 0) ? fdopen(fd, "ab") : NULL;
         if (!f) {
+            if (fd >= 0) close(fd);
             wrc = -1;
         } else {
             if (clen > 0 && fwrite(content_j->valuestring, 1, clen, f) != clen) wrc = -1;
@@ -512,8 +543,10 @@ static char *execute_write_file_tool(void *ctx, const char *args_json, int *is_e
         char tmp[PATH_MAX + 48];
         unsigned long seq = atomic_fetch_add_explicit(&s_write_tmp_seq, 1, memory_order_relaxed) + 1;
         snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%lu", resolved, (long)getpid(), seq);
-        FILE *f = fopen(tmp, "wb");
+        int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        FILE *f = (fd >= 0) ? fdopen(fd, "wb") : NULL;
         if (!f) {
+            if (fd >= 0) close(fd);
             wrc = -1;
         } else {
             if (clen > 0 && fwrite(content_j->valuestring, 1, clen, f) != clen) wrc = -1;

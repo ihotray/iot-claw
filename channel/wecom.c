@@ -369,7 +369,12 @@ static void handle_ws_frame(struct wecom_channel *w, struct mg_connection *c,
     const cJSON *rid_j = cJSON_IsObject(hdrs) ? cJSON_GetObjectItemCaseSensitive(hdrs, "req_id") : NULL;
     const char *req_id = (cJSON_IsString(rid_j) && rid_j->valuestring) ? rid_j->valuestring : "";
     const cJSON *ec_j = cJSON_GetObjectItemCaseSensitive(root, "errcode");
-    int errcode = cJSON_IsNumber(ec_j) ? (int)cJSON_GetNumberValue(ec_j) : 0;
+    int errcode = 0;
+    if (cJSON_IsNumber(ec_j)) {
+        double ev = cJSON_GetNumberValue(ec_j);
+        if (ev >= (double)INT_MIN && ev <= (double)INT_MAX) errcode = (int)ev;
+        else errcode = -1;
+    }
 
     if (cmd[0] == '\0' && req_id[0] != '\0') {
         /* Command ACK */
@@ -577,6 +582,11 @@ static void wecom_stop(struct channel *ch) {
     }
     w->connected = 0;
     w->subscribed = 0;
+    w->connect_started = 0;
+    w->subscribe_sent_at = 0;
+    w->ping_sent_at = 0;
+    w->subscribe_req_id[0] = '\0';
+    w->ping_req_id[0] = '\0';
     w->started = 0;
 }
 

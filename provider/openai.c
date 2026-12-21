@@ -41,6 +41,8 @@ struct provider_call {
     char *req_body;
     size_t req_body_len;
     char *req_headers;
+    char *chat_url;
+    char *api_key;
     int retries;
     int cancelled;
     provider_delta_fn on_delta;
@@ -106,6 +108,8 @@ static void provider_call_free(struct provider_call *pc) {
     }
     free(pc->req_body);
     free(pc->req_headers);
+    free(pc->chat_url);
+    free(pc->api_key);
     free(pc->line_buf);
     free(pc->content_buf);
     for (size_t i = 0; i < pc->tool_call_cap; i++) {
@@ -414,7 +418,7 @@ static int start_call_http(struct provider_call *pc) {
     struct http_request hreq;
     memset(&hreq, 0, sizeof(hreq));
     hreq.method = "POST";
-    hreq.url = p->chat_url;
+    hreq.url = pc->chat_url ? pc->chat_url : p->chat_url;
     hreq.headers = pc->req_headers;
     hreq.body = pc->req_body;
     hreq.body_len = pc->req_body_len;
@@ -422,7 +426,7 @@ static int start_call_http(struct provider_call *pc) {
     hreq.max_response_bytes = OPENAI_MAX_RESPONSE_BYTES;
     hreq.on_chunk = pc->on_delta ? on_http_chunk : NULL;
     MG_DEBUG(("openai: POST %s model=%s stream=%d body_bytes=%zu attempt=%d",
-              p->chat_url, p->model, pc->on_delta ? 1 : 0, hreq.body_len, pc->retries + 1));
+              hreq.url, p->model, pc->on_delta ? 1 : 0, hreq.body_len, pc->retries + 1));
 
     struct mg_connection *conn = NULL;
     int rc = http_request_async_conn(p->mgr, &hreq, on_http_done, pc, &conn);
@@ -467,10 +471,11 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
     }
     struct provider_result res;
     memset(&res, 0, sizeof(res));
+    const char *redact_key = pc->api_key ? pc->api_key : p->api_key;
     if (!resp) {
         res.error = strdup("http request failed");
     } else if (resp->error) {
-        res.error = secret_redact_dup(p->api_key, resp->error);
+        res.error = secret_redact_dup(redact_key, resp->error);
     } else if (resp->streamed) {
         res = build_stream_result(pc);
     } else if (resp->truncated) {
@@ -478,7 +483,7 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
     } else {
         res = openai_parse_response(resp->status, resp->body, resp->body_len);
         if (res.error) {
-            char *redacted = secret_redact_dup(p->api_key, res.error);
+            char *redacted = secret_redact_dup(redact_key, res.error);
             free(res.error);
             res.error = redacted;
         }
@@ -511,9 +516,13 @@ static int openai_send_request(struct openai_provider *p, const cJSON *messages,
     size_t hlen = 160 + strlen(p->api_key ? p->api_key : "");
     char *headers = (char *)malloc(hlen);
     struct provider_call *pc = (struct provider_call *)calloc(1, sizeof(*pc));
-    if (!headers || !pc) {
+    char *url_copy = strdup(p->chat_url ? p->chat_url : "");
+    char *key_copy = strdup(p->api_key ? p->api_key : "");
+    if (!headers || !pc || !url_copy || !key_copy) {
         free(body);
         free(headers);
+        free(url_copy);
+        free(key_copy);
         provider_call_free(pc);
         return deliver_error(done, userdata, "out of memory");
     }
@@ -522,11 +531,13 @@ static int openai_send_request(struct openai_provider *p, const cJSON *messages,
              "%s"
              "Authorization: Bearer %s\r\n",
              on_delta ? "Accept: text/event-stream\r\n" : "",
-             p->api_key ? p->api_key : "");
+             key_copy);
     pc->p = p;
     pc->req_body = body;
     pc->req_body_len = strlen(body);
     pc->req_headers = headers;
+    pc->chat_url = url_copy;
+    pc->api_key = key_copy;
     pc->on_delta = on_delta;
     pc->done = done;
     pc->userdata = userdata;

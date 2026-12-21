@@ -239,8 +239,17 @@ static void drain_stream(struct mg_connection *c, struct http_ctx *ctx) {
     if (ctx->is_chunked) {
         drain_chunked_stream(c, ctx);
     } else if (c->recv.len > 0) {
-        (void)emit_stream_bytes(c, ctx, (const char *)c->recv.buf, c->recv.len);
-        mg_iobuf_del(&c->recv, 0, c->recv.len);
+        size_t take = c->recv.len;
+        if (ctx->stream_has_length) {
+            size_t rem = (ctx->stream_expected_len > ctx->stream_bytes)
+                             ? (ctx->stream_expected_len - ctx->stream_bytes)
+                             : 0;
+            if (take > rem) take = rem;
+        }
+        if (take > 0) {
+            (void)emit_stream_bytes(c, ctx, (const char *)c->recv.buf, take);
+            mg_iobuf_del(&c->recv, 0, take);
+        }
     }
 }
 

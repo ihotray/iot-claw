@@ -14,6 +14,7 @@
 #define MQTT_HERMIT_CHUNK_SIZE 65536U
 #define MQTT_HERMIT_MAX_CHUNKS 1024
 #define MQTT_HERMIT_MAX_MSG_BYTES (16U * 1024U * 1024U)
+#define MQTT_HERMIT_MAX_TOTAL_REASM_BYTES (16U * 1024U * 1024U)
 #define MQTT_HERMIT_REASM_TIMEOUT_MS 300000ULL
 #define MQTT_HERMIT_MAX_REASM_SLOTS 8
 
@@ -340,6 +341,8 @@ static void mqtt_dispatch_text(struct mqtt_channel *m, const char *peer, const c
         m->ch.cb.on_message(&m->ch, text, m->ch.cb.ud);
     }
     channel_clear_inbound(&m->ch);
+    m->inbound_reply_topic[0] = '\0';
+    m->inbound_session_id[0] = '\0';
 }
 
 static void mqtt_handle_hermit_chunk(struct mqtt_channel *m, const cJSON *root,
@@ -354,10 +357,15 @@ static void mqtt_handle_hermit_chunk(struct mqtt_channel *m, const cJSON *root,
         !cJSON_IsNumber(total_j) || !cJSON_IsNumber(idx_j)) {
         return;
     }
-    int total = (int)total_j->valuedouble;
-    int idx = (int)idx_j->valuedouble;
-    if ((double)total != total_j->valuedouble || (double)idx != idx_j->valuedouble) return;
-    if (total <= 0 || total > MQTT_HERMIT_MAX_CHUNKS || idx < 0 || idx >= total) return;
+    double tv = total_j->valuedouble;
+    double iv = idx_j->valuedouble;
+    if (!(tv >= 1.0 && tv <= (double)MQTT_HERMIT_MAX_CHUNKS) ||
+        !(iv >= 0.0 && iv < tv)) {
+        return;
+    }
+    int total = (int)tv;
+    int idx = (int)iv;
+    if ((double)total != tv || (double)idx != iv) return;
 
     uint64_t now = mg_millis();
     reasm_sweep_expired(m, now);
@@ -409,9 +417,14 @@ static void mqtt_handle_hermit_chunk(struct mqtt_channel *m, const cJSON *root,
         /* Duplicate chunk index: ignore cleanly without double-counting. */
         return;
     }
+    size_t all_bytes = 0;
+    for (int i = 0; i < MQTT_HERMIT_MAX_REASM_SLOTS; i++) {
+        if (m->reasm[i].in_use) all_bytes += m->reasm[i].total_bytes;
+    }
     if (clen > MQTT_HERMIT_MAX_MSG_BYTES ||
-        slot->total_bytes + clen > MQTT_HERMIT_MAX_MSG_BYTES) {
-        MG_ERROR(("mqtt: reassembled message exceeds 16MB for session %s, dropping", sid));
+        slot->total_bytes + clen > MQTT_HERMIT_MAX_MSG_BYTES ||
+        all_bytes + clen > MQTT_HERMIT_MAX_TOTAL_REASM_BYTES) {
+        MG_ERROR(("mqtt: reassembled message exceeds 16MB limit for session %s, dropping", sid));
         reasm_slot_free(slot);
         return;
     }
@@ -607,6 +620,7 @@ static void timer_mqtt_fn(void *arg) {
             MG_INFO(("mqtt: session timeout (%ds) reached, disconnecting", m->timeout_sec));
             m->manual_disconnect = 1;
             m->connected = 0;
+            reasm_free_all(m);
             if (m->conn) {
                 struct mg_mqtt_opts dopts;
                 memset(&dopts, 0, sizeof(dopts));
@@ -818,12 +832,13 @@ static int mqtt_send(struct channel *ch, const char *text, int is_error) {
 static void mqtt_bind_turn(struct channel *ch) {
     struct mqtt_channel *m = (struct mqtt_channel *)ch->ctx;
     if (!m) return;
-    if (m->inbound_reply_topic[0]) {
+    if (ch->in_inbound && m->inbound_reply_topic[0]) {
         snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", m->inbound_reply_topic);
+        snprintf(m->task_session_id, sizeof(m->task_session_id), "%s", m->inbound_session_id);
     } else {
         snprintf(m->task_reply_topic, sizeof(m->task_reply_topic), "%s", m->cfg.resp_topic);
+        m->task_session_id[0] = '\0';
     }
-    snprintf(m->task_session_id, sizeof(m->task_session_id), "%s", m->inbound_session_id);
 }
 
 static int mqtt_is_running(const struct channel *ch) {

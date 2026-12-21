@@ -316,7 +316,12 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
         return;
     }
 
-    struct claw_config backup = *cfg;
+    struct claw_config *backup = (struct claw_config *)malloc(sizeof(*backup));
+    if (!backup) {
+        reply_error(c, 500, "out of memory");
+        return;
+    }
+    *backup = *cfg;
     if (cfg->model_count == 0) config_sync_active_model(cfg);
 
     struct model_config *target = NULL;
@@ -326,7 +331,8 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
         target = find_model_entry(cfg, model_name);
         if (!target) {
             if (cfg->model_count >= CLAW_MAX_MODELS) {
-                *cfg = backup;
+                *cfg = *backup;
+                free(backup);
                 reply_error(c, 400, "model_list is full");
                 return;
             }
@@ -350,14 +356,16 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
 
     if (gw->hooks.on_model_updated &&
         gw->hooks.on_model_updated(gw->hooks.ud, err, sizeof(err)) != 0) {
-        *cfg = backup;
+        *cfg = *backup;
+        free(backup);
         reply_error(c, 500, err[0] ? err : "failed to apply model config");
         return;
     }
     if (gw->hooks.config_path && gw->hooks.config_path[0]) {
         if (config_save_models(gw->hooks.config_path, cfg, err, sizeof(err)) != 0) {
             char ignore_err[64];
-            *cfg = backup;
+            *cfg = *backup;
+            free(backup);
             if (gw->hooks.on_model_updated) {
                 (void)gw->hooks.on_model_updated(gw->hooks.ud, ignore_err, sizeof(ignore_err));
             }
@@ -365,6 +373,7 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
             return;
         }
     }
+    free(backup);
 
     cJSON *res = cJSON_CreateObject();
     if (!res) {
@@ -658,12 +667,12 @@ static void on_wx_qr_ready(void *ud, int ok, const char *qrcode,
 
 static void on_wx_qr_confirmed(void *ud, const struct wechat_login_result *res) {
     struct gateway *gw = (struct gateway *)ud;
-    if (!gw || !res) return;
+    if (!gw) return;
     if (gw->wx_qr) {
         wechat_qr_async_cancel(gw->wx_qr);
         gw->wx_qr = NULL;
     }
-    if (gw->hooks.on_wechat_confirmed) {
+    if (res && gw->hooks.on_wechat_confirmed) {
         (void)gw->hooks.on_wechat_confirmed(gw->hooks.ud, res);
     }
 }

@@ -275,7 +275,7 @@ struct skills *skills_load(const char *workspace) {
         struct skill item = {0};
         parse_frontmatter(content, de->d_name, &item.name, &item.description, &item.body);
         free(content);
-        if (!item.name || !item.name[0] || !item.body) {
+        if (!item.name || !item.name[0] || !item.description || !item.body) {
             free(item.name);
             free(item.description);
             free(item.body);
@@ -354,14 +354,18 @@ char *skills_build_prompt(const struct skills *skills) {
     if (sb.len > SKILLS_PROMPT_MAX) {
         size_t marker_len = strlen(SKILLS_TRUNC_MARKER);
         size_t keep = SKILLS_PROMPT_MAX - marker_len;
-        char *out = (char *)malloc(SKILLS_PROMPT_MAX + 1);
+        if (keep > 0 && (((unsigned char)sb.data[keep]) & 0xC0) == 0x80) {
+            while (keep > 0 && (((unsigned char)sb.data[keep - 1]) & 0xC0) == 0x80) keep--;
+            if (keep > 0) keep--;
+        }
+        char *out = (char *)malloc(keep + marker_len + 1);
         if (!out) {
             sb_free(&sb);
             return NULL;
         }
         memcpy(out, sb.data, keep);
         memcpy(out + keep, SKILLS_TRUNC_MARKER, marker_len);
-        out[SKILLS_PROMPT_MAX] = '\0';
+        out[keep + marker_len] = '\0';
         sb_free(&sb);
         return out;
     }

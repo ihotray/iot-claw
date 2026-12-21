@@ -175,56 +175,65 @@ static int gw_on_model_updated(void *ud, char *err, size_t errlen) {
 static int gw_on_reload(void *ud, char *err, size_t errlen) {
     struct claw_private *p = (struct claw_private *)ud;
     if (!p) return -1;
-    struct claw_config next_cfg;
-    config_defaults(&next_cfg);
-    if (config_load_file(&next_cfg, p->config_path, err, errlen) != 0) {
+    struct claw_config *next_cfg = (struct claw_config *)calloc(1, sizeof(*next_cfg));
+    if (!next_cfg) {
+        if (err && errlen > 0) snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    config_defaults(next_cfg);
+    if (config_load_file(next_cfg, p->config_path, err, errlen) != 0) {
+        free(next_cfg);
         return -1;
     }
     /* Keep runtime-immutable fields in sync with live listener, channels, and tool contexts. */
-    next_cfg.tui = p->cfg.tui;
-    next_cfg.mqtt = p->cfg.mqtt;
-    next_cfg.wechat = p->cfg.wechat;
-    next_cfg.wecom = p->cfg.wecom;
-    next_cfg.shell = p->cfg.shell;
-    next_cfg.gateway.enabled = p->cfg.gateway.enabled;
-    snprintf(next_cfg.gateway.listen, sizeof(next_cfg.gateway.listen), "%s", p->cfg.gateway.listen);
-    snprintf(next_cfg.workspace, sizeof(next_cfg.workspace), "%s", p->cfg.workspace);
-    snprintf(next_cfg.sessions_dir, sizeof(next_cfg.sessions_dir), "%s", p->cfg.sessions_dir);
-    if (next_cfg.api_key[0] == '\0' && p->env_api_key[0] != '\0') {
-        snprintf(next_cfg.api_key, sizeof(next_cfg.api_key), "%s", p->env_api_key);
+    next_cfg->tui = p->cfg.tui;
+    next_cfg->mqtt = p->cfg.mqtt;
+    next_cfg->wechat = p->cfg.wechat;
+    next_cfg->wecom = p->cfg.wecom;
+    next_cfg->shell = p->cfg.shell;
+    next_cfg->gateway.enabled = p->cfg.gateway.enabled;
+    snprintf(next_cfg->gateway.listen, sizeof(next_cfg->gateway.listen), "%s", p->cfg.gateway.listen);
+    snprintf(next_cfg->workspace, sizeof(next_cfg->workspace), "%s", p->cfg.workspace);
+    snprintf(next_cfg->sessions_dir, sizeof(next_cfg->sessions_dir), "%s", p->cfg.sessions_dir);
+    if (next_cfg->api_key[0] == '\0' && p->env_api_key[0] != '\0') {
+        snprintf(next_cfg->api_key, sizeof(next_cfg->api_key), "%s", p->env_api_key);
         int filled = 0;
-        for (size_t i = 0; i < next_cfg.model_count; i++) {
-            if (next_cfg.models[i].enabled && next_cfg.models[i].api_key[0] == '\0') {
-                snprintf(next_cfg.models[i].api_key, sizeof(next_cfg.models[i].api_key), "%s",
+        for (size_t i = 0; i < next_cfg->model_count; i++) {
+            if (next_cfg->models[i].enabled && next_cfg->models[i].api_key[0] == '\0') {
+                snprintf(next_cfg->models[i].api_key, sizeof(next_cfg->models[i].api_key), "%s",
                          p->env_api_key);
                 filled = 1;
                 break;
             }
         }
-        if (!filled && next_cfg.model_count > 0 && next_cfg.models[0].api_key[0] == '\0') {
-            snprintf(next_cfg.models[0].api_key, sizeof(next_cfg.models[0].api_key), "%s",
+        if (!filled && next_cfg->model_count > 0 && next_cfg->models[0].api_key[0] == '\0') {
+            snprintf(next_cfg->models[0].api_key, sizeof(next_cfg->models[0].api_key), "%s",
                      p->env_api_key);
         }
     }
-    if (next_cfg.gateway.auth_token[0] == '\0' && p->env_gw_token[0] != '\0') {
-        snprintf(next_cfg.gateway.auth_token, sizeof(next_cfg.gateway.auth_token), "%s",
+    if (next_cfg->gateway.auth_token[0] == '\0' && p->env_gw_token[0] != '\0') {
+        snprintf(next_cfg->gateway.auth_token, sizeof(next_cfg->gateway.auth_token), "%s",
                  p->env_gw_token);
     }
-    config_sync_active_model(&next_cfg);
-    if (config_validate(&next_cfg, err, errlen) != 0) {
+    config_sync_active_model(next_cfg);
+    if (config_validate(next_cfg, err, errlen) != 0) {
+        free(next_cfg);
         return -1;
     }
     struct skills *new_skills = skills_load(p->cfg.workspace);
     if (!new_skills) {
+        free(next_cfg);
         if (err && errlen > 0) snprintf(err, errlen, "failed to reload skills");
         return -1;
     }
-    if (provider_openai_update(p->provider, &next_cfg) != 0) {
+    if (provider_openai_update(p->provider, next_cfg) != 0) {
         skills_destroy(new_skills);
+        free(next_cfg);
         if (err && errlen > 0) snprintf(err, errlen, "failed to update provider");
         return -1;
     }
-    p->cfg = next_cfg;
+    p->cfg = *next_cfg;
+    free(next_cfg);
     tools_update_security(p->tools, &p->cfg.security);
     struct skills *old_skills = p->skills;
     p->skills = new_skills;

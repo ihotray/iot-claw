@@ -1,10 +1,14 @@
 #include "extension/lua_tool.h"
 
 #include <dirent.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <lauxlib.h>
 #include <lua.h>
@@ -18,23 +22,57 @@ static int to_absindex(lua_State *L, int idx) {
     return (idx > 0 || idx <= LUA_REGISTRYINDEX) ? idx : (lua_gettop(L) + idx + 1);
 }
 
+#define LUA_MAX_SOURCE_BYTES (256UL * 1024UL)
+
 static int lua_load_text_file(lua_State *L, const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
         lua_pushfstring(L, "cannot open %s", path);
         return LUA_ERRFILE;
     }
-    int c = fgetc(f);
-    if (c == '#') {
-        while ((c = fgetc(f)) != EOF && c != '\n') {}
-        c = fgetc(f);
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        lua_pushfstring(L, "cannot open %s: not a regular file", path);
+        return LUA_ERRFILE;
     }
+    if (st.st_size < 0 || (size_t)st.st_size > LUA_MAX_SOURCE_BYTES) {
+        close(fd);
+        lua_pushfstring(L, "%s: file too large", path);
+        return LUA_ERRFILE;
+    }
+    FILE *f = fdopen(fd, "rb");
+    if (!f) {
+        close(fd);
+        lua_pushfstring(L, "cannot open %s", path);
+        return LUA_ERRFILE;
+    }
+    size_t cap = (size_t)st.st_size;
+    char *buf = (char *)malloc(cap + 1);
+    if (!buf) {
+        fclose(f);
+        lua_pushliteral(L, "out of memory");
+        return LUA_ERRMEM;
+    }
+    size_t n = cap > 0 ? fread(buf, 1, cap, f) : 0;
     fclose(f);
-    if (c == (unsigned char)LUA_SIGNATURE[0]) {
+    buf[n] = '\0';
+
+    size_t start = 0;
+    if (n > 0 && buf[0] == '#') {
+        while (start < n && buf[start] != '\n') start++;
+        if (start < n) start++;
+    }
+    if (start < n && (unsigned char)buf[start] == (unsigned char)LUA_SIGNATURE[0]) {
+        free(buf);
         lua_pushfstring(L, "%s: attempt to load a binary chunk (mode is 't')", path);
         return LUA_ERRSYNTAX;
     }
-    return luaL_loadfile(L, path);
+    char chunkname[520];
+    snprintf(chunkname, sizeof(chunkname), "@%s", path);
+    int rc = luaL_loadbuffer(L, buf + start, n - start, chunkname);
+    free(buf);
+    return rc;
 }
 
 #define LUA_INSTRUCTION_LIMIT 100000
@@ -231,12 +269,16 @@ static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
                     is_array = 0;
                 } else {
                     lua_Number k = lua_tonumber(L, -2);
-                    int ki = (int)k;
-                    if ((lua_Number)ki != k || ki < 1) {
+                    if (!(k >= 1.0 && k <= (lua_Number)INT_MAX)) {
                         is_array = 0;
                     } else {
-                        count++;
-                        if (ki > max) max = ki;
+                        int ki = (int)k;
+                        if ((lua_Number)ki != k || ki < 1) {
+                            is_array = 0;
+                        } else {
+                            count++;
+                            if (ki > max) max = ki;
+                        }
                     }
                 }
                 lua_pop(L, 1);

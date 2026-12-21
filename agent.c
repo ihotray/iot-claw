@@ -275,7 +275,8 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
                 (strcmp(act->valuestring, "add") == 0 ||
                  strcmp(act->valuestring, "list") == 0 ||
                  strcmp(act->valuestring, "remove") == 0)) {
-                int force_scope = (strcmp(act->valuestring, "add") != 0);
+                /* Always scope cron operations to the caller's own channel and peer. */
+                int force_scope = 1;
                 const cJSON *ch_j = cJSON_GetObjectItemCaseSensitive(cargs, "channel");
                 if (force_scope || !cJSON_IsString(ch_j) || !ch_j->valuestring || !ch_j->valuestring[0]) {
                     cJSON_DeleteItemFromObjectCaseSensitive(cargs, "channel");
@@ -1271,6 +1272,10 @@ void agent_session_cancel(struct agent_session *s) {
 
 int agent_session_trigger_prompt(struct agent_session *s, const char *peer, const char *prompt) {
     if (!s || !prompt || !prompt[0] || s->state != AGENT_IDLE) return -1;
+    if (prompt_guard_blocked(s->core->cfg, prompt)) {
+        MG_INFO(("agent: blocked cron prompt by prompt_guard ch=%s", session_ch_name(s)));
+        return -1;
+    }
     if (select_peer_memory(s, peer) != 0) return -1;
     const char *prev_peer = s->ch ? s->ch->inbound_peer : NULL;
     if (s->ch) s->ch->inbound_peer = (peer && peer[0]) ? peer : NULL;
@@ -1283,8 +1288,12 @@ int agent_session_trigger_prompt(struct agent_session *s, const char *peer, cons
 void agent_session_destroy(struct agent_session *s) {
     if (!s) return;
     if (s->pending_llm_ctx) {
-        s->pending_llm_ctx->session = NULL;
+        struct turn_cb_ctx *cb = s->pending_llm_ctx;
+        cb->session = NULL;
         s->pending_llm_ctx = NULL;
+        if (s->core && s->core->provider) {
+            provider_cancel(s->core->provider, cb);
+        }
     }
     if (s->pending_tool_ctx) {
         s->pending_tool_ctx->session = NULL;
