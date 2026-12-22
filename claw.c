@@ -59,6 +59,7 @@ struct claw_private {
     int workspace_fd;
     struct claw_config cfg;
     char config_path[512];
+    int config_sync_pending;
     char env_api_key[512];
     char env_gw_token[256];
     int init_log_level;
@@ -447,9 +448,9 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
 
     char err[256];
     if (p->config_path[0] &&
-        config_save_wechat_binding(p->config_path, 1, next_cfg->wechat.token,
-                                   next_cfg->wechat.base_url, next_cfg->wechat.account_id, NULL,
-                                   err, sizeof(err)) != 0) {
+        !config_save_committed(config_save_wechat_binding(
+            p->config_path, 1, next_cfg->wechat.token, next_cfg->wechat.base_url,
+            next_cfg->wechat.account_id, NULL, err, sizeof(err)), &p->config_sync_pending)) {
         MG_ERROR(("gateway: failed to save wechat binding: %s", err));
         agent_session_destroy(session);
         memory_destroy(mem);
@@ -575,6 +576,7 @@ static int finish_wechat_cleanup(struct claw_private *p, char *err, size_t errle
         snprintf(err, errlen, "WeChat cleanup pending, check workspace and config directory");
         return -1;
     }
+    p->config_sync_pending = 0;
     snprintf(scope, sizeof(scope), "wechat:%.64s", pending + 64);
     int n = snprintf(cursor, sizeof(cursor), "%s/wechat_sync_buf_%.64s.txt",
                      p->cfg.sessions_dir, pending + 128);
@@ -585,8 +587,8 @@ static int finish_wechat_cleanup(struct claw_private *p, char *err, size_t errle
         snprintf(err, errlen, "WeChat disabled, retry unbind to finish cleanup");
         return -1;
     }
-    if (config_finish_wechat_cleanup(p->config_path, pending, err, errlen) != 0)
-        return -1;
+    int rc = config_finish_wechat_cleanup(p->config_path, pending, err, errlen);
+    if (!config_save_committed(rc, &p->config_sync_pending)) return -1;
     pending[0] = '\0';
     return 0;
 }
@@ -607,8 +609,8 @@ static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
         memcpy(pending + 64, ch->scope + 7, 64);
         break;
     }
-    if (config_save_wechat_binding(p->config_path, 0, "", NULL, "", pending, err, errlen) != 0)
-        return -1;
+    int rc = config_save_wechat_binding(p->config_path, 0, "", NULL, "", pending, err, errlen);
+    if (!config_save_committed(rc, &p->config_sync_pending)) return -1;
     claw_detach_channel(p, "wechat");
     wx->enabled = 0;
     wx->token[0] = '\0';
@@ -734,6 +736,8 @@ static int gw_on_mqtt_connect(void *ud, const struct mqtt_hermit_opts *opts,
 
 static void claw_cleanup(struct claw_private *p) {
     if (!p) return;
+    if (p->config_sync_pending && fs_sync_parent(p->config_path) != 0)
+        MG_ERROR(("config directory sync still pending at shutdown"));
     if (p->gateway) {
         gateway_destroy(p->gateway);
         p->gateway = NULL;
@@ -969,6 +973,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         gw_hooks.ud = p;
         gw_hooks.cfg = &p->cfg;
         gw_hooks.config_path = p->config_path;
+        gw_hooks.config_sync_pending = &p->config_sync_pending;
         gw_hooks.env_api_key = p->env_api_key;
         gw_hooks.orig_log_level = p->init_log_level;
         gw_hooks.list_channels = gw_list_channels;
@@ -1004,8 +1009,12 @@ fail:
 
 static void claw_run(struct claw_private *p) {
     if (!p) return;
+    uint64_t sync_timer = 0;
     while (s_signo == 0 && !p->stop) {
         mg_mgr_poll(&p->mgr, 100);
+        if (p->config_sync_pending && mg_timer_expired(&sync_timer, 1000, mg_millis()) &&
+            fs_sync_parent(p->config_path) == 0)
+            p->config_sync_pending = 0;
         claw_reap_retired(p);
         http_client_poll_dns(&p->mgr, &p->dns);
     }

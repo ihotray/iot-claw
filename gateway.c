@@ -374,8 +374,9 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
         return;
     }
     if (gw->hooks.config_path && gw->hooks.config_path[0]) {
-        if (config_save_models(gw->hooks.config_path, cfg, gw->hooks.env_api_key, err,
-                               sizeof(err)) != 0) {
+        int rc = config_save_models(gw->hooks.config_path, cfg, gw->hooks.env_api_key,
+                                    err, sizeof(err));
+        if (!config_save_committed(rc, gw->hooks.config_sync_pending)) {
             char ignore_err[64];
             *cfg = *backup;
             free(backup);
@@ -1669,7 +1670,8 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
     }
 
     if (gw->hooks.config_path && gw->hooks.config_path[0]) {
-        if (config_save_security(gw->hooks.config_path, next, err, sizeof(err)) != 0) {
+        int rc = config_save_security(gw->hooks.config_path, next, err, sizeof(err));
+        if (!config_save_committed(rc, gw->hooks.config_sync_pending)) {
             free(next);
             reply_error(c, 500, err);
             return;

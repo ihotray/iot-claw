@@ -111,6 +111,10 @@ struct claw_config {
 
 void config_defaults(struct claw_config *cfg);
 int config_load_file(struct claw_config *cfg, const char *path, char *err, size_t errlen);
+/* All config saves (including cleanup) return <0 before rename, 0 on
+ * durable success, or CONFIG_SYNC_PENDING after a visible rename. */
+enum { CONFIG_SYNC_PENDING = 1 };
+int config_save_committed(int result, int *sync_pending);
 int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
                                    const char *account_id, char *err, size_t errlen);
 int config_finish_wechat_cleanup(const char *path, const char *pending, char *err, size_t errlen);

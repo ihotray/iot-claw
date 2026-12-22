@@ -785,11 +785,16 @@ static int save_json_atomic(const char *path, cJSON *root, char *err, size_t err
         set_err(err, errlen, "failed to replace config file");
         return -1;
     }
-    if (fs_sync_parent(path) != 0) {
-        set_err(err, errlen, "failed to sync config directory");
-        return -1;
-    }
-    return 0;
+    return fs_sync_parent(path) == 0 ? 0 : CONFIG_SYNC_PENDING;
+}
+
+int config_save_committed(int result, int *sync_pending) {
+    /* A failed write cannot cancel an earlier outstanding directory sync. */
+    if (result < 0) return 0;
+    if (result == CONFIG_SYNC_PENDING && (!sync_pending || !*sync_pending))
+        fprintf(stderr, "iot-claw: config replaced, directory sync pending\n");
+    if (sync_pending) *sync_pending = result == CONFIG_SYNC_PENDING;
+    return 1;
 }
 
 static cJSON *load_or_create_config_json(const char *path, char *err, size_t errlen) {

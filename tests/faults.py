@@ -26,7 +26,7 @@ class FaultTests(unittest.TestCase):
         self.server = it.MockOpenAIServer().start()
         self.addCleanup(self.server.stop)
 
-    def start(self, fault=None, gateway=False, **config):
+    def start(self, fault=None, gateway=False, fault_value="1", **config):
         if gateway:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
@@ -35,7 +35,7 @@ class FaultTests(unittest.TestCase):
             config["gateway"] = dict(enabled=True, listen=host, auth_token="local-test",
                                      skill_signing_key="test-key")
         cw = it.ClawSession(str(self.ws), self.server.api_base, overrides=config,
-                            env={fault: "1"} if fault else {}, tui_mode=not gateway)
+                            env={fault: fault_value} if fault else {}, tui_mode=not gateway)
         self.addCleanup(cw.close)
         if gateway:
             cw.read_until("channels=")
@@ -121,6 +121,64 @@ class FaultTests(unittest.TestCase):
         for code, status in [(500, "pending"), (200, "confirmed"), (409, "confirmed")]:
             self.assertEqual(self.request("skill_update", **payload)[0], code)
             self.assertEqual(self.request("update_status", skill_id="check")[1]["status"], status)
+
+    def start_config_fault(self, fail_at="1", **config):
+        return self.start("TEST_FAIL_CONFIG_SYNC", gateway=True, fault_value=fail_at, **config)
+
+    def test_model_sync_retry(self):
+        cw = self.start_config_fault()
+        self.assertEqual(self.request("model_config", model="new-model")[0], 200)
+        self.assertEqual(json.loads(Path(cw._cfg_path).read_text())["model"], "new-model")
+        self.server.script([it.text_response("ok")])
+        self.assertEqual(self.request("model_ping")[0], 200)
+        self.assertEqual(self.server.get_requests()[-1]["json"]["model"], "new-model")
+        cw.read_until("config sync ok #2")
+
+    def test_policy_sync_retry(self):
+        cw = self.start_config_fault()
+        self.assertEqual(self.request("security_policy_update", file="commands.allow",
+                                      content="logread")[0], 200)
+        cw.read_until("config sync ok #2")
+        # The second update serializes the first rule from the live policy.
+        self.assertEqual(self.request("security_policy_update", file="commands.deny",
+                                      content="reboot")[0], 200)
+        saved = json.loads(Path(cw._cfg_path).read_text())["security"]
+        self.assertEqual(saved["commands_allow"], ["logread"])
+        self.assertEqual(saved["commands_deny"], ["reboot"])
+
+    def test_unbind_first_sync_failure(self):
+        cw = self.start_config_fault(wechat=dict(enabled=True, account_id="review",
+                                     token="local", base_url="http://127.0.0.1:1"))
+        self.assertEqual(self.request("weixin_unbind")[0], 200)
+        self.assertFalse(self.request("weixin_status")[1]["bound"])
+        saved = json.loads(Path(cw._cfg_path).read_text())["wechat"]
+        self.assertFalse(saved["enabled"])
+        self.assertNotIn("pending_cleanup", saved)
+
+    def test_unbind_sync_retry(self):
+        path = self.jobs(it.network_scope("wechat", "account", "review"), 2000000000)
+        # Fail both the rename sync and the barrier before deleting jobs.
+        cw = self.start_config_fault("first_two", wechat=dict(enabled=True, account_id="review",
+                                     token="local", base_url="http://127.0.0.1:1"))
+        cfg = Path(cw._cfg_path)
+        self.assertEqual(self.request("weixin_unbind")[0], 500)
+        self.assertFalse(self.request("weixin_status")[1]["bound"])
+        saved = json.loads(cfg.read_text())["wechat"]
+        self.assertFalse(saved["enabled"])
+        self.assertIn("pending_cleanup", saved)
+        self.assertEqual(len(json.loads(path.read_text())), 1)
+        self.assertEqual(self.request("weixin_qrcode")[0], 409)
+        self.assertEqual(self.request("weixin_unbind")[0], 200)
+        self.assertEqual(json.loads(path.read_text()), [])
+        self.assertNotIn("pending_cleanup", json.loads(cfg.read_text())["wechat"])
+
+    def test_unbind_final_sync_retry(self):
+        cw = self.start_config_fault("3", wechat=dict(enabled=True, account_id="review",
+                                     token="local", base_url="http://127.0.0.1:1"))
+        self.assertEqual(self.request("weixin_unbind")[0], 200)
+        self.assertNotIn("pending_cleanup", json.loads(Path(cw._cfg_path).read_text())["wechat"])
+        cw.read_until("config sync ok #4")
+        self.assertEqual(self.request("weixin_unbind")[0], 200)
 
     def test_unbind_recovery(self):
         path = self.jobs(it.network_scope("wechat", "account", "review"), 2000000000)

@@ -7,6 +7,7 @@
 #include "claw.h"
 #include "config.h"
 #include "utils/mongoose.h"
+#include "utils/fs_util.h"
 
 static volatile sig_atomic_t s_login_signo = 0;
 
@@ -90,12 +91,15 @@ static int claw_wechat_login(const struct claw_option *opts) {
     if (wechat_qr_login(cfg.wechat.base_url, &s_login_signo, &res) != 0) {
         return -1;
     }
-    if (config_save_wechat_credentials(config_path, res.token, res.base_url, res.account_id,
-                                       err, sizeof(err)) != 0) {
+    int rc = config_save_wechat_credentials(config_path, res.token, res.base_url, res.account_id,
+                                             err, sizeof(err));
+    if (rc < 0) {
         fprintf(stderr, "iot-claw: warning: failed to save WeChat token to %s: %s\n",
                 config_path, err);
         return -1;
     }
+    if (rc == CONFIG_SYNC_PENDING && fs_sync_parent(config_path) != 0)
+        fprintf(stderr, "iot-claw: warning: WeChat token saved, directory sync failed\n");
     printf("Saved wechat.token and wechat.base_url to %s (set wechat.enabled=true to enable)\n",
            config_path);
     fflush(stdout);
