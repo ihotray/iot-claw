@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end integration tests for iot-claw using a mock OpenAI server."""
 
+import hashlib
 import json
 import os
 import select
@@ -18,6 +19,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CLAW_BIN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.abspath("./iot-claw")
 PROMPT = b"you> "
+
+
+def network_scope(channel, *fields):
+    identity = b"".join(str(len(f.encode())).encode() + b":" + f.encode() for f in fields)
+    return channel + ":" + hashlib.sha256(identity).hexdigest()
+
+
+def classic_scope(port):
+    return network_scope("mqtt", "classic", f"mqtt://127.0.0.1:{port}", "iot-claw",
+                         "", "iot-claw/request", "iot-claw/response")
+
+
+def peer_file(scope, session, peer):
+    base = hashlib.sha256((scope + ":" + session).encode()).hexdigest()
+    return f"net-{base}-{hashlib.sha256(peer.encode()).hexdigest()}.jsonl"
 
 
 class MockOpenAIServer:
@@ -774,6 +790,15 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw2.wait_and_read()
         self.assertEqual(code, 0)
 
+    def test_provider_redacts_before_clipping(self):
+        self.server.script([{"status": 400, "body": {"error": "x" * 282 + "sk-test-key"}}])
+        cw = self.start_session()
+        cw.send("hi")
+        out = cw.read_prompt()
+        self.assertIn("HTTP 400", out)
+        self.assertNotIn("sk-t", out)
+        self.assertIn("***", out)
+
     def test_provider_error_redaction(self):
         self.server.script([
             {"status": 500, "body": {"error": "bad key sk-test-key"}},
@@ -1111,7 +1136,7 @@ class IntegrationTests(unittest.TestCase):
         with open(sync_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "cursor-v2")
         hist_file = os.path.join(self.workspace, "sessions",
-                                 f"wechat-test_{acct_hash}_wx-user-1.jsonl")
+                                 peer_file(network_scope("wechat", "account", "wx-acct-roundtrip"), "wechat-test", "wx-user-1"))
         self.assertTrue(os.path.exists(hist_file))
         self.assertEqual(len(read_jsonl(hist_file)), 2)
 
@@ -1289,9 +1314,10 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(len(task_msgs), len(task_peers))
         self.assertTrue(all(m["item_list"][0]["text_item"]["text"] == "ok" for m in task_msgs))
         files_after = sorted(os.listdir(sessions_dir))
+        scope = network_scope("wechat", "token", "wx-secret-token")
         for peer in task_peers:
-            self.assertIn(f"wechat-lru_{peer}.jsonl", files_after)
-        peer1_lines = read_jsonl(os.path.join(sessions_dir, "wechat-lru_peer1.jsonl"))
+            self.assertIn(peer_file(scope, "wechat-lru", peer), files_after)
+        peer1_lines = read_jsonl(os.path.join(sessions_dir, peer_file(scope, "wechat-lru", "peer1")))
         self.assertEqual([m["role"] for m in peer1_lines], ["user", "assistant", "user", "assistant"])
 
     def test_stop_cancels_active_turn(self):
@@ -1704,8 +1730,8 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.server.request_count(), 2)
 
         sessions_dir = os.path.join(self.workspace, "sessions")
-        hist_a = read_jsonl(os.path.join(sessions_dir, "wechat-peers_userA.jsonl"))
-        hist_b = read_jsonl(os.path.join(sessions_dir, "wechat-peers_userB.jsonl"))
+        hist_a = read_jsonl(os.path.join(sessions_dir, peer_file(network_scope("wechat", "token", "wx-secret-token"), "wechat-peers", "userA")))
+        hist_b = read_jsonl(os.path.join(sessions_dir, peer_file(network_scope("wechat", "token", "wx-secret-token"), "wechat-peers", "userB")))
         text_a = json.dumps(hist_a)
         text_b = json.dumps(hist_b)
         self.assertIn("hello-A", text_a)
@@ -1851,7 +1877,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(by_topic.get("topic/B"), "busy: current task is still running")
         self.assertEqual(by_topic.get("topic/A"), "answer-A")
         sessions_dir = os.path.join(self.workspace, "sessions")
-        hist = read_jsonl(os.path.join(sessions_dir, "mqtt-peers_topic%2FA.jsonl"))
+        hist = read_jsonl(os.path.join(sessions_dir, peer_file(classic_scope(port), "mqtt-peers", "topic/A")))
         text = json.dumps(hist)
         self.assertIn("secret-A", text)
         self.assertIn("answer-A", text)
@@ -2056,14 +2082,17 @@ class IntegrationTests(unittest.TestCase):
         cron_dir = os.path.join(self.workspace, "cron")
         os.makedirs(cron_dir, exist_ok=True)
         with open(os.path.join(cron_dir, "jobs.json"), "w", encoding="utf-8") as f:
-            json.dump([{
+            json.dump([
+                {"id": "old", "channel": classic_scope(port + 1), "prompt": "foreign",
+                 "peer": "topic/cron-target", "next_run": 1},
+                {"id": "legacy", "channel": "mqtt", "prompt": "legacy", "next_run": 1}, {
                 "id": "job_1",
                 "name": "mqtt_cron",
                 "prompt": "cron mqtt prompt",
-                "channel": "mqtt",
+                "channel": classic_scope(port),
                 "peer": "topic/cron-target",
                 "every_sec": 0,
-                "next_run": time.time() + 2.5,
+                "next_run": int(time.time()) + 3,
             }], f)
 
         self.server.script([text_response("cron-mqtt-answer")])
@@ -2570,7 +2599,8 @@ class IntegrationTests(unittest.TestCase):
                 elif self.path.endswith("/ilink/bot/sendtyping"):
                     with lock:
                         typing_events.append((body.get("ilink_user_id"), body.get("typing_ticket"), body.get("status")))
-                        if len(sent_replies) >= 2 and body.get("status") == 2:
+                        # Separate HTTP connections can arrive in either order.
+                        if len(sent_replies) >= 2 and sum(e[2] == 2 for e in typing_events) >= 2:
                             all_done.set()
                     self._send_json({"ret": 0})
                 elif self.path.endswith("/ilink/bot/sendmessage"):
@@ -2578,6 +2608,8 @@ class IntegrationTests(unittest.TestCase):
                         sent_replies.append(body["msg"]["item_list"][0]["text_item"]["text"])
                         if len(sent_replies) == 1:
                             reply_ready.set()
+                        elif sum(e[2] == 2 for e in typing_events) >= 2:
+                            all_done.set()
                     self._send_json({"ret": 0, "errcode": 0})
                 else:
                     self.send_response(404)
@@ -3084,8 +3116,12 @@ class IntegrationTests(unittest.TestCase):
     def test_cron_scheduler_missing_channel_blocked_and_valid_jobs(self):
         cron_dir = os.path.join(self.workspace, "cron")
         os.makedirs(cron_dir, exist_ok=True)
-        now = time.time()
+        now = int(time.time())
         jobs = [
+            None,
+            {"id": "bad", "prompt": "no channel", "next_run": now - 1},
+            {"id": "overflow", "channel": "tui", "prompt": "wrong", "next_run": 1e100},
+            {"id": "short", "channel": "tui", "prompt": "wrong", "next_run": now, "every_sec": 1},
             {"id": "job_1", "name": "missing", "prompt": "missing prompt",
              "channel": "missing", "every_sec": 0, "next_run": now - 5},
             {"id": "job_2", "name": "blocked", "prompt": "blocked prompt",
@@ -3170,14 +3206,16 @@ class IntegrationTests(unittest.TestCase):
         cron_dir = os.path.join(self.workspace, "cron")
         os.makedirs(cron_dir, exist_ok=True)
         with open(os.path.join(cron_dir, "jobs.json"), "w", encoding="utf-8") as f:
-            json.dump([{
+            json.dump([
+                {"id": "old", "channel": network_scope("wechat", "account", "old-account"),
+                 "prompt": "foreign", "peer": "userB", "next_run": 1}, {
                 "id": "job_1",
                 "name": "proactive",
                 "prompt": "cron for B",
-                "channel": "wechat",
+                "channel": network_scope("wechat", "token", "wx-secret-token"),
                 "peer": "userB",
                 "every_sec": 0,
-                "next_run": time.time() + 2.0,
+                "next_run": int(time.time()) + 3,
             }], f)
 
         self.server.script([text_response("answer-A"), text_response("cron-B")])
@@ -4021,7 +4059,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse(os.path.exists(skill_file))
         os.unlink(state_file)
 
-        # Version record failure after the skill write must allow retrying the same version.
+        # A failed intent write must leave both the skill and version unchanged.
         os.makedirs(os.path.dirname(skill_file), exist_ok=True)
         os.chmod(self.workspace, 0o555)
         try:
@@ -4031,9 +4069,41 @@ class IntegrationTests(unittest.TestCase):
             os.chmod(self.workspace, 0o755)
         self.assertEqual(st, 500)
         self.assertIn("persist gateway version state", resp.get("error", ""))
-        self.assertTrue(os.path.exists(skill_file))
+        self.assertFalse(os.path.exists(skill_file))
         self.assertFalse(os.path.exists(state_file))
 
+        # A content write failure after preparing the intent restores the previous floor.
+        with open(state_file, "w") as f:
+            json.dump({"skills": {"retry_skill": "0.9.0"}}, f)
+        os.chmod(os.path.dirname(skill_file), 0o555)
+        try:
+            st, _ = http_req("POST", "/api/hermit/command", {"action": "skill_update", "payload": payload})
+        finally:
+            os.chmod(os.path.dirname(skill_file), 0o755)
+        self.assertEqual(st, 500)
+        with open(state_file) as f:
+            self.assertEqual(json.load(f), {"skills": {"retry_skill": "0.9.0"}})
+        self.assertFalse(os.path.exists(skill_file))
+
+        # A version file close to the read limit must not become unreadable on write.
+        state = json.dumps({"padding": "x" * 65490})
+        with open(state_file, "w") as f:
+            f.write(state)
+        st, _ = http_req("POST", "/api/hermit/command", {"action": "skill_update", "payload": payload})
+        self.assertEqual(st, 500)
+        with open(state_file) as f:
+            self.assertEqual(f.read(), state)
+        self.assertFalse(os.path.exists(skill_file))
+
+        # A pending write survives restart. Only the exact signed retry may finish it.
+        with open(state_file, "w") as f:
+            json.dump({"skills": {"retry_skill": {"version": "1.0.0",
+                       "pending": hashlib.sha256(sig.encode()).hexdigest()}}}, f)
+        other = dict(payload, operation="delete",
+                     signature=sign_update("skill", "delete", "retry_skill", "1.0.0", b""))
+        st, _ = http_req("POST", "/api/hermit/command", {"action": "skill_update", "payload": other})
+        self.assertEqual(st, 409)
+        self.assertFalse(os.path.exists(skill_file))
         st, resp = http_req("POST", "/api/hermit/command",
                             {"action": "skill_update", "payload": payload})
         self.assertEqual(st, 200)
@@ -4042,6 +4112,20 @@ class IntegrationTests(unittest.TestCase):
         st, _ = http_req("POST", "/api/hermit/command",
                          {"action": "skill_update", "payload": payload})
         self.assertEqual(st, 409)
+
+        # A full skill registry must reject additions before consuming their version.
+        for i in range(63):
+            folder = os.path.join(self.workspace, "skills", f"extra{i}")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "SKILL.md"), "w") as f:
+                f.write("extra")
+        extra = dict(payload, skill_id="extra_new",
+                     signature=sign_update("skill", "update", "extra_new", "1.0.0", skill_md))
+        st, _ = http_req("POST", "/api/hermit/command", {"action": "skill_update", "payload": extra})
+        self.assertEqual(st, 422)
+        self.assertFalse(os.path.exists(os.path.join(self.workspace, "skills", "extra_new", "SKILL.md")))
+        with open(state_file) as f:
+            self.assertNotIn("extra_new", json.load(f)["skills"])
 
         # FIFO TLS PEM path must be rejected without blocking the event loop.
         pem_fifo = os.path.join(self.workspace, "cert.fifo")
@@ -4396,10 +4480,11 @@ class IntegrationTests(unittest.TestCase):
                 "id": "job_1",
                 "name": "hermit_cron",
                 "prompt": "hermit cron prompt",
-                "channel": "mqtt",
+                "channel": network_scope("mqtt", "hermit", f"mqtt://127.0.0.1:{mqtt_port}",
+                                         "DEV-2026-0001", "/hermit/diag"),
                 "peer": "cli-99",
                 "every_sec": 0,
-                "next_run": time.time() + 5.0,
+                "next_run": int(time.time()) + 6,
             }], f)
 
         def broker_thread():

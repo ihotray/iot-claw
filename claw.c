@@ -67,20 +67,59 @@ static void on_request_exit(void *ud) {
     if (p) p->stop = 1;
 }
 
-static int wechat_session_name(const struct claw_config *cfg, char *out, size_t out_cap) {
-    const char *base = (cfg && cfg->wechat.session[0]) ? cfg->wechat.session : "wechat";
-    if (!cfg || !cfg->wechat.account_id[0]) {
-        int n = snprintf(out, out_cap, "%s", base);
-        return (n < 0 || (size_t)n >= out_cap) ? -1 : 0;
+/* Length prefixes keep arbitrary broker URLs, account IDs and topics unambiguous. */
+static int channel_identity(struct channel *ch, const struct claw_config *cfg,
+                            const struct mqtt_hermit_opts *remote, const char *session,
+                            char key[160]) {
+    const char *name = ch->ops->name;
+    if (strcmp(name, "tui") == 0) {
+        strcpy(ch->scope, "tui");
+        snprintf(key, 160, "%s%s", strncmp(session, "net-", 4) == 0 ? "net-tui-" : "", session);
+        return 0;
     }
-    char hash[65];
-    if (fs_sha256_hex(cfg->wechat.account_id, hash, sizeof(hash)) != 0) return -1;
-    int n = snprintf(out, out_cap, "%s_%s", base, hash);
-    return (n < 0 || (size_t)n >= out_cap) ? -1 : 0;
+    const char *parts[7] = {0};
+    if (remote) {
+        parts[0] = "hermit";
+        parts[1] = remote->url;
+        parts[2] = remote->agent_id;
+        parts[3] = remote->topic_prefix;
+    } else if (strcmp(name, "mqtt") == 0) {
+        parts[0] = "classic";
+        parts[1] = cfg->mqtt.url;
+        parts[2] = cfg->mqtt.client_id;
+        parts[3] = cfg->mqtt.username;
+        parts[4] = cfg->mqtt.req_topic;
+        parts[5] = cfg->mqtt.resp_topic;
+    } else if (strcmp(name, "wechat") == 0) {
+        parts[0] = cfg->wechat.account_id[0] ? "account" : "token";
+        parts[1] = cfg->wechat.account_id[0] ? cfg->wechat.account_id : cfg->wechat.token;
+    } else if (strcmp(name, "wecom") == 0) {
+        parts[0] = cfg->wecom.url;
+        parts[1] = cfg->wecom.bot_id;
+    } else return -1;
+
+    char identity[1536], digest[65];
+    size_t used = 0;
+    for (size_t i = 0; parts[i]; i++) {
+        int n = snprintf(identity + used, sizeof(identity) - used, "%zu:%s", strlen(parts[i]), parts[i]);
+        if (n < 0 || (size_t)n >= sizeof(identity) - used) return -1;
+        used += (size_t)n;
+    }
+    if (fs_sha256_hex(identity, digest, sizeof(digest)) != 0) return -1;
+    int n = snprintf(ch->scope, sizeof(ch->scope), "%s:%s", name, digest);
+    if (n < 0 || (size_t)n >= sizeof(ch->scope)) return -1;
+    n = snprintf(identity, sizeof(identity), "%s:%s", ch->scope, session);
+    if (n < 0 || (size_t)n >= sizeof(identity) ||
+        fs_sha256_hex(identity, digest, sizeof(digest)) != 0) return -1;
+    snprintf(key, 160, "net-%s", digest);
+    return 0;
 }
 
-static int claw_attach_channel(struct claw_private *p, struct channel *ch, const char *session_key) {
-    if (!p || !ch || !session_key || p->channel_count >= CLAW_MAX_CHANNELS) return -1;
+static int claw_attach_channel(struct claw_private *p, struct channel *ch, const char *base,
+                               const struct mqtt_hermit_opts *remote) {
+    char session_key[160];
+    if (!p || !ch || !base || p->channel_count >= CLAW_MAX_CHANNELS ||
+        channel_identity(ch, &p->cfg, remote, base, session_key) != 0) return -1;
     struct memory *mem = memory_create(p->cfg.sessions_dir, session_key, p->cfg.max_history_messages);
     if (!mem) {
         fprintf(stderr, "iot-claw: error: cannot open session memory (%s)\n", session_key);
@@ -137,13 +176,18 @@ static void on_cron_tick(void *arg) {
         if (job.channel[0]) {
             for (size_t i = 0; i < p->channel_count; i++) {
                 const char *cname = (p->channels[i].channel && p->channels[i].channel->ops)
-                                        ? p->channels[i].channel->ops->name
+                                        ? p->channels[i].channel->scope
                                         : NULL;
                 if (cname && strcmp(cname, job.channel) == 0) {
                     target = &p->channels[i];
                     break;
                 }
             }
+            /* Never dispatch or consume another account's job, including legacy
+             * network records whose original owner cannot be established. */
+            if (!target && (strchr(job.channel, ':') || strcmp(job.channel, "mqtt") == 0 ||
+                            strcmp(job.channel, "wechat") == 0 || strcmp(job.channel, "wecom") == 0))
+                continue;
             if (!target) {
                 MG_INFO(("cron: skipping %s: target channel %s not active", job.id, job.channel));
                 if (cron_store_mark_dispatched(p->cron, job.id, now) != 0) {
@@ -152,7 +196,7 @@ static void on_cron_tick(void *arg) {
                 break;
             }
         } else {
-            target = &p->channels[0];
+            continue;
         }
         if (!target || !target->session) break;
 
@@ -312,7 +356,6 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
     if (!p || !res || !res->token[0] || !res->account_id[0]) return -1;
 
     struct wechat_config prev = p->cfg.wechat;
-    int account_changed = strcmp(p->cfg.wechat.account_id, res->account_id) != 0;
     p->cfg.wechat.enabled = 1;
     snprintf(p->cfg.wechat.token, sizeof(p->cfg.wechat.token), "%s", res->token);
     if (res->base_url[0]) {
@@ -322,13 +365,6 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
     if (p->cfg.wechat.session[0] == '\0') {
         snprintf(p->cfg.wechat.session, sizeof(p->cfg.wechat.session), "%s", "wechat");
     }
-    char wx_session[256];
-    if (wechat_session_name(&p->cfg, wx_session, sizeof(wx_session)) != 0) {
-        p->cfg.wechat = prev;
-        MG_ERROR(("gateway: wechat session name too long"));
-        return -1;
-    }
-
     claw_detach_channel(p, "wechat");
     struct channel *ch = channel_create_wechat(&p->mgr, &p->cfg);
     if (!ch) {
@@ -337,24 +373,23 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
         MG_ERROR(("gateway: failed to create wechat channel after QR login"));
         return -1;
     }
-    if (claw_attach_channel(p, ch, wx_session) != 0) {
+    if (claw_attach_channel(p, ch, p->cfg.wechat.session, NULL) != 0) {
         channel_destroy(ch);
         p->cfg.wechat = prev;
         p->cfg.wechat.enabled = 0;
         MG_ERROR(("gateway: failed to start wechat channel after QR login"));
         return -1;
     }
-    if (account_changed && p->cron &&
-        cron_store_clear_channel(p->cron, "wechat") != 0) {
-        MG_ERROR(("gateway: failed to clear previous WeChat account cron jobs"));
-    }
-
     char err[256];
     if (p->config_path[0] &&
         config_save_wechat_binding(p->config_path, 1, p->cfg.wechat.token,
                                    p->cfg.wechat.base_url, p->cfg.wechat.account_id,
                                    err, sizeof(err)) != 0) {
         MG_ERROR(("gateway: failed to save wechat binding: %s", err));
+        claw_detach_channel(p, "wechat");
+        p->cfg.wechat = prev;
+        p->cfg.wechat.enabled = 0;
+        return -1;
     }
 
     MG_INFO(("gateway: wechat bound and started (account_id=%s)", p->cfg.wechat.account_id));
@@ -366,14 +401,20 @@ static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
     if (!p) return -1;
     char old_account[sizeof(p->cfg.wechat.account_id)];
     snprintf(old_account, sizeof(old_account), "%s", p->cfg.wechat.account_id);
-    claw_detach_channel(p, "wechat");
-    if (p->cron && cron_store_clear_channel(p->cron, "wechat") != 0) {
-        MG_ERROR(("gateway: failed to clear WeChat cron jobs on unbind"));
+    for (size_t i = 0; p->cron && i < p->channel_count; i++) {
+        struct channel *ch = p->channels[i].channel;
+        if (strcmp(ch->ops->name, "wechat") != 0) continue;
+        agent_session_cancel(p->channels[i].session);
+        if (cron_store_clear_channel(p->cron, ch->scope) != 0) {
+            snprintf(err, errlen, "failed to clear WeChat cron jobs");
+            return -1;
+        }
     }
+    claw_detach_channel(p, "wechat");
     const char *state_dir = p->cfg.sessions_dir[0] ? p->cfg.sessions_dir : p->cfg.workspace;
     char sync_path[640];
     if (state_dir[0] &&
-        wechat_sync_buf_path(state_dir, old_account, sync_path, sizeof(sync_path)) == 0) {
+        wechat_sync_buf_path(state_dir, old_account[0] ? old_account : p->cfg.wechat.token, sync_path, sizeof(sync_path)) == 0) {
         (void)unlink(sync_path);
     }
     p->cfg.wechat.enabled = 0;
@@ -401,7 +442,7 @@ static int gw_on_mqtt_connect(void *ud, const struct mqtt_hermit_opts *opts,
         return -1;
     }
     const char *session = p->cfg.mqtt.session[0] ? p->cfg.mqtt.session : "mqtt";
-    if (claw_attach_channel(p, ch, session) != 0) {
+    if (claw_attach_channel(p, ch, session, opts) != 0) {
         /* channel_destroy invokes cb(cb_ud, 0, ...) which replies and frees cb_ud. */
         channel_destroy(ch);
         p->cfg.mqtt.enabled = 0;
@@ -596,23 +637,14 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         {"wechat", p->cfg.wechat.enabled, p->cfg.wechat.session, channel_create_wechat},
         {"wecom",  p->cfg.wecom.enabled,  p->cfg.wecom.session,  channel_create_wecom},
     };
-    char wx_session[256];
     for (size_t i = 0; i < sizeof(channel_specs) / sizeof(channel_specs[0]); i++) {
         if (!channel_specs[i].enabled) continue;
-        const char *attach_session = channel_specs[i].session;
-        if (strcmp(channel_specs[i].name, "wechat") == 0) {
-            if (wechat_session_name(&p->cfg, wx_session, sizeof(wx_session)) != 0) {
-                fprintf(stderr, "iot-claw: error: wechat session name too long\n");
-                goto fail;
-            }
-            attach_session = wx_session;
-        }
         struct channel *ch = channel_specs[i].create(&p->mgr, &p->cfg);
         if (!ch) {
             fprintf(stderr, "iot-claw: error: cannot create %s channel\n", channel_specs[i].name);
             goto fail;
         }
-        if (claw_attach_channel(p, ch, attach_session) != 0) {
+        if (claw_attach_channel(p, ch, channel_specs[i].session, NULL) != 0) {
             channel_destroy(ch);
             goto fail;
         }

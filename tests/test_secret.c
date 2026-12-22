@@ -35,10 +35,13 @@ static void test_env_override_and_fallback(void) {
     TEST_ASSERT(unsetenv("IOT_CLAW_WECHAT_TOKEN") == 0);
     TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == -1);
     TEST_ASSERT(setenv("IOT_CLAW_WECHAT_TOKEN", "wx-env", 1) == 0);
+    strcpy(cfg.wechat.token, "stored-token");
+    strcpy(cfg.wechat.account_id, "stored-account");
     cfg.mqtt.enabled = 1;
     TEST_ASSERT(setenv("IOT_CLAW_MQTT_PASSWORD", "mqtt-env-pw", 1) == 0);
     TEST_ASSERT(secret_resolve_all(&cfg, err, sizeof(err)) == 0);
     TEST_ASSERT(strcmp(cfg.wechat.token, "wx-env") == 0);
+    TEST_ASSERT(!cfg.wechat.account_id[0]);
     TEST_ASSERT(strcmp(cfg.mqtt.password, "mqtt-env-pw") == 0);
     TEST_ASSERT(unsetenv("IOT_CLAW_WECHAT_TOKEN") == 0);
     TEST_ASSERT(unsetenv("IOT_CLAW_MQTT_PASSWORD") == 0);

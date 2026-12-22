@@ -226,7 +226,10 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 - `workspace` 下包含 `AGENT.md`（系统提示词，不存在时回退内置默认提示词）、`SOUL.md`（助手人格与原则，可选）、`USER.md`（用户画像与偏好，可选）、`memory/MEMORY.md`（跨会话长期记忆，可选，上限 2 KB、超限时保留最新内容，也兼容 `workspace/MEMORY.md`，修改后下一轮对话自动热加载）、`skills/`、`tools/`、运行时自动创建的 `cron/jobs.json`（持久化定时任务）和 `sessions/`（JSONL 会话历史与微信同步游标）；`sessions_dir` 可单独配置会话文件目录，留空时默认 `<workspace>/sessions`。
 - 内置工具包含受限在 `workspace/` 目录内的 `read_file` / `write_file`（防 `..` 与符号链接逃逸，即使关闭 `shell` 也能安全更新 `USER.md` / `memory/MEMORY.md`）、持久化定时任务 `cron`（支持 `add` 的一次性 `at_sec`、周期 `every_sec` 与 5 字段日历表达式 `cron_expr` 如 `"0 9 * * *"`，自动绑定当前会话 `channel`/`peer` 并在到期时定向推送；支持 `list`、`remove`，由主循环 1 秒定时器在目标通道空闲时触发执行），以及可选的 `shell` 与 Lua 沙箱工具。
 - `max_history_messages`（默认 128）与 `max_history_bytes`（默认 65536，范围 4096..1048576）共同作为会话历史高水位阈值：任意一项达到高水位时，下一轮请求前自动调用一次模型将前半段旧轮次摘要压缩为一条摘要对话并落盘，同时保留约 50% 的最新完整轮次作为低水位窗口，使后续多轮保持纯尾部追加以提升大模型 Prompt Cache 命中率；若摘要调用失败则自动回退为按完整轮次滑动裁剪。单条进入上下文的 `tool_result` 上限为 16 KB（UTF-8 安全截断），若仍遇到模型返回上下文超限错误，会自动按完整轮次应急丢弃前半段旧历史并重试一次。系统提示词每次固定位于 `messages[0]`，不受压缩影响。磁盘 JSONL 超过阈值（`max_history_messages * 4` 行或 4 MiB）或完成摘要压缩时原子重写，启动时读取尾部 8 MiB（跨边界行向前对齐到行首）；`/clear` 清空当前通道会话文件。
-- MQTT 自定义 `reply_topic`、微信 `from_user_id` 与企业微信 `chatid`/`userid` 会作为独立 peer 会话隔离历史（`<sessions_dir>/<session>_<percent-encoded-peer>.jsonl`；超长 peer 名使用 `~<hash>` 独立标记与普通转义隔离，避免跨 peer 碰撞），回复目标绑定到触发它的那一轮任务，多用户同时来信不会串线；peer 会话表有界 LRU，空闲只读命令（`/help`、`/skills`、`/tools`、`/stop`）不占用 peer 槽位（`/clear` 会按需打开当前 peer 会话以清空历史）。配置了 `wechat.account_id` 时，微信有效会话名和同步游标文件会追加账号 SHA-256 后缀，避免换绑账号复用旧历史或游标；解绑或切换账号时会清理微信通道的旧定时任务。
+- MQTT 的回复主题或 Hermit 客户端 ID、微信的用户 ID、企业微信的聊天或用户 ID 分别作为 peer。网络会话文件名由通道身份、配置的会话名和独立的 peer 摘要组成，格式为 `net-会话摘要-peer摘要.jsonl`。无 peer 时省略最后一段。TUI 沿用原会话名，以 `net-` 开头的 TUI 名称会加上 `net-tui-` 前缀。
+- 微信按 `account_id` 隔离历史、同步游标和定时任务。没有账号 ID，或环境变量替换了配置中已绑定的 token 时，采用 token 派生的标识，此时更换 token 会开启新会话。企业微信按服务地址和 bot ID 隔离。经典 MQTT 按 broker、客户端 ID、用户名和收发主题隔离。Hermit MQTT 按 broker、agent ID 和主题前缀隔离。
+- **升级注意**　旧网络会话文件保留在原目录，不自动导入。旧版只记录通道名称的网络任务无法确认账号归属，保留在 `cron/jobs.json` 中且暂停派发，需要在对应账号下重新创建。切换账号后，其他账号的任务暂停，切回原身份后可继续执行。显式解绑微信会清除当前账号的任务。暂停的记录仍占用 32 个任务名额。
+- 定时任务的 `next_run` 使用整数 Unix 秒，`every_sec` 为 0 或 5 到 31536000 之间的整数。加载时跳过无效条目，缺少通道的任务不会自动交给其他通道。整个文件无法解析或有效任务超过容量时，拒绝覆盖原文件。修复文件后重启服务。
 - `shell.cwd` 留空时默认使用 `workspace` 目录；`shell.deny_patterns` 支持自定义禁止执行的命令子串列表（不配置时加载默认高危规则，配置为 `[]` 时关闭拦截，详见 `config.example.json`）。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON，非 JSON 或缺少 `prompt`/`text` 的纯文本按原样作为提示词），回复发布到 `resp_topic` 或指定 `reply_topic`；`client_id` 配置为空字符串时启动时生成随机 `iot-claw-...` 客户端 ID。
 - `wechat` 通道：参考 PicoClaw 微信 iLink Bot REST API，通过 `ilink/bot/getupdates` 异步长轮询接收文本/语音转写消息（收到图片/文件等非文本消息时回复友好提示），通过 `ilink/bot/sendmessage` 回复并自动维护 `sendtyping` 输入中状态；Token 支持配置 `wechat.token` 或环境变量 `IOT_CLAW_WECHAT_TOKEN`，可通过 `./iot-claw wechat_login` 交互式扫码获取并自动回填到 `config.json`。
@@ -258,6 +261,8 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 
 其中 `kind` 为 `skill` 或 `prompt`，`target` 对 skill 为 `skill_id`、对 prompt 为空字符串，delete 操作的 `decoded_content` 按空字节串计算 SHA-256，最终以 HMAC-SHA256（hex）作为 `signature`。`security_policy_update` 仅支持 `commands.allow`、`commands.deny`、`prompt_guard.txt`；未实现的 `commands.user.allow`、`channels.role` 会被拒绝。`mqtt_connect` 的 `tls_ca`/`tls_cert`/`tls_key` 支持 PEM 字符串或文件路径；IP 字面量 broker 会省略 SNI 并依据证书 IP SAN 校验身份。
 
+签名更新先在工作区的 `.gateway_versions.json` 中原子写入待执行版本和请求指纹，再替换或删除内容文件，最后确认为已完成版本。状态文件读写上限均为 64 KiB。写入内容前发生错误时尝试恢复旧版本。若进程中断或最终确认失败，内容可能已生效，请使用完全相同的已签名请求重试，或提交更高版本。已确认的版本不能重复提交。
+
 ## 对话命令与 TUI 使用
 
 所有通道（TUI、MQTT、微信）统一支持以下斜杠命令：
@@ -265,7 +270,7 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 - `/help`：查看命令帮助
 - `/skills`：列出当前加载的技能名称与描述（不调用模型）
 - `/tools`：列出当前注册的工具名称与描述（不调用模型）
-- `/cron` / `/cron clear`：查看或一键清空全部定时任务（不调用模型；用户发送任意消息或命令时会自动抢占正在执行的定时任务，不会返回 `busy`）
+- `/cron` / `/cron clear`：查看或清空当前通道身份与 peer 的定时任务（不调用模型；用户发送任意消息或命令时会自动抢占正在执行的定时任务，不会返回 `busy`）
 - `/stop`：立即终止当前对话轮次（取消在途模型请求/工具任务，丢弃本轮暂存与回调，不退出进程）
 - `/compact`：立即调用模型将当前通道（或当前 peer）的对话历史压缩为摘要并落盘
 - `/clear`：清空当前通道会话历史（内存与 JSONL）
@@ -287,7 +292,7 @@ description: Get current weather and forecasts.
 ...
 ```
 
-启动时加载所有技能名称、描述和正文并注入系统提示。内置天气技能在 `workspace/skills/weather/SKILL.md`，沿用 PicoClaw 的 `curl` 查询方式（`wttr.in` / Open-Meteo），通过 `shell` 工具执行。
+启动时最多加载 64 个技能，解析后的名称、描述和正文合计上限为 1 MiB。技能列表和技能提示词各限制为 16 KiB。网关更新前会检查加载容量，超限时返回 HTTP 422 并保留原文件及版本。内置天气技能在 `workspace/skills/weather/SKILL.md`，沿用 PicoClaw 的 `curl` 查询方式（`wttr.in` / Open-Meteo），通过 `shell` 工具执行。
 
 ## Lua 工具扩展
 
@@ -326,7 +331,7 @@ return {
 
 `shell` 工具会把命令执行能力交给模型（`/bin/sh -c`），**请只在可信环境和可信模型配置下使用**。已做的限制：
 
-- 默认 15 秒超时，超时杀死整个子进程组；
+- 默认 600 秒超时，超时杀死整个子进程组；
 - 支持通过 `shell.deny_patterns` 拦截高危命令（默认屏蔽 `rm -rf`/`mkfs`/`dd if=`/`shutdown`/`reboot` 等，可在 `config.json` 中自定义）；
 - 输出上限默认 65536 字节，最大 524288 字节，超出截断（进入模型上下文的单条工具结果截断至 16 KB）；
 - 默认工作目录为 workspace；

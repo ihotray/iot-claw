@@ -957,6 +957,24 @@ int tools_has(const struct tool_registry *reg, const char *name) {
     return e != NULL && entry_enabled(e);
 }
 
+/* Tools may emit arbitrary bytes, including a partial scalar at an output cap.
+ * Replace only invalid bytes, preserving JSON syntax and the output byte budget. */
+static void sanitize_tool_utf8(char *text) {
+    unsigned char *p = (unsigned char *)text;
+    while (p && *p) {
+        unsigned char c = *p;
+        if (c < 0x80) { p++; continue; }
+        int width = c < 0xc2 || c > 0xf4 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+        int valid = width != 0;
+        for (int i = 1; valid && i < width; i++)
+            valid = (p[i] & 0xc0) == 0x80;
+        if (valid && ((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] >= 0xa0) ||
+                      (c == 0xf0 && p[1] < 0x90) || (c == 0xf4 && p[1] >= 0x90))) valid = 0;
+        if (valid) p += width;
+        else *p++ = '?';
+    }
+}
+
 char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char *name,
                                     const char *args_json, int *is_error,
                                     const _Atomic int *cancel) {
@@ -974,7 +992,9 @@ char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char 
         set_error_flag(is_error, 1);
         return tools_make_error_json("tool disabled: %s", name);
     }
-    return e->execute(e->ctx, args_json, is_error, cancel);
+    char *result = e->execute(e->ctx, args_json, is_error, cancel);
+    sanitize_tool_utf8(result);
+    return result;
 }
 
 char *tools_execute_blocking(const struct tool_registry *reg, const char *name,

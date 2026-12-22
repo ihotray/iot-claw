@@ -14,7 +14,7 @@ struct cron_due_job {
     char id[32];
     char name[64];
     char prompt[1024];
-    char channel[32];
+    char channel[80];
     char peer[128];
     char cron_expr[64];
     int every_sec;

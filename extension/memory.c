@@ -512,23 +512,38 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
         return -1;
     }
 
-    FILE *f = fopen(mem->path, "ab");
-    if (!f) {
-        free(buf);
+    cJSON *pending = cJSON_Duplicate(turn_messages, 1);
+    int fd = pending ? open(mem->path, O_RDWR | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0600) : -1;
+    struct stat st;
+    int ok = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+    if (ok) {
+        /* Keep an unterminated legacy record separate from the new turn. */
+        char last = 0;
+        if (st.st_size > 0) {
+            ok = pread(fd, &last, 1, st.st_size - 1) == 1;
+            if (ok && last != '\n') ok = write(fd, "\n", 1) == 1;
+        }
+        size_t off = 0;
+        while (ok && off < buflen) {
+            ssize_t n = write(fd, buf + off, buflen - off);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) ok = 0;
+            else off += (size_t)n;
+        }
+        if (ok && fsync(fd) != 0) ok = 0;
+        if (!ok && ftruncate(fd, st.st_size) != 0)
+            fprintf(stderr, "memory: failed to roll back %s\n", mem->path);
+    }
+    if (fd >= 0 && close(fd) != 0) ok = 0;
+    free(buf);
+    if (!ok) {
+        cJSON_Delete(pending);
         return -1;
     }
-    size_t written = fwrite(buf, 1, buflen, f);
-    int flush_rc = fflush(f);
-    int close_rc = fclose(f);
-    free(buf);
-    if (written != buflen || flush_rc != 0 || close_rc != 0) return -1;
-
     mem->disk_lines += (size_t)count;
-    for (int i = 0; i < count; i++) {
-        cJSON *copy = cJSON_Duplicate(cJSON_GetArrayItem(turn_messages, i), 1);
-        if (!copy) return -1;
-        cJSON_AddItemToArray(mem->history, copy);
-    }
+    while (pending->child)
+        cJSON_AddItemToArray(mem->history, cJSON_DetachItemFromArray(pending, 0));
+    cJSON_Delete(pending);
     trim_history(mem->history, mem->max_history_messages);
     trim_history_bytes(mem->history);
     maybe_compact(mem);

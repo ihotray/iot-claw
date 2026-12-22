@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "secret.h"
+#include "utils/fs_util.h"
 #include "utils/json_size.h"
 #include "utils/mongoose.h"
 
@@ -267,21 +268,9 @@ static int cron_copy_arg_field(const cJSON *in, cJSON *out, const char *key) {
 /* Rebuild cron args from scratch so duplicate JSON keys cannot bypass scope forcing. */
 static char *rewrite_cron_scope_args(const struct agent_session *s, const char *args_json) {
     cJSON *in = cJSON_Parse(args_json);
-    if (!in) {
-        /* Let the cron tool report malformed JSON itself with the proper tool_call_id. */
-        return strdup(args_json);
-    }
-    if (!cJSON_IsObject(in)) {
+    if (!cJSON_IsObject(in) || !s->ch || !s->ch->scope[0]) {
         cJSON_Delete(in);
-        return strdup(args_json);
-    }
-    const cJSON *act = cJSON_GetObjectItemCaseSensitive(in, "action");
-    if (!cJSON_IsString(act) || !act->valuestring ||
-        (strcmp(act->valuestring, "add") != 0 &&
-         strcmp(act->valuestring, "list") != 0 &&
-         strcmp(act->valuestring, "remove") != 0)) {
-        cJSON_Delete(in);
-        return strdup(args_json);
+        return NULL;
     }
     cJSON *out = cJSON_CreateObject();
     if (!out) {
@@ -299,7 +288,7 @@ static char *rewrite_cron_scope_args(const struct agent_session *s, const char *
         }
     }
     cJSON_Delete(in);
-    if (!cJSON_AddStringToObject(out, "channel", session_ch_name(s))) {
+    if (!cJSON_AddStringToObject(out, "channel", s->ch->scope)) {
         cJSON_Delete(out);
         return NULL;
     }
@@ -312,6 +301,8 @@ static char *rewrite_cron_scope_args(const struct agent_session *s, const char *
     cJSON_Delete(out);
     return updated;
 }
+
+enum { TOOL_INVALID_ARGS = -2 };
 
 static int dispatch_tool_call(struct agent_session *s, int index) {
     cJSON *call = cJSON_IsArray(s->pending_calls) ? cJSON_GetArrayItem(s->pending_calls, index) : NULL;
@@ -347,7 +338,7 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
         char *rewritten = rewrite_cron_scope_args(s, args_json);
         if (!rewritten) {
             free(args_json);
-            return -1;
+            return TOOL_INVALID_ARGS;
         }
         free(args_json);
         args_json = rewritten;
@@ -381,8 +372,11 @@ static void pump_tool_calls(struct agent_session *s) {
             start_request(s);
             return;
         }
-        if (dispatch_tool_call(s, s->pending_index) == 0) return;
-        int arc = append_tool_result(s, "{\"error\":\"tool failed to start\"}");
+        int rc = dispatch_tool_call(s, s->pending_index);
+        if (rc == 0) return;
+        int arc = append_tool_result(s, rc == TOOL_INVALID_ARGS
+            ? "{\"error\":\"invalid tool arguments JSON\"}"
+            : "{\"error\":\"tool failed to start\"}");
         if (arc != 0) {
             session_fail(s, arc == -2 ? "staged conversation exceeds size limit" : "out of memory");
             return;
@@ -778,7 +772,7 @@ static void start_task(struct agent_session *s, const char *msg, const char *pee
     channel_bind_turn(s->ch);
     s->staged = cJSON_CreateArray();
     s->staged_bytes = 0;
-    if (!s->staged) {
+    if (!s->staged || (peer && peer[0] && !s->active_peer)) {
         session_fail(s, "out of memory");
         return;
     }
@@ -848,13 +842,13 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
         channel_prompt(ch);
     } else if (strcmp(msg, "/cron") == 0 || strcmp(msg, "/cron list") == 0) {
         const char *peer = s->ch ? s->ch->inbound_peer : NULL;
-        char *text = cron_store_format_list(s->core->cron, session_ch_name(s), peer);
+        char *text = cron_store_format_list(s->core->cron, s->ch->scope, peer);
         channel_send(ch, text ? text : "failed to list cron jobs", text ? 0 : 1);
         free(text);
         channel_prompt(ch);
     } else if (strcmp(msg, "/cron clear") == 0) {
         const char *peer = s->ch ? s->ch->inbound_peer : NULL;
-        if (s->core->cron && cron_store_clear(s->core->cron, session_ch_name(s), peer) == 0) {
+        if (s->core->cron && cron_store_clear(s->core->cron, s->ch->scope, peer) == 0) {
             channel_send(ch, "cron jobs cleared", 0);
         } else {
             channel_send(ch, "failed to clear cron jobs", 1);
@@ -930,7 +924,10 @@ static int select_peer_memory(struct agent_session *s, const char *peer) {
         }
     }
     char key[512];
-    snprintf(key, sizeof(key), "%s_%s", s->base_session_key ? s->base_session_key : "session", peer);
+    char peer_hash[65];
+    if (fs_sha256_hex(peer, peer_hash, sizeof(peer_hash)) != 0) return -1;
+    int n = snprintf(key, sizeof(key), "%s-%s", s->base_session_key, peer_hash);
+    if (n < 0 || (size_t)n >= sizeof(key)) return -1;
     struct memory *mem = memory_create(s->core->cfg->sessions_dir, key,
                                        s->core->cfg->max_history_messages);
     if (!mem) return -1;

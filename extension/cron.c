@@ -5,6 +5,9 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <math.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +26,7 @@ struct cron_job {
     char id[32];
     char name[64];
     char prompt[1024];
-    char channel[32];
+    char channel[80];
     char peer[128];
     char cron_expr[64];
     int every_sec;
@@ -116,8 +119,10 @@ time_t cron_expr_next(const char *expr, time_t after) {
     int dom_wild = fields[2][0] == '*';
     int dow_wild = fields[4][0] == '*';
 
-    time_t t = ((after / 60) + 1) * 60;
-    time_t limit = after + (time_t)(4 * 366 * 86400);
+    time_t t, limit;
+    if (after < 0 || __builtin_add_overflow(after, 60 - after % 60, &t)) return (time_t)-1;
+    if (__builtin_add_overflow(after, 4 * 366 * 86400, &limit))
+        limit = sizeof(time_t) == 4 ? INT32_MAX : INT64_MAX;
     while (t <= limit) {
         struct tm tm_v;
         if (!localtime_r(&t, &tm_v)) return (time_t)-1;
@@ -129,8 +134,9 @@ time_t cron_expr_next(const char *expr, time_t after) {
             tm_v.tm_sec = 0;
             tm_v.tm_isdst = -1;
             time_t nt = mktime(&tm_v);
-            if (nt <= t) t += 86400;
-            else t = nt;
+            if (nt <= t) {
+                if (__builtin_add_overflow(t, 86400, &t)) return (time_t)-1;
+            } else t = nt;
             continue;
         }
         int dom_ok = (m_dom & (1ULL << tm_v.tm_mday)) != 0;
@@ -143,8 +149,9 @@ time_t cron_expr_next(const char *expr, time_t after) {
             tm_v.tm_sec = 0;
             tm_v.tm_isdst = -1;
             time_t nt = mktime(&tm_v);
-            if (nt <= t) t += 86400;
-            else t = nt;
+            if (nt <= t) {
+                if (__builtin_add_overflow(t, 86400, &t)) return (time_t)-1;
+            } else t = nt;
             continue;
         }
         if (!(m_hour & (1ULL << tm_v.tm_hour))) {
@@ -153,12 +160,13 @@ time_t cron_expr_next(const char *expr, time_t after) {
             tm_v.tm_sec = 0;
             tm_v.tm_isdst = -1;
             time_t nt = mktime(&tm_v);
-            if (nt <= t) t += 3600;
-            else t = nt;
+            if (nt <= t) {
+                if (__builtin_add_overflow(t, 3600, &t)) return (time_t)-1;
+            } else t = nt;
             continue;
         }
         if (!(m_min & (1ULL << tm_v.tm_min))) {
-            t += 60;
+            if (__builtin_add_overflow(t, 60, &t)) return (time_t)-1;
             continue;
         }
         return t;
@@ -174,38 +182,46 @@ struct cron_store {
     size_t count;
     unsigned long next_seq;
     int save_dirty;
+    int load_failed;
 };
 
 static int save_jobs_locked(struct cron_store *s) {
-    if (fs_mkdir_p(s->dir_path) != 0) return -1;
+    if (s->load_failed || fs_mkdir_p(s->dir_path) != 0) return -1;
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return -1;
     for (size_t i = 0; i < s->count; i++) {
         cJSON *obj = cJSON_CreateObject();
-        if (!obj) continue;
-        cJSON_AddStringToObject(obj, "id", s->jobs[i].id);
-        cJSON_AddStringToObject(obj, "name", s->jobs[i].name);
-        cJSON_AddStringToObject(obj, "prompt", s->jobs[i].prompt);
-        if (s->jobs[i].channel[0]) cJSON_AddStringToObject(obj, "channel", s->jobs[i].channel);
-        if (s->jobs[i].peer[0]) cJSON_AddStringToObject(obj, "peer", s->jobs[i].peer);
-        if (s->jobs[i].cron_expr[0]) cJSON_AddStringToObject(obj, "cron_expr", s->jobs[i].cron_expr);
-        cJSON_AddNumberToObject(obj, "every_sec", s->jobs[i].every_sec);
-        cJSON_AddNumberToObject(obj, "next_run", (double)s->jobs[i].next_run);
-        cJSON_AddItemToArray(arr, obj);
+        const struct cron_job *j = &s->jobs[i];
+        if (!obj || !cJSON_AddStringToObject(obj, "id", j->id) ||
+            !cJSON_AddStringToObject(obj, "name", j->name) ||
+            !cJSON_AddStringToObject(obj, "prompt", j->prompt) ||
+            !cJSON_AddStringToObject(obj, "channel", j->channel) ||
+            (j->peer[0] && !cJSON_AddStringToObject(obj, "peer", j->peer)) ||
+            (j->cron_expr[0] && !cJSON_AddStringToObject(obj, "cron_expr", j->cron_expr)) ||
+            !cJSON_AddNumberToObject(obj, "every_sec", j->every_sec) ||
+            !cJSON_AddNumberToObject(obj, "next_run", (double)j->next_run) ||
+            !cJSON_AddItemToArray(arr, obj)) {
+            cJSON_Delete(obj);
+            cJSON_Delete(arr);
+            return -1;
+        }
     }
     char *json = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
     if (!json) return -1;
 
     char tmp[768];
-    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", s->file_path, (long)getpid());
-    FILE *f = fopen(tmp, "wb");
+    snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", s->file_path);
+    int fd = mkstemp(tmp);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "wb");
     if (!f) {
+        if (fd >= 0) { close(fd); unlink(tmp); }
         free(json);
         return -1;
     }
     size_t len = strlen(json);
-    int ok = (fwrite(json, 1, len, f) == len && fputc('\n', f) != EOF);
+    int ok = len < CRON_MAX_FILE_BYTES && (fwrite(json, 1, len, f) == len && fputc('\n', f) != EOF);
+    if (fflush(f) != 0 || fsync(fd) != 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
     free(json);
     if (!ok || rename(tmp, s->file_path) != 0) {
@@ -218,6 +234,8 @@ static int save_jobs_locked(struct cron_store *s) {
 
 static void load_jobs_locked(struct cron_store *s) {
     int fd = open(s->file_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0 && errno == ENOENT) return;
+    s->load_failed = 1; /* An unreadable or incomplete store must never be overwritten. */
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
@@ -242,13 +260,13 @@ static void load_jobs_locked(struct cron_store *s) {
         off += (size_t)n;
     }
     close(fd);
-    if (off != sz) {
+    if (off != sz || memchr(buf, 0, sz)) {
         free(buf);
         return;
     }
     buf[sz] = '\0';
 
-    cJSON *arr = cJSON_Parse(buf);
+    cJSON *arr = cJSON_ParseWithLengthOpts(buf, sz + 1, NULL, 1);
     free(buf);
     if (!cJSON_IsArray(arr)) {
         cJSON_Delete(arr);
@@ -256,7 +274,7 @@ static void load_jobs_locked(struct cron_store *s) {
     }
     const cJSON *item = NULL;
     cJSON_ArrayForEach(item, arr) {
-        if (s->count >= CRON_MAX_JOBS || !cJSON_IsObject(item)) break;
+        if (!cJSON_IsObject(item)) continue;
         const cJSON *id = cJSON_GetObjectItemCaseSensitive(item, "id");
         const cJSON *name = cJSON_GetObjectItemCaseSensitive(item, "name");
         const cJSON *prompt = cJSON_GetObjectItemCaseSensitive(item, "prompt");
@@ -267,6 +285,8 @@ static void load_jobs_locked(struct cron_store *s) {
         const cJSON *next_r = cJSON_GetObjectItemCaseSensitive(item, "next_run");
         if (!cJSON_IsString(id) || !id->valuestring || !id->valuestring[0] ||
             !cJSON_IsString(prompt) || !prompt->valuestring || !prompt->valuestring[0] ||
+            !cJSON_IsString(ch) || !ch->valuestring[0] ||
+            (peer && !cJSON_IsString(peer)) || (cexpr && !cJSON_IsString(cexpr)) ||
             !cJSON_IsNumber(next_r)) {
             continue;
         }
@@ -283,6 +303,21 @@ static void load_jobs_locked(struct cron_store *s) {
             fprintf(stderr, "cron: skipping oversized job entry\n");
             continue;
         }
+        double interval = every ? cJSON_GetNumberValue(every) : 0;
+        double due = cJSON_GetNumberValue(next_r);
+        if (!isfinite(interval) || floor(interval) != interval ||
+            (interval != 0 && (interval < CRON_MIN_EVERY_SEC || interval > CRON_MAX_DELAY_SEC)) ||
+            !isfinite(due) || due < 0 || floor(due) != due ||
+            due >= (sizeof(time_t) == 4 ? 0x1p31 : 0x1p63)) continue;
+        int duplicate = 0;
+        for (size_t k = 0; k < s->count; k++)
+            if (strcmp(id->valuestring, s->jobs[k].id) == 0) duplicate = 1;
+        if (duplicate) continue;
+        if (s->count >= CRON_MAX_JOBS) {
+            s->count = 0;
+            cJSON_Delete(arr);
+            return;
+        }
         struct cron_job *j = &s->jobs[s->count++];
         memset(j, 0, sizeof(*j));
         snprintf(j->id, sizeof(j->id), "%s", id->valuestring);
@@ -298,18 +333,24 @@ static void load_jobs_locked(struct cron_store *s) {
         if (cJSON_IsString(cexpr) && cexpr->valuestring && cexpr->valuestring[0]) {
             snprintf(j->cron_expr, sizeof(j->cron_expr), "%s", cexpr->valuestring);
         }
-        j->every_sec = cJSON_IsNumber(every) ? (int)cJSON_GetNumberValue(every) : 0;
-        j->next_run = (time_t)cJSON_GetNumberValue(next_r);
-        if (j->cron_expr[0] && j->next_run < time(NULL) - 60) {
-            time_t recomputed = cron_expr_next(j->cron_expr, time(NULL));
-            if (recomputed != (time_t)-1) j->next_run = recomputed;
+        j->every_sec = (int)interval;
+        j->next_run = (time_t)due;
+        if (j->cron_expr[0]) {
+            time_t now = time(NULL);
+            time_t recomputed = cron_expr_next(j->cron_expr, now);
+            if (recomputed == (time_t)-1 || j->every_sec != 0) {
+                s->count--;
+                continue;
+            }
+            if (j->next_run < now - 60) j->next_run = recomputed;
         }
 
         if (strncmp(j->id, "job_", 4) == 0) {
             unsigned long seq = strtoul(j->id + 4, NULL, 10);
-            if (seq >= s->next_seq) s->next_seq = seq + 1;
+            if (seq < ULONG_MAX && seq >= s->next_seq) s->next_seq = seq + 1;
         }
     }
+    s->load_failed = 0;
     cJSON_Delete(arr);
 }
 
@@ -394,8 +435,14 @@ int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t 
             store->jobs[i].next_run = next;
         }
     } else if (store->jobs[i].every_sec > 0) {
-        time_t next = store->jobs[i].next_run + store->jobs[i].every_sec;
-        if (next <= now) next = now + store->jobs[i].every_sec;
+        time_t next;
+        int step = store->jobs[i].every_sec;
+        if (__builtin_add_overflow(store->jobs[i].next_run, step, &next) ||
+            (next <= now && __builtin_add_overflow(now, step, &next))) {
+            /* No representable future occurrence. */
+            store->jobs[i] = store->jobs[--store->count];
+            goto persist;
+        }
         store->jobs[i].next_run = next;
     } else {
         if (i + 1 < store->count) {
@@ -404,6 +451,7 @@ int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t 
         }
         store->count--;
     }
+persist:
     rc = save_jobs_locked(store);
     /* Keep advanced/removed in-memory state even if persistence fails; retry via save_dirty. */
     if (rc != 0) store->save_dirty = 1;
@@ -413,7 +461,7 @@ int cron_store_mark_dispatched(struct cron_store *store, const char *id, time_t 
 
 static int cron_job_matches_scope(const struct cron_job *j, const char *channel, const char *peer) {
     if (channel && channel[0]) {
-        if (j->channel[0] && strcmp(j->channel, channel) != 0) return 0;
+        if (strcmp(j->channel, channel) != 0) return 0;
     }
     if (peer && peer[0]) {
         if (strcmp(j->peer, peer) != 0) return 0;
@@ -576,7 +624,6 @@ static cJSON *build_cron_parameters(void) {
 
 static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
                                const _Atomic int *cancel) {
-    (void)cancel;
     struct cron_store *s = (struct cron_store *)ctx;
     cJSON *args = (args_json && args_json[0]) ? cJSON_Parse(args_json) : cJSON_CreateObject();
     if (!args) {
@@ -702,6 +749,12 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
             return tools_make_error_json("cron prompt too long (max %zu bytes)",
                                          sizeof(s->jobs[0].prompt) - 1);
         }
+        if (!cJSON_IsString(ch_j) || !ch_j->valuestring[0] ||
+            (cexpr_j && (!cJSON_IsString(cexpr_j) || strlen(cexpr_j->valuestring) >= sizeof(s->jobs[0].cron_expr)))) {
+            cJSON_Delete(args);
+            if (is_error) *is_error = 1;
+            return tools_make_error_json("invalid cron channel or expression");
+        }
         if ((name_j && cJSON_IsString(name_j) && name_j->valuestring &&
              strlen(name_j->valuestring) >= sizeof(s->jobs[0].name)) ||
             (ch_j && cJSON_IsString(ch_j) && ch_j->valuestring &&
@@ -729,7 +782,7 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
         } else {
             if (cJSON_IsNumber(at_j)) {
                 double v = cJSON_GetNumberValue(at_j);
-                if (!(v >= 1.0 && v <= (double)CRON_MAX_DELAY_SEC)) {
+                if (floor(v) != v || !(v >= 1.0 && v <= (double)CRON_MAX_DELAY_SEC)) {
                     cJSON_Delete(args);
                     if (is_error) *is_error = 1;
                     return tools_make_error_json("at_sec out of range (1..%d)", CRON_MAX_DELAY_SEC);
@@ -738,7 +791,7 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
             }
             if (cJSON_IsNumber(every_j)) {
                 double v = cJSON_GetNumberValue(every_j);
-                if (!(v >= (double)CRON_MIN_EVERY_SEC && v <= (double)CRON_MAX_DELAY_SEC)) {
+                if (floor(v) != v || !(v >= (double)CRON_MIN_EVERY_SEC && v <= (double)CRON_MAX_DELAY_SEC)) {
                     cJSON_Delete(args);
                     if (is_error) *is_error = 1;
                     return tools_make_error_json("every_sec out of range (%d..%d)",
@@ -752,21 +805,37 @@ static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
                 return tools_make_error_json("cron add requires at_sec (>= 1), every_sec (>= %d), or cron_expr",
                                              CRON_MIN_EVERY_SEC);
             }
-            first_run = now + (every_sec > 0 ? every_sec : at_sec);
+            if (__builtin_add_overflow(now, every_sec > 0 ? every_sec : at_sec, &first_run)) {
+                cJSON_Delete(args);
+                if (is_error) *is_error = 1;
+                return tools_make_error_json("cron time overflow");
+            }
         }
 
         char new_id[32];
         pthread_mutex_lock(&s->mu);
+        if (cancel && atomic_load_explicit(cancel, memory_order_relaxed)) {
+            pthread_mutex_unlock(&s->mu);
+            cJSON_Delete(args);
+            if (is_error) *is_error = 1;
+            return tools_make_error_json("cron cancelled");
+        }
         if (s->count >= CRON_MAX_JOBS) {
             pthread_mutex_unlock(&s->mu);
             cJSON_Delete(args);
             if (is_error) *is_error = 1;
             return tools_make_error_json("max cron jobs reached (%d)", CRON_MAX_JOBS);
         }
+        int collision;
+        do {
+            snprintf(new_id, sizeof(new_id), "job_%lu", s->next_seq++);
+            collision = 0;
+            for (size_t i = 0; i < s->count; i++)
+                if (strcmp(new_id, s->jobs[i].id) == 0) collision = 1;
+        } while (collision);
         struct cron_job *j = &s->jobs[s->count++];
         memset(j, 0, sizeof(*j));
-        snprintf(j->id, sizeof(j->id), "job_%lu", s->next_seq++);
-        snprintf(new_id, sizeof(new_id), "%s", j->id);
+        snprintf(j->id, sizeof(j->id), "%s", new_id);
         snprintf(j->name, sizeof(j->name), "%s",
                  (cJSON_IsString(name_j) && name_j->valuestring && name_j->valuestring[0])
                      ? name_j->valuestring

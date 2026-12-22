@@ -512,6 +512,13 @@ static void test_fs_tools_and_sandbox(void) {
     TEST_ASSERT(r != NULL && err == 0);
     free(r);
 
+    char binary_path[640];
+    snprintf(binary_path, sizeof(binary_path), "%s/binary", ws);
+    test_write_file(binary_path, "中文\xff\xed\xa0\x80\xf0\x9f");
+    r = tools_execute_blocking(reg, "read_file", "{\"path\":\"binary\"}", &err);
+    TEST_ASSERT(r && !err && strstr(r, "中文??????"));
+    free(r);
+
     r = tools_execute_blocking(reg, "read_file", "{\"path\":\"memory/MEMORY.md\"}", &err);
     TEST_ASSERT(r != NULL && err == 0 && strstr(r, "hello world!") != NULL);
     free(r);
@@ -915,6 +922,21 @@ static void test_cron_loader_fifo_oversized_and_long_list(void) {
     cron_store_destroy(store);
     TEST_ASSERT(unlink(jobs_path) == 0);
 
+    /* Never overwrite an unreadable store with a new, partial task set. */
+    test_write_file(jobs_path, "[{\"id\":\"job_1\"");
+    store = cron_store_create(ws);
+    struct tool_registry *broken = tools_registry_create();
+    TEST_ASSERT(store && broken && cron_register_tool(broken, store) == 0);
+    int failed = 0;
+    char *result = tools_execute_blocking(broken, "cron",
+        "{\"action\":\"add\",\"channel\":\"tui\",\"prompt\":\"x\",\"at_sec\":1}", &failed);
+    TEST_ASSERT(result && failed);
+    free(result);
+    struct stat st;
+    TEST_ASSERT(stat(jobs_path, &st) == 0 && st.st_size == (off_t)strlen("[{\"id\":\"job_1\""));
+    tools_destroy(broken);
+    cron_store_destroy(store);
+
     /* Oversized JSON entry is skipped; many max-size entries list without truncation. */
     cJSON *arr = cJSON_CreateArray();
     TEST_ASSERT(arr != NULL);
@@ -980,13 +1002,13 @@ static void test_cron_loader_fifo_oversized_and_long_list(void) {
     memset(big, 'x', 64);
     big[64] = '\0';
     snprintf(args, sizeof(args),
-             "{\"action\":\"add\",\"name\":\"%s\",\"prompt\":\"p\",\"at_sec\":10}", big);
+             "{\"action\":\"add\",\"name\":\"%s\",\"prompt\":\"p\",\"channel\":\"tui\",\"at_sec\":10}", big);
     r = tools_execute_blocking(reg, "cron", args, &is_err);
     TEST_ASSERT(r != NULL && is_err == 1 && strstr(r, "too long") != NULL);
     free(r);
 
-    memset(big, 'x', 32);
-    big[32] = '\0';
+    memset(big, 'x', 80);
+    big[80] = '\0';
     snprintf(args, sizeof(args),
              "{\"action\":\"add\",\"prompt\":\"p\",\"channel\":\"%s\",\"at_sec\":10}", big);
     r = tools_execute_blocking(reg, "cron", args, &is_err);
@@ -996,7 +1018,7 @@ static void test_cron_loader_fifo_oversized_and_long_list(void) {
     memset(big, 'x', 128);
     big[128] = '\0';
     snprintf(args, sizeof(args),
-             "{\"action\":\"add\",\"prompt\":\"p\",\"peer\":\"%s\",\"at_sec\":10}", big);
+             "{\"action\":\"add\",\"prompt\":\"p\",\"peer\":\"%s\",\"channel\":\"tui\",\"at_sec\":10}", big);
     r = tools_execute_blocking(reg, "cron", args, &is_err);
     TEST_ASSERT(r != NULL && is_err == 1 && strstr(r, "too long") != NULL);
     free(r);

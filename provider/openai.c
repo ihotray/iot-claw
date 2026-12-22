@@ -481,11 +481,24 @@ static void on_http_done(void *userdata, const struct http_response *resp) {
     } else if (resp->truncated) {
         res.error = strdup("response truncated");
     } else {
-        res = openai_parse_response(resp->status, resp->body, resp->body_len);
-        if (res.error) {
-            char *redacted = secret_redact_dup(redact_key, res.error);
-            free(res.error);
-            res.error = redacted;
+        if ((resp->status < 200 || resp->status >= 300) && resp->body && redact_key && *redact_key) {
+            /* Match against the original bytes. Repeated replacements can shorten
+             * the output, so a fixed input window is not sufficient. */
+            char safe[300];
+            size_t used = 0, key_len = strlen(redact_key);
+            for (size_t i = 0; i < resp->body_len && used < sizeof(safe);) {
+                if (key_len <= resp->body_len - i && memcmp(resp->body + i, redact_key, key_len) == 0) {
+                    if (sizeof(safe) - used < 3) break;
+                    memcpy(safe + used, "***", 3);
+                    used += 3;
+                    i += key_len;
+                } else {
+                    safe[used++] = resp->body[i++];
+                }
+            }
+            res = openai_parse_response(resp->status, safe, used);
+        } else {
+            res = openai_parse_response(resp->status, resp->body, resp->body_len);
         }
     }
     unlink_call(p, pc);

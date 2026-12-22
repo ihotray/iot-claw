@@ -935,7 +935,7 @@ struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_conf
     const char *state_dir = cfg->sessions_dir[0] ? cfg->sessions_dir : cfg->workspace;
     if (state_dir[0]) {
         (void)fs_mkdir_p(state_dir);
-        (void)wechat_sync_buf_path(state_dir, cfg->wechat.account_id,
+        (void)wechat_sync_buf_path(state_dir, cfg->wechat.account_id[0] ? cfg->wechat.account_id : cfg->wechat.token,
                                   w->sync_buf_path, sizeof(w->sync_buf_path));
     }
     w->ch.ops = &s_wechat_ops;

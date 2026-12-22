@@ -293,7 +293,9 @@ static int cmp_skill(const void *a, const void *b) {
     return strcmp(sa->name, sb->name);
 }
 
-struct skills *skills_load(const char *workspace) {
+static struct skills *load_skills(const char *workspace, const char *replace_id,
+                                  const char *replacement) {
+    int included = 0;
     struct skills *sk = (struct skills *)calloc(1, sizeof(*sk));
     if (!sk) return NULL;
     if (!workspace || !workspace[0]) return sk;
@@ -301,16 +303,20 @@ struct skills *skills_load(const char *workspace) {
     char dirpath[1300];
     snprintf(dirpath, sizeof(dirpath), "%s/skills", workspace);
     DIR *dir = opendir(dirpath);
-    if (!dir) return sk;
+    if (!dir) {
+        if (!replace_id) return sk;
+        free(sk);
+        return NULL;
+    }
 
     size_t total_bytes = 0;
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (sk->count >= SKILLS_MAX_COUNT) break;
         char path[1800];
         snprintf(path, sizeof(path), "%s/%s/SKILL.md", dirpath, de->d_name);
-        char *content = read_file(path);
+        int replace = replace_id && strcmp(de->d_name, replace_id) == 0;
+        char *content = replace ? strdup(replacement) : read_file(path);
         if (!content) continue;
 
         struct skill item = {0};
@@ -323,10 +329,12 @@ struct skills *skills_load(const char *workspace) {
             continue;
         }
         size_t item_bytes = strlen(item.name) + strlen(item.description) + strlen(item.body) + 1;
-        if (item_bytes > SKILLS_MAX_TOTAL_BYTES - total_bytes) {
+        if (sk->count >= SKILLS_MAX_COUNT || item_bytes > SKILLS_MAX_TOTAL_BYTES - total_bytes) {
             free(item.name);
             free(item.description);
             free(item.body);
+            included = 0;
+            if (!replace_id) fprintf(stderr, "skills: capacity or allocation limit reached at %s\n", de->d_name);
             break;
         }
         struct skill *grown = (struct skill *)realloc(sk->items, (sk->count + 1) * sizeof(*sk->items));
@@ -334,15 +342,33 @@ struct skills *skills_load(const char *workspace) {
             free(item.name);
             free(item.description);
             free(item.body);
+            included = 0;
+            if (!replace_id) fprintf(stderr, "skills: capacity or allocation limit reached at %s\n", de->d_name);
             break;
         }
         sk->items = grown;
         sk->items[sk->count++] = item;
         total_bytes += item_bytes;
+        if (replace) included = 1;
     }
     closedir(dir);
+    if (replace_id && !included) {
+        skills_destroy(sk);
+        return NULL;
+    }
     if (sk->count > 1) qsort(sk->items, sk->count, sizeof(*sk->items), cmp_skill);
     return sk;
+}
+
+struct skills *skills_load(const char *workspace) {
+    return load_skills(workspace, NULL, NULL);
+}
+
+int skills_can_update(const char *workspace, const char *id, const char *content) {
+    struct skills *preview = load_skills(workspace, id, content);
+    if (!preview) return 0;
+    skills_destroy(preview);
+    return 1;
 }
 
 void skills_destroy(struct skills *skills) {

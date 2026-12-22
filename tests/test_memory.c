@@ -4,6 +4,8 @@
 #include "utils/fs_util.h"
 
 #include <sys/stat.h>
+#include <signal.h>
+#include <sys/resource.h>
 
 static cJSON *make_msg(const char *role, const char *content) {
     cJSON *o = cJSON_CreateObject();
@@ -633,7 +635,36 @@ static void test_compaction_persist_failure_rolls_back(void) {
     test_remove_tree(ws);
 }
 
+static void test_short_write_preserves_next_turn(void) {
+    char ws[512], path[640];
+    test_make_tmpdir(ws, sizeof(ws));
+    snprintf(path, sizeof(path), "%s/short.jsonl", ws);
+    struct memory *mem = memory_create(ws, "short", 20);
+    cJSON *turn = make_pair("user", "answer");
+    struct rlimit old, limit;
+    TEST_ASSERT(mem && getrlimit(RLIMIT_FSIZE, &old) == 0);
+    limit = old;
+    limit.rlim_cur = 12;
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    TEST_ASSERT(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+    int rc = memory_append_turn(mem, turn);
+    TEST_ASSERT(setrlimit(RLIMIT_FSIZE, &old) == 0);
+    signal(SIGXFSZ, handler);
+    struct stat st;
+    TEST_ASSERT(rc != 0 && stat(path, &st) == 0 && st.st_size == 0);
+    TEST_ASSERT(memory_history_count(mem) == 0);
+    test_write_file(path, "{\"role\":\"use");
+    TEST_ASSERT(memory_append_turn(mem, turn) == 0);
+    memory_destroy(mem);
+    mem = memory_create(ws, "short", 20);
+    TEST_ASSERT(mem && memory_history_count(mem) == 2);
+    memory_destroy(mem);
+    cJSON_Delete(turn);
+    test_remove_tree(ws);
+}
+
 int main(void) {
+    test_short_write_preserves_next_turn();
     test_create_sanitize_append_reload();
     test_peer_filenames_collision_free_and_bounded();
     test_trim_by_complete_turns();

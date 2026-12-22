@@ -34,6 +34,7 @@ struct channel {
     struct channel_callbacks cb;
     const char *inbound_peer;
     int in_inbound;
+    char scope[80]; /* Immutable routing identity, including remote account. */
 };
 
 void channel_set_callbacks(struct channel *ch, struct channel_callbacks cb);

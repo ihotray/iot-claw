@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "provider/openai.h"
+#include "extension/skills.h"
 #include "secret.h"
 #include "utils/cJSON.h"
 #include "utils/fs_util.h"
@@ -25,6 +26,7 @@
 #define GW_LOG_DEFAULT_DURATION_SEC 1800
 #define GW_LOG_MAX_DURATION_SEC 86400
 #define GW_LOG_REASON_MAX 256
+#define GW_STATE_MAX_BYTES 65536
 #define GW_SKILL_MAX_BYTES (64 * 1024)
 #define GW_PROMPT_MIN_BYTES 100
 #define GW_PROMPT_MAX_BYTES 8192
@@ -528,9 +530,9 @@ static void on_ping_done(void *userdata, const struct http_response *resp) {
             } else {
                 snprintf(raw_err, sizeof(raw_err), "HTTP %d", resp->status);
             }
-            char *safe = secret_redact_dup(ping->api_key, raw_err);
+            char *safe = secret_redact_dup(ping->api_key, resp && resp->error ? resp->error : raw_err);
             cJSON_AddStringToObject(res, "status", "failed");
-            cJSON_AddStringToObject(res, "error", safe ? safe : raw_err);
+            cJSON_AddStringToObject(res, "error", safe ? safe : "request failed");
             free(safe);
             reply_json(ping->client_conn, 200, res);
         }
@@ -905,20 +907,19 @@ static int decode_base64_alloc(const char *b64, size_t max_decoded, char **out_b
     return 0;
 }
 
-static void fsync_parent_dir(const char *path) {
+static int fsync_parent_dir(const char *path) {
     const char *slash = strrchr(path, '/');
-    if (!slash) return;
-    size_t len = (size_t)(slash - path);
+    size_t len = slash ? (size_t)(slash - path) : 1;
     if (len == 0) len = 1;
-    char dir[768];
-    if (len >= sizeof(dir)) return;
-    memcpy(dir, path, len);
-    dir[len] = '\0';
+    char dir[PATH_MAX];
+    if (len >= sizeof(dir)) return -1;
+    memcpy(dir, slash ? path : ".", len);
+    dir[len] = 0;
     int dfd = open(dir, O_RDONLY | O_DIRECTORY);
-    if (dfd >= 0) {
-        (void)fsync(dfd);
-        close(dfd);
-    }
+    if (dfd < 0) return -1;
+    int rc = fsync(dfd);
+    close(dfd);
+    return rc;
 }
 
 static int write_file_atomic(const char *path, const char *data, size_t len) {
@@ -933,8 +934,8 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
     int err = 0;
     while (off < len) {
         ssize_t w = write(fd, data + off, len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
             err = 1;
             break;
         }
@@ -946,8 +947,7 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
         unlink(tmp);
         return -1;
     }
-    fsync_parent_dir(path);
-    return 0;
+    return fsync_parent_dir(path) == 0 ? 0 : -2; /* -2 means rename already happened. */
 }
 
 static int path_within_root_gw(const char *root, const char *cand) {
@@ -1026,7 +1026,7 @@ static cJSON *load_version_state(const struct gateway *gw, char *err, size_t err
         return NULL;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > 65536) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > GW_STATE_MAX_BYTES) {
         close(fd);
         snprintf(err, errlen, "invalid gateway version state file");
         return NULL;
@@ -1049,13 +1049,13 @@ static cJSON *load_version_state(const struct gateway *gw, char *err, size_t err
         off += (size_t)n;
     }
     close(fd);
-    if (off != sz) {
+    if (off != sz || memchr(buf, 0, sz)) {
         free(buf);
         snprintf(err, errlen, "invalid gateway version state file");
         return NULL;
     }
     buf[sz] = '\0';
-    cJSON *root = cJSON_ParseWithLength(buf, sz);
+    cJSON *root = cJSON_ParseWithLengthOpts(buf, sz + 1, NULL, 1);
     free(buf);
     if (!cJSON_IsObject(root)) {
         cJSON_Delete(root);
@@ -1077,7 +1077,7 @@ static int save_version_state(const struct gateway *gw, const cJSON *state, char
         return -1;
     }
     size_t len = strlen(json);
-    int rc = write_file_atomic(path, json, len);
+    int rc = len > GW_STATE_MAX_BYTES ? -1 : write_file_atomic(path, json, len);
     cJSON_free(json);
     if (rc != 0) {
         snprintf(err, errlen, "failed to persist gateway version state");
@@ -1086,120 +1086,71 @@ static int save_version_state(const struct gateway *gw, const cJSON *state, char
     return 0;
 }
 
-static int version_state_last(const cJSON *state, int is_prompt, const char *skill_id,
-                              const char **last, char *err, size_t errlen) {
-    *last = NULL;
-    if (is_prompt) {
-        const cJSON *cur = cJSON_GetObjectItemCaseSensitive(state, "prompt");
-        if (!cur) return 0;
-        if (!cJSON_IsString(cur) || !cur->valuestring) {
-            snprintf(err, errlen, "corrupt gateway version state");
-            return -1;
+/* The durable pending entry is a version floor. After a crash only the same
+ * authenticated request can finish that version. Never store a usable signature. */
+static int apply_update(struct gateway *gw, struct mg_connection *c, const char *path,
+                        const char *skill_id, const char *version, const char *signature,
+                        const char *content, size_t len) {
+    cJSON *state = NULL, *previous = NULL, *map = NULL;
+    const char *key = skill_id ? skill_id : "prompt";
+    char err[256] = "failed to prepare gateway version state";
+    int status = 500, ok = 0;
+    if (signature) {
+        state = load_version_state(gw, err, sizeof(err));
+        if (!state) goto done;
+        previous = cJSON_Duplicate(state, 1);
+        if (!previous) goto done;
+        map = state;
+        if (skill_id) {
+            map = cJSON_GetObjectItemCaseSensitive(state, "skills");
+            if (!map) map = cJSON_AddObjectToObject(state, "skills");
+            if (!cJSON_IsObject(map)) goto done;
         }
-        *last = cur->valuestring;
-        return 0;
+        char fingerprint[65];
+        sha256_hex((const unsigned char *)signature, strlen(signature), fingerprint);
+        const cJSON *cur = cJSON_GetObjectItemCaseSensitive(map, key);
+        if (cur) {
+            const cJSON *last = cJSON_IsObject(cur) ? cJSON_GetObjectItemCaseSensitive(cur, "version") : cur;
+            const cJSON *pending = cJSON_GetObjectItemCaseSensitive(cur, "pending");
+            if (!cJSON_IsString(last) || (cJSON_IsObject(cur) && !cJSON_IsString(pending))) goto done;
+            int cmp = version_cmp(version, last->valuestring);
+            if (cmp < 0 || (cmp == 0 && (!cJSON_IsString(pending) ||
+                                         strcmp(pending->valuestring, fingerprint) != 0))) {
+                status = 409;
+                snprintf(err, sizeof(err), "version must be greater than previously applied version");
+                goto done;
+            }
+            cJSON_DeleteItemFromObjectCaseSensitive(map, key);
+        }
+        cJSON *intent = cJSON_AddObjectToObject(map, key);
+        if (!intent || !cJSON_AddStringToObject(intent, "version", version) ||
+            !cJSON_AddStringToObject(intent, "pending", fingerprint) ||
+            save_version_state(gw, state, err, sizeof(err)) != 0) goto done;
     }
-    const cJSON *skills = cJSON_GetObjectItemCaseSensitive(state, "skills");
-    if (!skills) return 0;
-    if (!cJSON_IsObject(skills)) {
-        snprintf(err, errlen, "corrupt gateway version state");
-        return -1;
+    int rc = 0;
+    if (path && content) rc = write_file_atomic(path, content, len);
+    else if (path) {
+        if (unlink(path) == 0) rc = fsync_parent_dir(path) == 0 ? 0 : -2;
+        else if (errno != ENOENT) rc = -1;
     }
-    const cJSON *cur = cJSON_GetObjectItemCaseSensitive(skills, skill_id);
-    if (!cur) return 0;
-    if (!cJSON_IsString(cur) || !cur->valuestring) {
-        snprintf(err, errlen, "corrupt gateway version state");
-        return -1;
+    if (rc != 0) {
+        snprintf(err, sizeof(err), "failed to %s %s", content ? "write" : "delete",
+                 skill_id ? "skill file" : "custom system prompt");
+        /* Keep the intent on uncertain durability. The new file may already be visible. */
+        if (previous && rc == -1) (void)save_version_state(gw, previous, err, sizeof(err));
+        goto done;
     }
-    *last = cur->valuestring;
-    return 0;
-}
-
-/* Returns 0 when version can be applied, 1 on replay/rollback, -1 on internal error. */
-static int version_check(const struct gateway *gw, int is_prompt, const char *skill_id,
-                         const char *version, char *err, size_t errlen) {
-    if (!version || !version[0]) {
-        snprintf(err, errlen, "payload.version must not be empty when signing is enabled");
-        return -1;
+    if (state) {
+        cJSON_DeleteItemFromObjectCaseSensitive(map, key);
+        if (!cJSON_AddStringToObject(map, key, version) ||
+            save_version_state(gw, state, err, sizeof(err)) != 0) goto done;
     }
-    cJSON *state = load_version_state(gw, err, errlen);
-    if (!state) return -1;
-    const char *last = NULL;
-    if (version_state_last(state, is_prompt, skill_id, &last, err, errlen) != 0) {
-        cJSON_Delete(state);
-        return -1;
-    }
-    if (last && version_cmp(version, last) <= 0) {
-        cJSON_Delete(state);
-        snprintf(err, errlen, "version must be greater than previously applied version");
-        return 1;
-    }
+    ok = 1;
+done:
+    cJSON_Delete(previous);
     cJSON_Delete(state);
-    return 0;
-}
-
-static int version_record(struct gateway *gw, int is_prompt, const char *skill_id,
-                          const char *version, char *err, size_t errlen) {
-    if (!version || !version[0]) {
-        snprintf(err, errlen, "payload.version must not be empty when signing is enabled");
-        return -1;
-    }
-    cJSON *state = load_version_state(gw, err, errlen);
-    if (!state) return -1;
-    cJSON *v = cJSON_CreateString(version);
-    if (!v) {
-        cJSON_Delete(state);
-        snprintf(err, errlen, "out of memory");
-        return -1;
-    }
-    if (is_prompt) {
-        if (cJSON_GetObjectItemCaseSensitive(state, "prompt")) {
-            if (!cJSON_ReplaceItemInObjectCaseSensitive(state, "prompt", v)) {
-                cJSON_Delete(v);
-                cJSON_Delete(state);
-                snprintf(err, errlen, "out of memory");
-                return -1;
-            }
-        } else if (!cJSON_AddItemToObject(state, "prompt", v)) {
-            cJSON_Delete(v);
-            cJSON_Delete(state);
-            snprintf(err, errlen, "out of memory");
-            return -1;
-        }
-    } else {
-        cJSON *skills = cJSON_GetObjectItemCaseSensitive(state, "skills");
-        if (skills && !cJSON_IsObject(skills)) {
-            cJSON_Delete(v);
-            cJSON_Delete(state);
-            snprintf(err, errlen, "corrupt gateway version state");
-            return -1;
-        }
-        if (!skills) {
-            skills = cJSON_AddObjectToObject(state, "skills");
-            if (!skills) {
-                cJSON_Delete(v);
-                cJSON_Delete(state);
-                snprintf(err, errlen, "out of memory");
-                return -1;
-            }
-        }
-        if (cJSON_GetObjectItemCaseSensitive(skills, skill_id)) {
-            if (!cJSON_ReplaceItemInObjectCaseSensitive(skills, skill_id, v)) {
-                cJSON_Delete(v);
-                cJSON_Delete(state);
-                snprintf(err, errlen, "out of memory");
-                return -1;
-            }
-        } else if (!cJSON_AddItemToObject(skills, skill_id, v)) {
-            cJSON_Delete(v);
-            cJSON_Delete(state);
-            snprintf(err, errlen, "out of memory");
-            return -1;
-        }
-    }
-    int rc = save_version_state(gw, state, err, errlen);
-    cJSON_Delete(state);
-    return rc;
+    if (!ok) reply_error(c, status, err);
+    return ok;
 }
 
 static int check_update_signature(const char *key, const char *kind, const char *operation,
@@ -1232,7 +1183,7 @@ static int prepare_skill_paths(const struct claw_config *cfg, const char *skill_
         if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -1;
     } else if (errno == ENOENT) {
         if (!for_write) return 0;
-        if (mkdir(skills_path, 0755) != 0) return -1;
+        if (mkdir(skills_path, 0755) != 0 || fsync_parent_dir(skills_path) != 0) return -1;
     } else {
         return -1;
     }
@@ -1246,7 +1197,7 @@ static int prepare_skill_paths(const struct claw_config *cfg, const char *skill_
         if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -1;
     } else if (errno == ENOENT) {
         if (!for_write) return 0;
-        if (mkdir(dir_path, 0755) != 0) return -1;
+        if (mkdir(dir_path, 0755) != 0 || fsync_parent_dir(dir_path) != 0) return -1;
     } else {
         return -1;
     }
@@ -1343,29 +1294,9 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
             reply_error(c, 400, "unsafe or invalid skill path");
             return;
         }
-        if (signing) {
-            int vrc = version_check(gw, 0, skill_id, version, err, sizeof(err));
-            if (vrc == 1) {
-                reply_error(c, 409, err);
-                return;
-            }
-            if (vrc < 0) {
-                reply_error(c, 500, err);
-                return;
-            }
-        }
-        if (exists) {
-            if (unlink(file_path) != 0 && errno != ENOENT) {
-                reply_error(c, 500, "failed to delete skill file");
-                return;
-            }
-            fsync_parent_dir(file_path);
-            (void)rmdir(dir_path);
-        }
-        if (signing && version_record(gw, 0, skill_id, version, err, sizeof(err)) != 0) {
-            reply_error(c, 500, err[0] ? err : "failed to persist gateway version state");
-            return;
-        }
+        if (!apply_update(gw, c, exists ? file_path : NULL, skill_id, version,
+                          signing ? signature : NULL, NULL, 0)) return;
+        if (exists) (void)rmdir(dir_path);
     } else {
         const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
         if (!cJSON_IsString(content_j) || !content_j->valuestring) {
@@ -1383,19 +1314,6 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
             reply_error(c, 401, "invalid signature");
             return;
         }
-        if (signing) {
-            int vrc = version_check(gw, 0, skill_id, version, err, sizeof(err));
-            if (vrc == 1) {
-                free(decoded);
-                reply_error(c, 409, err);
-                return;
-            }
-            if (vrc < 0) {
-                free(decoded);
-                reply_error(c, 500, err);
-                return;
-            }
-        }
         int exists = 0;
         if (prepare_skill_paths(cfg, skill_id, 1, dir_path, sizeof(dir_path), file_path,
                                 sizeof(file_path), &exists) != 0) {
@@ -1403,16 +1321,15 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
             reply_error(c, 400, "unsafe or invalid skill path");
             return;
         }
-        if (write_file_atomic(file_path, decoded, decoded_len) != 0) {
+        if (strlen(decoded) != decoded_len || !skills_can_update(cfg->workspace, skill_id, decoded)) {
             free(decoded);
-            reply_error(c, 500, "failed to write skill file");
+            reply_error(c, 422, "invalid skill or skill capacity exceeded");
             return;
         }
+        int applied = apply_update(gw, c, file_path, skill_id, version,
+                                   signing ? signature : NULL, decoded, decoded_len);
         free(decoded);
-        if (signing && version_record(gw, 0, skill_id, version, err, sizeof(err)) != 0) {
-            reply_error(c, 500, err[0] ? err : "failed to persist gateway version state");
-            return;
-        }
+        if (!applied) return;
     }
 
     err[0] = '\0';
@@ -1491,26 +1408,8 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
             reply_error(c, 400, "unsafe or invalid system prompt path");
             return;
         }
-        if (signing) {
-            int vrc = version_check(gw, 1, NULL, version, err, sizeof(err));
-            if (vrc == 1) {
-                reply_error(c, 409, err);
-                return;
-            }
-            if (vrc < 0) {
-                reply_error(c, 500, err);
-                return;
-            }
-        }
-        if (unlink(prompt_path) != 0 && errno != ENOENT) {
-            reply_error(c, 500, "failed to delete custom system prompt");
-            return;
-        }
-        fsync_parent_dir(prompt_path);
-        if (signing && version_record(gw, 1, NULL, version, err, sizeof(err)) != 0) {
-            reply_error(c, 500, err[0] ? err : "failed to persist gateway version state");
-            return;
-        }
+        if (!apply_update(gw, c, prompt_path, NULL, version,
+                          signing ? signature : NULL, NULL, 0)) return;
     } else {
         const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
         if (!cJSON_IsString(content_j) || !content_j->valuestring) {
@@ -1545,34 +1444,15 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
             reply_error(c, 401, "invalid signature");
             return;
         }
-        if (signing) {
-            int vrc = version_check(gw, 1, NULL, version, err, sizeof(err));
-            if (vrc == 1) {
-                free(decoded);
-                reply_error(c, 409, err);
-                return;
-            }
-            if (vrc < 0) {
-                free(decoded);
-                reply_error(c, 500, err);
-                return;
-            }
-        }
         if (prepare_prompt_path(prompt_path, 1) != 0) {
             free(decoded);
             reply_error(c, 400, "unsafe or invalid system prompt path");
             return;
         }
-        if (write_file_atomic(prompt_path, decoded, decoded_len) != 0) {
-            free(decoded);
-            reply_error(c, 500, "failed to write custom system prompt");
-            return;
-        }
+        int applied = apply_update(gw, c, prompt_path, NULL, version,
+                                   signing ? signature : NULL, decoded, decoded_len);
         free(decoded);
-        if (signing && version_record(gw, 1, NULL, version, err, sizeof(err)) != 0) {
-            reply_error(c, 500, err[0] ? err : "failed to persist gateway version state");
-            return;
-        }
+        if (!applied) return;
     }
 
     if (gw->hooks.on_prompt_changed) {
