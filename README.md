@@ -223,12 +223,14 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 与企业微信通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。对 `429 / 502 / 503 / 504` 瞬态错误在未开始流式输出前自动退避重试最多 2 次。
 - HTTPS 默认使用 mongoose 的 wolfSSL 后端（`MG_TLS_WOLFSSL`，也可通过 `make TLS=mbedtls|openssl|builtin` 切换）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖系统 CA 文件）。
+- **工作区单实例**　TUI 和 daemon 启动时都对工作区目录取得独占锁。同一目录已在使用时，第二个进程会报错退出。退出或进程被终止后，系统释放锁。需要并行运行时，请为各进程分配独立的工作区和会话目录。
 - `workspace` 下包含 `AGENT.md`（系统提示词，不存在时回退内置默认提示词）、`SOUL.md`（助手人格与原则，可选）、`USER.md`（用户画像与偏好，可选）、`memory/MEMORY.md`（跨会话长期记忆，可选，上限 2 KB、超限时保留最新内容，也兼容 `workspace/MEMORY.md`，修改后下一轮对话自动热加载）、`skills/`、`tools/`、运行时自动创建的 `cron/jobs.json`（持久化定时任务）和 `sessions/`（JSONL 会话历史与微信同步游标）；`sessions_dir` 可单独配置会话文件目录，留空时默认 `<workspace>/sessions`。
-- 内置工具包含受限在 `workspace/` 目录内的 `read_file` / `write_file`（防 `..` 与符号链接逃逸，即使关闭 `shell` 也能安全更新 `USER.md` / `memory/MEMORY.md`）、持久化定时任务 `cron`（支持 `add` 的一次性 `at_sec`、周期 `every_sec` 与 5 字段日历表达式 `cron_expr` 如 `"0 9 * * *"`，自动绑定当前会话 `channel`/`peer` 并在到期时定向推送；支持 `list`、`remove`，由主循环 1 秒定时器在目标通道空闲时触发执行），以及可选的 `shell` 与 Lua 沙箱工具。
+- 内置工具包含受限在 `workspace/` 目录内的 `read_file` / `write_file`（防 `..` 与符号链接逃逸，即使关闭 `shell` 也能安全更新 `USER.md` / `memory/MEMORY.md`）、持久化定时任务 `cron`（支持 `add` 的一次性 `at_sec`、周期 `every_sec` 与 5 字段日历表达式 `cron_expr` 如 `"0 9 * * *"`，自动绑定当前会话 `channel`/`peer` 并在到期时定向推送；支持 `list`、`remove`，由主循环 1 秒定时器在目标通道运行且会话空闲时触发执行），以及可选的 `shell` 与 Lua 沙箱工具。
 - `max_history_messages`（默认 128）与 `max_history_bytes`（默认 65536，范围 4096..1048576）共同作为会话历史高水位阈值：任意一项达到高水位时，下一轮请求前自动调用一次模型将前半段旧轮次摘要压缩为一条摘要对话并落盘，同时保留约 50% 的最新完整轮次作为低水位窗口，使后续多轮保持纯尾部追加以提升大模型 Prompt Cache 命中率；若摘要调用失败则自动回退为按完整轮次滑动裁剪。单条进入上下文的 `tool_result` 上限为 16 KB（UTF-8 安全截断），若仍遇到模型返回上下文超限错误，会自动按完整轮次应急丢弃前半段旧历史并重试一次。系统提示词每次固定位于 `messages[0]`，不受压缩影响。磁盘 JSONL 超过阈值（`max_history_messages * 4` 行或 4 MiB）或完成摘要压缩时原子重写，启动时读取尾部 8 MiB（跨边界行向前对齐到行首）；`/clear` 清空当前通道会话文件。
 - MQTT 的回复主题或 Hermit 客户端 ID、微信的用户 ID、企业微信的聊天或用户 ID 分别作为 peer。网络会话文件名由通道身份、配置的会话名和独立的 peer 摘要组成，格式为 `net-会话摘要-peer摘要.jsonl`。无 peer 时省略最后一段。TUI 沿用原会话名，以 `net-` 开头的 TUI 名称会加上 `net-tui-` 前缀。
 - 微信按 `account_id` 隔离历史、同步游标和定时任务。没有账号 ID，或环境变量替换了配置中已绑定的 token 时，采用 token 派生的标识，此时更换 token 会开启新会话。企业微信按服务地址和 bot ID 隔离。经典 MQTT 按 broker、客户端 ID、用户名和收发主题隔离。Hermit MQTT 按 broker、agent ID 和主题前缀隔离。
 - **升级注意**　旧网络会话文件保留在原目录，不自动导入。旧版只记录通道名称的网络任务无法确认账号归属，保留在 `cron/jobs.json` 中且暂停派发，需要在对应账号下重新创建。切换账号后，其他账号的任务暂停，切回原身份后可继续执行。显式解绑微信会清除当前账号的任务。暂停的记录仍占用 32 个任务名额。
+- MQTT 未收到连接确认、通道离线或运行模式未启用目标通道时，任务保留到该通道恢复。daemon 不会消费 TUI 的任务。任务一旦被 Agent 接受就会推进调度。如果此后连接断开，系统不保证回复送达。任务文件原子替换后会同步目录，目录同步失败时保留当前任务状态并重试同步。
 - 定时任务的 `next_run` 使用整数 Unix 秒，`every_sec` 为 0 或 5 到 31536000 之间的整数。加载时跳过无效条目，缺少通道的任务不会自动交给其他通道。整个文件无法解析或有效任务超过容量时，拒绝覆盖原文件。修复文件后重启服务。
 - `shell.cwd` 留空时默认使用 `workspace` 目录；`shell.deny_patterns` 支持自定义禁止执行的命令子串列表（不配置时加载默认高危规则，配置为 `[]` 时关闭拦截，详见 `config.example.json`）。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON，非 JSON 或缺少 `prompt`/`text` 的纯文本按原样作为提示词），回复发布到 `resp_topic` 或指定 `reply_topic`；`client_id` 配置为空字符串时启动时生成随机 `iot-claw-...` 客户端 ID。
@@ -251,7 +253,7 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 
 ### Gateway HTTP IPC
 
-启用 `gateway.enabled` 后监听 `gateway.listen`（默认 `127.0.0.1:19980`），提供 `/health`、`/ready`、`/reload` 及 `POST /api/hermit/command`（`action` 字段选择 `log_level_switch`、`model_config`/`model_status`/`model_list`/`model_ping`、`weixin_qrcode`/`weixin_status`/`weixin_unbind`、`skill_update`、`prompt_update`、`security_policy_update`、`mqtt_connect`）。回环地址按设计免 Bearer 鉴权；非回环访问需配置 `gateway.auth_token`（或环境变量 `IOT_CLAW_GATEWAY_TOKEN`）并携带 `Authorization: Bearer <token>`；`/reload` 始终要求 Bearer token。修改 `api_base` 时必须显式提供 `api_key`，禁止沿用旧 Key 到新地址。`model_list` 返回 `models` 数组（含 `active` 标记与脱敏后的 `api_key`）、`count` 和 `active_model`。
+启用 `gateway.enabled` 后监听 `gateway.listen`（默认 `127.0.0.1:19980`），提供 `/health`、`/ready`、`/reload` 及 `POST /api/hermit/command`（`action` 字段选择 `log_level_switch`、`model_config`/`model_status`/`model_list`/`model_ping`、`weixin_qrcode`/`weixin_status`/`weixin_unbind`、`skill_update`、`prompt_update`、`update_status`、`security_policy_update`、`mqtt_connect`）。回环地址按设计免 Bearer 鉴权；非回环访问需配置 `gateway.auth_token`（或环境变量 `IOT_CLAW_GATEWAY_TOKEN`）并携带 `Authorization: Bearer <token>`；`/reload` 始终要求 Bearer token。修改 `api_base` 时必须显式提供 `api_key`，禁止沿用旧 Key 到新地址。`model_list` 返回 `models` 数组（含 `active` 标记与脱敏后的 `api_key`）、`count` 和 `active_model`。
 
 `skill_update` / `prompt_update` 配置 `gateway.skill_signing_key`（或 `prompt_signing_key`）后，`version` 必须非空且按目标严格递增（状态保存在 `<workspace>/.gateway_versions.json`）。签名原文为：
 
@@ -262,6 +264,14 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 其中 `kind` 为 `skill` 或 `prompt`，`target` 对 skill 为 `skill_id`、对 prompt 为空字符串，delete 操作的 `decoded_content` 按空字节串计算 SHA-256，最终以 HMAC-SHA256（hex）作为 `signature`。`security_policy_update` 仅支持 `commands.allow`、`commands.deny`、`prompt_guard.txt`；未实现的 `commands.user.allow`、`channels.role` 会被拒绝。`mqtt_connect` 的 `tls_ca`/`tls_cert`/`tls_key` 支持 PEM 字符串或文件路径；IP 字面量 broker 会省略 SNI 并依据证书 IP SAN 校验身份。
 
 签名更新先在工作区的 `.gateway_versions.json` 中原子写入待执行版本和请求指纹，再替换或删除内容文件，最后确认为已完成版本。状态文件读写上限均为 64 KiB。写入内容前发生错误时尝试恢复旧版本。若进程中断或最终确认失败，内容可能已生效，请使用完全相同的已签名请求重试，或提交更高版本。已确认的版本不能重复提交。
+
+网关启动时检查待确认记录。只有磁盘内容或删除结果与签名请求匹配时才自动确认，不会重放写入。密钥变更或文件内容不匹配时保留待确认记录。使用 `POST /api/hermit/command` 查询签名版本，省略 `payload.skill_id` 时查询系统提示词。
+
+```json
+{"action":"update_status","payload":{"skill_id":"weather"}}
+```
+
+返回的 `status` 为 `confirmed`（已确认）、`pending`（待确认）或 `unknown`（无版本记录），`version` 为对应版本或空字符串。查询不会返回签名或请求指纹。
 
 ## 对话命令与 TUI 使用
 
@@ -292,7 +302,11 @@ description: Get current weather and forecasts.
 ...
 ```
 
-启动时最多加载 64 个技能，解析后的名称、描述和正文合计上限为 1 MiB。技能列表和技能提示词各限制为 16 KiB。网关更新前会检查加载容量，超限时返回 HTTP 422 并保留原文件及版本。内置天气技能在 `workspace/skills/weather/SKILL.md`，沿用 PicoClaw 的 `curl` 查询方式（`wttr.in` / Open-Meteo），通过 `shell` 工具执行。
+启动时最多加载 64 个技能，解析后的名称、描述和正文合计上限为 1 MiB。技能列表和技能提示词各限制为 16 KiB。网关更新前会检查加载容量，超限时返回 HTTP 422 并保留原文件及版本。
+
+`skill_update` 新增或更新成功时，`prompt_body` 表示该技能正文在本次系统提示词中的实际状态。`full` 表示完整，`partial` 表示部分截断，`omitted` 表示预算耗尽后未加入正文，`empty` 表示正文为空，`not_loaded` 表示没有加载该技能。若正文未完整加入，可以缩短技能描述或正文后用新版本更新。
+
+内置天气技能在 `workspace/skills/weather/SKILL.md`，沿用 PicoClaw 的 `curl` 查询方式（`wttr.in` / Open-Meteo），通过 `shell` 工具执行。
 
 ## Lua 工具扩展
 

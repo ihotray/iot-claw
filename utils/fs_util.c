@@ -1,6 +1,9 @@
 #include "utils/fs_util.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -22,6 +25,21 @@ int fs_sha256_hex(const char *data, char *out, size_t out_cap) {
     }
     out[64] = '\0';
     return 0;
+}
+
+int fs_sync_parent(const char *path) {
+    const char *slash = strrchr(path, '/');
+    size_t len = slash ? (size_t)(slash - path) : 1;
+    if (len == 0) len = 1;
+    char dir[PATH_MAX];
+    if (len >= sizeof(dir)) return -1;
+    memcpy(dir, slash ? path : ".", len);
+    dir[len] = 0;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    int rc = fsync(dfd);
+    close(dfd);
+    return rc;
 }
 
 int fs_mkdir_p(const char *path) {

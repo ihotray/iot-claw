@@ -19,6 +19,8 @@
 #define SKILLS_TRUNC_MARKER "\n[skills truncated]\n"
 
 struct skill {
+    char *id;
+    size_t rendered;
     char *name;
     char *description;
     char *body;
@@ -290,7 +292,8 @@ static void parse_frontmatter(const char *content, const char *dir_name,
 static int cmp_skill(const void *a, const void *b) {
     const struct skill *sa = (const struct skill *)a;
     const struct skill *sb = (const struct skill *)b;
-    return strcmp(sa->name, sb->name);
+    int order = strcmp(sa->name, sb->name);
+    return order ? order : strcmp(sa->id, sb->id);
 }
 
 static struct skills *load_skills(const char *workspace, const char *replace_id,
@@ -347,6 +350,15 @@ static struct skills *load_skills(const char *workspace, const char *replace_id,
             break;
         }
         sk->items = grown;
+        item.id = strdup(de->d_name);
+        if (!item.id) {
+            free(item.name);
+            free(item.description);
+            free(item.body);
+            closedir(dir);
+            skills_destroy(sk);
+            return NULL;
+        }
         sk->items[sk->count++] = item;
         total_bytes += item_bytes;
         if (replace) included = 1;
@@ -374,6 +386,7 @@ int skills_can_update(const char *workspace, const char *id, const char *content
 void skills_destroy(struct skills *skills) {
     if (!skills) return;
     for (size_t i = 0; i < skills->count; i++) {
+        free(skills->items[i].id);
         free(skills->items[i].name);
         free(skills->items[i].description);
         free(skills->items[i].body);
@@ -419,9 +432,21 @@ char *skills_format_list(const struct skills *skills) {
     return sb.data;
 }
 
+const char *skills_body_status(const struct skills *skills, const char *id) {
+    for (size_t i = 0; skills && i < skills->count; i++) {
+        const struct skill *item = &skills->items[i];
+        if (strcmp(item->id, id) != 0) continue;
+        if (!item->body[0]) return "empty";
+        if (!item->rendered) return "omitted";
+        return item->rendered == strlen(item->body) ? "full" : "partial";
+    }
+    return "not_loaded";
+}
+
 char *skills_build_prompt(const struct skills *skills) {
     if (!skills || skills->count == 0) return strdup("");
     struct strbuf sb = {0};
+    for (size_t i = 0; i < skills->count; i++) skills->items[i].rendered = 0;
     size_t marker_len = strlen(SKILLS_TRUNC_MARKER);
     size_t limit = SKILLS_PROMPT_MAX - marker_len;
     int truncated = 0;
@@ -442,9 +467,17 @@ char *skills_build_prompt(const struct skills *skills) {
     for (size_t i = 0; i < skills->count && !truncated; i++) {
         if (sb_append_limited(&sb, "\n### Skill: ", limit, &truncated) != 0 ||
             sb_append_limited(&sb, skills->items[i].name, limit, &truncated) != 0 ||
-            sb_append_limited(&sb, "\n\n", limit, &truncated) != 0 ||
-            sb_append_limited(&sb, skills->items[i].body, limit, &truncated) != 0 ||
-            sb_append_limited(&sb, "\n", limit, &truncated) != 0) {
+            sb_append_limited(&sb, "\n\n", limit, &truncated) != 0) {
+            sb_free(&sb);
+            return NULL;
+        }
+        size_t start = sb.len;
+        if (sb_append_limited(&sb, skills->items[i].body, limit, &truncated) != 0) {
+            sb_free(&sb);
+            return NULL;
+        }
+        skills->items[i].rendered = sb.len - start;
+        if (sb_append_limited(&sb, "\n", limit, &truncated) != 0) {
             sb_free(&sb);
             return NULL;
         }

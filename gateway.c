@@ -859,19 +859,22 @@ static void hmac_sha256(const unsigned char *key, size_t key_len,
     mg_sha256_final(out, &octx);
 }
 
-static int verify_hmac_hex(const char *key, const char *data, size_t data_len, const char *sig_hex) {
-    if (!key || !key[0] || !sig_hex || strlen(sig_hex) != 64) return 0;
+static void update_mac_hex(const char *key, const char *data, size_t data_len, char expected[65]) {
     unsigned char mac[32];
     hmac_sha256((const unsigned char *)key, strlen(key),
                 (const unsigned char *)(data ? data : ""), data_len, mac);
     static const char hex[] = "0123456789abcdef";
-    char expected[65];
     for (int i = 0; i < 32; i++) {
         expected[i * 2] = hex[(mac[i] >> 4) & 0x0f];
         expected[i * 2 + 1] = hex[mac[i] & 0x0f];
     }
     expected[64] = '\0';
-    char norm[65];
+}
+
+static int verify_hmac_hex(const char *key, const char *data, size_t data_len, const char *sig_hex) {
+    if (!key || !key[0] || !sig_hex || strlen(sig_hex) != 64) return 0;
+    char expected[65], norm[65];
+    update_mac_hex(key, data, data_len, expected);
     for (int i = 0; i < 64; i++) {
         norm[i] = (char)tolower((unsigned char)sig_hex[i]);
     }
@@ -907,21 +910,6 @@ static int decode_base64_alloc(const char *b64, size_t max_decoded, char **out_b
     return 0;
 }
 
-static int fsync_parent_dir(const char *path) {
-    const char *slash = strrchr(path, '/');
-    size_t len = slash ? (size_t)(slash - path) : 1;
-    if (len == 0) len = 1;
-    char dir[PATH_MAX];
-    if (len >= sizeof(dir)) return -1;
-    memcpy(dir, slash ? path : ".", len);
-    dir[len] = 0;
-    int dfd = open(dir, O_RDONLY | O_DIRECTORY);
-    if (dfd < 0) return -1;
-    int rc = fsync(dfd);
-    close(dfd);
-    return rc;
-}
-
 static int write_file_atomic(const char *path, const char *data, size_t len) {
     struct stat st;
     if (lstat(path, &st) == 0 && (S_ISLNK(st.st_mode) || S_ISDIR(st.st_mode))) return -1;
@@ -947,7 +935,7 @@ static int write_file_atomic(const char *path, const char *data, size_t len) {
         unlink(tmp);
         return -1;
     }
-    return fsync_parent_dir(path) == 0 ? 0 : -2; /* -2 means rename already happened. */
+    return fs_sync_parent(path) == 0 ? 0 : -2; /* -2 means rename already happened. */
 }
 
 static int path_within_root_gw(const char *root, const char *cand) {
@@ -1106,8 +1094,14 @@ static int apply_update(struct gateway *gw, struct mg_connection *c, const char 
             if (!map) map = cJSON_AddObjectToObject(state, "skills");
             if (!cJSON_IsObject(map)) goto done;
         }
-        char fingerprint[65];
-        sha256_hex((const unsigned char *)signature, strlen(signature), fingerprint);
+        /* Canonicalize verified hex so mixed-case requests can recover too. */
+        char fingerprint[65], legacy[65];
+        unsigned char normalized[64];
+        if (strlen(signature) != sizeof(normalized)) goto done;
+        for (size_t i = 0; i < sizeof(normalized); i++)
+            normalized[i] = (unsigned char)tolower((unsigned char)signature[i]);
+        sha256_hex(normalized, sizeof(normalized), fingerprint);
+        sha256_hex((const unsigned char *)signature, sizeof(normalized), legacy);
         const cJSON *cur = cJSON_GetObjectItemCaseSensitive(map, key);
         if (cur) {
             const cJSON *last = cJSON_IsObject(cur) ? cJSON_GetObjectItemCaseSensitive(cur, "version") : cur;
@@ -1115,7 +1109,8 @@ static int apply_update(struct gateway *gw, struct mg_connection *c, const char 
             if (!cJSON_IsString(last) || (cJSON_IsObject(cur) && !cJSON_IsString(pending))) goto done;
             int cmp = version_cmp(version, last->valuestring);
             if (cmp < 0 || (cmp == 0 && (!cJSON_IsString(pending) ||
-                                         strcmp(pending->valuestring, fingerprint) != 0))) {
+                                         (strcmp(pending->valuestring, fingerprint) != 0 &&
+                                          strcmp(pending->valuestring, legacy) != 0)))) {
                 status = 409;
                 snprintf(err, sizeof(err), "version must be greater than previously applied version");
                 goto done;
@@ -1130,7 +1125,7 @@ static int apply_update(struct gateway *gw, struct mg_connection *c, const char 
     int rc = 0;
     if (path && content) rc = write_file_atomic(path, content, len);
     else if (path) {
-        if (unlink(path) == 0) rc = fsync_parent_dir(path) == 0 ? 0 : -2;
+        if (unlink(path) == 0) rc = fs_sync_parent(path) == 0 ? 0 : -2;
         else if (errno != ENOENT) rc = -1;
     }
     if (rc != 0) {
@@ -1183,7 +1178,7 @@ static int prepare_skill_paths(const struct claw_config *cfg, const char *skill_
         if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -1;
     } else if (errno == ENOENT) {
         if (!for_write) return 0;
-        if (mkdir(skills_path, 0755) != 0 || fsync_parent_dir(skills_path) != 0) return -1;
+        if (mkdir(skills_path, 0755) != 0 || fs_sync_parent(skills_path) != 0) return -1;
     } else {
         return -1;
     }
@@ -1197,7 +1192,7 @@ static int prepare_skill_paths(const struct claw_config *cfg, const char *skill_
         if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -1;
     } else if (errno == ENOENT) {
         if (!for_write) return 0;
-        if (mkdir(dir_path, 0755) != 0 || fsync_parent_dir(dir_path) != 0) return -1;
+        if (mkdir(dir_path, 0755) != 0 || fs_sync_parent(dir_path) != 0) return -1;
     } else {
         return -1;
     }
@@ -1238,6 +1233,123 @@ static int valid_skill_id(const char *id) {
         if (!(isalnum(*p) || *p == '_' || *p == '-')) return 0;
     }
     return 1;
+}
+
+static int prompt_file_path(const struct claw_config *cfg, char *path, size_t cap) {
+    int n = cfg->system_prompt_path[0]
+                ? snprintf(path, cap, "%s", cfg->system_prompt_path)
+                : snprintf(path, cap, "%s/system_prompt.txt", cfg->workspace);
+    return n < 0 || (size_t)n >= cap ? -1 : 0;
+}
+
+/* A pending entry stores only a fingerprint. Recreate the authenticated request
+ * from the bounded local file, never replay a write or guess at missing data. */
+static int matches_pending(const char *key, const char *id, const char *op,
+                           const char *version, const unsigned char *data, size_t len,
+                           const char *fingerprint) {
+    char payload[512], mac[65], digest[65];
+    if (build_update_signature_payload(payload, sizeof(payload), id ? "skill" : "prompt",
+                                       op, id ? id : "", version, data, len) != 0) return 0;
+    update_mac_hex(key, payload, strlen(payload), mac);
+    sha256_hex((unsigned char *)mac, 64, digest);
+    if (const_time_eq(digest, 64, fingerprint, 64)) return 1;
+    /* Older senders also used uppercase hexadecimal. */
+    for (size_t i = 0; i < 64; i++) mac[i] = (char)toupper((unsigned char)mac[i]);
+    sha256_hex((unsigned char *)mac, 64, digest);
+    return const_time_eq(digest, 64, fingerprint, 64);
+}
+
+static int recover_entry(const struct claw_config *cfg, cJSON *map, cJSON *item, const char *id) {
+    const cJSON *version = cJSON_GetObjectItemCaseSensitive(item, "version");
+    const cJSON *pending = cJSON_GetObjectItemCaseSensitive(item, "pending");
+    if (!cJSON_IsString(version) || !cJSON_IsString(pending) ||
+        strlen(pending->valuestring) != 64 || (id && !valid_skill_id(id))) return 0;
+    const char *key = !id && cfg->gateway.prompt_signing_key[0]
+                          ? cfg->gateway.prompt_signing_key : cfg->gateway.skill_signing_key;
+    if (!key[0]) return 0;
+    char path[PATH_MAX], dir[PATH_MAX];
+    int exists = 1;
+    if (id) {
+        if (prepare_skill_paths(cfg, id, 0, dir, sizeof(dir), path, sizeof(path), &exists)) return 0;
+    } else if (prompt_file_path(cfg, path, sizeof(path)) || prepare_prompt_path(path, 0)) return 0;
+
+    int fd = exists ? open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
+    int match = 0;
+    if (fd < 0) {
+        if (exists && errno != ENOENT) return 0;
+        match = matches_pending(key, id, "delete", version->valuestring, NULL, 0, pending->valuestring);
+    } else {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+            st.st_size <= (id ? GW_SKILL_MAX_BYTES : GW_PROMPT_MAX_BYTES)) {
+            size_t len = (size_t)st.st_size, off = 0;
+            unsigned char *buf = malloc(len);
+            while (buf && off < len) {
+                ssize_t n = read(fd, buf + off, len - off);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                off += (size_t)n;
+            }
+            if (off == len) {
+                match = matches_pending(key, id, "update", version->valuestring, buf, len, pending->valuestring) ||
+                        (id && matches_pending(key, id, "add", version->valuestring, buf, len, pending->valuestring));
+            }
+            free(buf);
+        }
+        close(fd);
+    }
+    if (!match || (exists && fs_sync_parent(path) != 0)) return 0;
+    cJSON *confirmed = cJSON_CreateString(version->valuestring);
+    if (!confirmed || !cJSON_ReplaceItemInObjectCaseSensitive(map, id ? id : "prompt", confirmed)) {
+        cJSON_Delete(confirmed);
+        return 0;
+    }
+    return 1;
+}
+
+static void recover_updates(struct gateway *gw) {
+    char err[256];
+    cJSON *state = load_version_state(gw, err, sizeof(err));
+    if (!state) {
+        MG_ERROR(("gateway: %s", err));
+        return;
+    }
+    int changed = 0;
+    cJSON *prompt = cJSON_GetObjectItemCaseSensitive(state, "prompt");
+    if (cJSON_IsObject(prompt)) changed = recover_entry(gw->hooks.cfg, state, prompt, NULL);
+    cJSON *skills = cJSON_GetObjectItemCaseSensitive(state, "skills");
+    for (cJSON *it = cJSON_IsObject(skills) ? skills->child : NULL, *next; it; it = next) {
+        next = it->next;
+        if (cJSON_IsObject(it)) changed |= recover_entry(gw->hooks.cfg, skills, it, it->string);
+    }
+    if (changed && save_version_state(gw, state, err, sizeof(err)) != 0)
+        MG_ERROR(("gateway: cannot confirm pending updates: %s", err));
+    cJSON_Delete(state);
+}
+
+static void handle_update_status(struct gateway *gw, struct mg_connection *c, const cJSON *payload) {
+    const cJSON *id = cJSON_GetObjectItemCaseSensitive(payload, "skill_id");
+    if ((payload && !cJSON_IsObject(payload)) || (id && (!cJSON_IsString(id) || !valid_skill_id(id->valuestring)))) {
+        reply_error(c, 400, "invalid status payload");
+        return;
+    }
+    char err[256];
+    cJSON *state = load_version_state(gw, err, sizeof(err));
+    if (!state) { reply_error(c, 500, err); return; }
+    const cJSON *map = id ? cJSON_GetObjectItemCaseSensitive(state, "skills") : state;
+    const cJSON *entry = cJSON_GetObjectItemCaseSensitive(map, id ? id->valuestring : "prompt");
+    const cJSON *version = cJSON_IsObject(entry) ? cJSON_GetObjectItemCaseSensitive(entry, "version") : entry;
+    cJSON *res = cJSON_CreateObject();
+    if ((map && !cJSON_IsObject(map)) || (entry && !cJSON_IsString(version)) ||
+        (cJSON_IsObject(entry) && !cJSON_IsString(cJSON_GetObjectItemCaseSensitive(entry, "pending")))) {
+        reply_error(c, 500, "invalid version state");
+    } else if (!res || !cJSON_AddStringToObject(res, "status", !entry ? "unknown" :
+                   cJSON_IsObject(entry) ? "pending" : "confirmed") ||
+               !cJSON_AddStringToObject(res, "version", version ? version->valuestring : "")) {
+        reply_error(c, 500, "out of memory");
+    } else reply_json(c, 200, res);
+    cJSON_Delete(res);
+    cJSON_Delete(state);
 }
 
 static void handle_skill_update(struct gateway *gw, struct mg_connection *c, const cJSON *payload) {
@@ -1333,8 +1445,9 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
     }
 
     err[0] = '\0';
+    const char *body_status = "not_loaded";
     if (gw->hooks.on_skills_changed &&
-        gw->hooks.on_skills_changed(gw->hooks.ud, err, sizeof(err)) != 0) {
+        gw->hooks.on_skills_changed(gw->hooks.ud, skill_id, &body_status, err, sizeof(err)) != 0) {
         reply_error(c, 500, err[0] ? err : "failed to reload skills");
         return;
     }
@@ -1346,6 +1459,7 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
     }
     cJSON_AddStringToObject(res, "status", is_delete ? "deleted" : (is_add ? "added" : "updated"));
     cJSON_AddStringToObject(res, "skill_id", skill_id);
+    if (!is_delete) cJSON_AddStringToObject(res, "prompt_body", body_status);
     cJSON_AddStringToObject(res, "version", version ? version : "");
     reply_json(c, 200, res);
     cJSON_Delete(res);
@@ -1376,13 +1490,7 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
     }
 
     char prompt_path[640];
-    int pn = 0;
-    if (cfg->system_prompt_path[0]) {
-        pn = snprintf(prompt_path, sizeof(prompt_path), "%s", cfg->system_prompt_path);
-    } else {
-        pn = snprintf(prompt_path, sizeof(prompt_path), "%s/system_prompt.txt", cfg->workspace);
-    }
-    if (pn < 0 || (size_t)pn >= sizeof(prompt_path)) {
+    if (prompt_file_path(cfg, prompt_path, sizeof(prompt_path)) != 0) {
         reply_error(c, 500, "system prompt path too long");
         return;
     }
@@ -2002,6 +2110,8 @@ static void handle_command(struct gateway *gw, struct mg_connection *c, const st
         handle_weixin_status(gw, c);
     } else if (strcmp(action, "weixin_unbind") == 0) {
         handle_weixin_unbind(gw, c);
+    } else if (strcmp(action, "update_status") == 0) {
+        handle_update_status(gw, c, payload);
     } else if (strcmp(action, "skill_update") == 0) {
         handle_skill_update(gw, c, payload);
     } else if (strcmp(action, "prompt_update") == 0) {
@@ -2183,6 +2293,7 @@ struct gateway *gateway_create(struct mg_mgr *mgr, const struct gateway_hooks *h
         free(gw);
         return NULL;
     }
+    recover_updates(gw);
     MG_INFO(("gateway: listening on %s", url));
     return gw;
 }

@@ -452,6 +452,19 @@ class IntegrationTests(unittest.TestCase):
             cw.read_prompt()
         return cw
 
+    def test_workspace_exclusive_writer_and_restart(self):
+        first = self.start_session()
+        second = ClawSession(os.path.join(self.workspace, "."), self.server.api_base, session="different")
+        self.addCleanup(second.close)
+        code, out = second.wait_and_read(timeout=3)
+        self.assertNotEqual(code, 0)
+        self.assertIn("already in use", out)
+        first.proc.kill()
+        first.proc.wait(timeout=3)
+        restarted = self.start_session()
+        restarted.send("/exit")
+        self.assertEqual(restarted.wait_and_read()[0], 0)
+
     def test_plain_chat_and_commands(self):
         self.server.script([text_response("pong")])
         cw = self.start_session()
@@ -742,6 +755,8 @@ class IntegrationTests(unittest.TestCase):
             tool_call_response("shell", {"command": "exit 3"}, call_id="call_f1"),
             text_response("after-fail"),
         ])
+        cw.send("/exit")
+        self.assertEqual(cw.wait_and_read()[0], 0)
         cw2 = self.start_session(session="shfail")
         cw2.send("fail command")
         out = cw2.read_prompt(timeout=5)
@@ -2045,6 +2060,8 @@ class IntegrationTests(unittest.TestCase):
 
         received = []
         got_reply = threading.Event()
+        connected = threading.Event()
+        allow_connack = threading.Event()
         broker_err = []
 
         def broker_thread():
@@ -2053,6 +2070,8 @@ class IntegrationTests(unittest.TestCase):
                 conn.settimeout(6)
                 with conn:
                     read_packet(conn)
+                    connected.set()
+                    self.assertTrue(allow_connack.wait(timeout=5))
                     conn.sendall(bytes([0x20, 0x03, 0x00, 0x00, 0x00]))
                     hdr, payload = read_packet(conn)
                     assert (hdr >> 4) == 8
@@ -2083,6 +2102,7 @@ class IntegrationTests(unittest.TestCase):
         os.makedirs(cron_dir, exist_ok=True)
         with open(os.path.join(cron_dir, "jobs.json"), "w", encoding="utf-8") as f:
             json.dump([
+                {"id": "tui", "channel": "tui", "prompt": "tui reminder", "next_run": 1},
                 {"id": "old", "channel": classic_scope(port + 1), "prompt": "foreign",
                  "peer": "topic/cron-target", "next_run": 1},
                 {"id": "legacy", "channel": "mqtt", "prompt": "legacy", "next_run": 1}, {
@@ -2092,7 +2112,7 @@ class IntegrationTests(unittest.TestCase):
                 "channel": classic_scope(port),
                 "peer": "topic/cron-target",
                 "every_sec": 0,
-                "next_run": int(time.time()) + 3,
+                "next_run": 1,
             }], f)
 
         self.server.script([text_response("cron-mqtt-answer")])
@@ -2111,7 +2131,15 @@ class IntegrationTests(unittest.TestCase):
             session="ignored",
             tui_mode=False,
         )
+        self.assertTrue(connected.wait(timeout=3))
+        time.sleep(1.4)  # At least one scheduler tick without a CONNACK.
+        self.assertEqual(self.server.request_count(), 0)
+        with open(os.path.join(cron_dir, "jobs.json")) as f:
+            self.assertEqual({j["id"] for j in json.load(f)}, {"old", "legacy", "job_1", "tui"})
+        allow_connack.set()
         self.assertTrue(got_reply.wait(timeout=8))
+        with open(os.path.join(cron_dir, "jobs.json")) as f:
+            self.assertEqual({j["id"] for j in json.load(f)}, {"old", "legacy", "tui"})
         t.join(timeout=2)
         self.assertEqual(broker_err, [])
         self.assertGreaterEqual(len(received), 1)
@@ -3136,7 +3164,7 @@ class IntegrationTests(unittest.TestCase):
             overrides={"security": {"prompt_guard": ["blocked prompt"]}},
             session="cronrun",
         )
-        self.server.wait_for_requests(1, timeout=6)
+        cw.read_until("cron-ran", timeout=6)
         reqs = self.server.get_requests()
         self.assertEqual(len(reqs), 1)
         self.assertEqual(reqs[0]["json"]["messages"][-1]["content"], "valid prompt")
@@ -3982,6 +4010,49 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read(timeout=5)
         self.assertEqual(code, 0)
 
+    def test_gateway_recover_signed_updates(self):
+        import hmac
+        import urllib.request
+        key = "test-recovery-key"
+        def intent(kind, op, target, content):
+            payload = f"{kind}\n{op}\n{target}\n1.0\n{hashlib.sha256(content).hexdigest()}\n"
+            sig = hmac.new(key.encode(), payload.encode(), hashlib.sha256).hexdigest()
+            return {"version": "1.0", "pending": hashlib.sha256(sig.encode()).hexdigest()}
+
+        state = {"prompt": intent("prompt", "update", "", b"p" * 120), "skills": {
+            "applied": intent("skill", "add", "applied", b"installed"),
+            "waiting": intent("skill", "update", "waiting", b"expected"),
+            "deleted": intent("skill", "delete", "deleted", b"")}}
+        state_file = os.path.join(self.workspace, ".gateway_versions.json")
+        with open(state_file, "w") as f:
+            json.dump(state, f)
+        with open(os.path.join(self.workspace, "system_prompt.txt"), "wb") as f:
+            f.write(b"p" * 120)
+        for name, data in (("applied", b"installed"), ("waiting", b"old")):
+            folder = os.path.join(self.workspace, "skills", name)
+            os.makedirs(folder)
+            with open(os.path.join(folder, "SKILL.md"), "wb") as f:
+                f.write(data)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cw = self.start_session(tui_mode=False, overrides={"gateway": {
+            "enabled": True, "listen": f"127.0.0.1:{port}", "skill_signing_key": key}})
+        cw.read_until(b"channels=0")
+        for name in (None, "applied", "waiting", "deleted", "unknown"):
+            payload = {"skill_id": name} if name else {}
+            data = json.dumps({"action": "update_status", "payload": payload}).encode()
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/hermit/command",
+                                        data=data, timeout=3) as resp:
+                result = json.load(resp)
+            status = {"waiting": "pending", "unknown": "unknown"}.get(name, "confirmed")
+            self.assertEqual(result, {"status": status, "version": "" if name == "unknown" else "1.0"})
+        with open(state_file) as f:
+            saved = json.load(f)
+        self.assertEqual(saved["skills"]["waiting"], state["skills"]["waiting"])
+        self.assertEqual(saved["prompt"], "1.0")
+        self.assertEqual(cw.terminate()[0], 0)
+
     def test_gateway_skill_version_retry_fifo_and_pem_fifo(self):
         import base64
         import hashlib
@@ -4113,8 +4184,19 @@ class IntegrationTests(unittest.TestCase):
                          {"action": "skill_update", "payload": payload})
         self.assertEqual(st, 409)
 
+        # An earlier large body can consume the prompt even with plenty of registry space.
+        full = b"---\nname: aaa\ndescription: first\n---\n" + b"x" * 18000
+        large = dict(payload, skill_id="aaa", content=base64.b64encode(full).decode(),
+                     signature=sign_update("skill", "update", "aaa", "1.0.0", full))
+        st, resp = http_req("POST", "/api/hermit/command", {"action": "skill_update", "payload": large})
+        self.assertEqual((st, resp["prompt_body"]), (200, "partial"))
+        later = dict(payload, version="2.0.0",
+                     signature=sign_update("skill", "update", "retry_skill", "2.0.0", skill_md))
+        st, resp = http_req("POST", "/api/hermit/command", {"action": "skill_update", "payload": later})
+        self.assertEqual((st, resp["prompt_body"]), (200, "omitted"))
+
         # A full skill registry must reject additions before consuming their version.
-        for i in range(63):
+        for i in range(62):
             folder = os.path.join(self.workspace, "skills", f"extra{i}")
             os.makedirs(folder)
             with open(os.path.join(folder, "SKILL.md"), "w") as f:
@@ -4235,7 +4317,7 @@ class IntegrationTests(unittest.TestCase):
             "payload": {"skill_id": "wifi_diag", "version": skill_ver, "operation": "update", "content": skill_b64, "signature": skill_sig},
         })
         self.assertEqual(st, 200)
-        self.assertEqual(resp, {"status": "updated", "skill_id": "wifi_diag", "version": "1.0.0"})
+        self.assertEqual(resp, {"status": "updated", "skill_id": "wifi_diag", "version": "1.0.0", "prompt_body": "full"})
         skill_file = os.path.join(self.workspace, "skills", "wifi_diag", "SKILL.md")
         self.assertTrue(os.path.exists(skill_file))
 

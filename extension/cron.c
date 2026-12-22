@@ -182,8 +182,20 @@ struct cron_store {
     size_t count;
     unsigned long next_seq;
     int save_dirty;
+    int sync_dirty;
     int load_failed;
 };
+
+/* A completed rename is already visible. Retry the durability barrier without
+ * rolling memory back to an older generation or dispatching the job again. */
+static void sync_jobs_locked(struct cron_store *s) {
+    if (fs_sync_parent(s->file_path) == 0 && fs_sync_parent(s->dir_path) == 0) {
+        s->sync_dirty = 0;
+    } else {
+        if (!s->sync_dirty) MG_ERROR(("cron: directory sync failed, will retry"));
+        s->sync_dirty = 1;
+    }
+}
 
 static int save_jobs_locked(struct cron_store *s) {
     if (s->load_failed || fs_mkdir_p(s->dir_path) != 0) return -1;
@@ -228,6 +240,7 @@ static int save_jobs_locked(struct cron_store *s) {
         unlink(tmp);
         return -1;
     }
+    sync_jobs_locked(s);
     s->save_dirty = 0;
     return 0;
 }
@@ -373,6 +386,8 @@ struct cron_store *cron_store_create(const char *workspace) {
 
 void cron_store_destroy(struct cron_store *store) {
     if (!store) return;
+    if (store->save_dirty) (void)save_jobs_locked(store);
+    if (store->sync_dirty) sync_jobs_locked(store);
     pthread_mutex_destroy(&store->mu);
     free(store);
 }
@@ -385,6 +400,8 @@ int cron_store_peek_due(struct cron_store *store, time_t now, size_t *cursor, st
     if (store->save_dirty) {
         /* Retry persistence of already-dispatched in-memory state without re-triggering. */
         (void)save_jobs_locked(store);
+    } else if (store->sync_dirty) {
+        sync_jobs_locked(store);
     }
     for (size_t i = start; i < store->count; i++) {
         if (store->jobs[i].next_run <= now) {

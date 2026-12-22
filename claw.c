@@ -1,6 +1,9 @@
 #include "claw.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +44,7 @@ struct claw_channel_slot {
 };
 
 struct claw_private {
+    int workspace_fd;
     struct claw_config cfg;
     char config_path[512];
     char env_api_key[512];
@@ -185,7 +189,7 @@ static void on_cron_tick(void *arg) {
             }
             /* Never dispatch or consume another account's job, including legacy
              * network records whose original owner cannot be established. */
-            if (!target && (strchr(job.channel, ':') || strcmp(job.channel, "mqtt") == 0 ||
+            if (!target && (strcmp(job.channel, "tui") == 0 || strchr(job.channel, ':') || strcmp(job.channel, "mqtt") == 0 ||
                             strcmp(job.channel, "wechat") == 0 || strcmp(job.channel, "wecom") == 0))
                 continue;
             if (!target) {
@@ -198,7 +202,8 @@ static void on_cron_tick(void *arg) {
         } else {
             continue;
         }
-        if (!target || !target->session) break;
+        if (!target || !target->session || !channel_is_running(target->channel) ||
+            channel_mqtt_is_idle_hermit(target->channel)) continue;
 
         const char *peer = job.peer[0] ? job.peer : NULL;
         int trc = agent_session_trigger_prompt(target->session, peer, job.prompt);
@@ -314,14 +319,19 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
     tools_update_security(p->tools, &p->cfg.shell, &p->cfg.security);
     struct skills *old_skills = p->skills;
     p->skills = new_skills;
-    agent_core_set_skills(p->agent_core, p->skills);
+    int refresh_rc = agent_core_set_skills(p->agent_core, p->skills);
     skills_destroy(old_skills);
+    if (refresh_rc != 0) {
+        if (err && errlen) snprintf(err, errlen, "failed to rebuild system prompt");
+        return -1;
+    }
     MG_INFO(("gateway: reloaded config and skills (model=%s skills=%zu)",
              p->cfg.model, skills_count(p->skills)));
     return 0;
 }
 
-static int gw_on_skills_changed(void *ud, char *err, size_t errlen) {
+static int gw_on_skills_changed(void *ud, const char *id, const char **body_status,
+                                char *err, size_t errlen) {
     struct claw_private *p = (struct claw_private *)ud;
     if (!p) return -1;
     struct skills *new_skills = skills_load(p->cfg.workspace);
@@ -331,8 +341,13 @@ static int gw_on_skills_changed(void *ud, char *err, size_t errlen) {
     }
     struct skills *old_skills = p->skills;
     p->skills = new_skills;
-    agent_core_set_skills(p->agent_core, p->skills);
+    int refresh_rc = agent_core_set_skills(p->agent_core, p->skills);
     skills_destroy(old_skills);
+    if (refresh_rc != 0) {
+        if (err && errlen) snprintf(err, errlen, "failed to rebuild system prompt");
+        return -1;
+    }
+    *body_status = skills_body_status(new_skills, id);
     MG_INFO(("gateway: skills reloaded (count=%zu)", skills_count(p->skills)));
     return 0;
 }
@@ -483,6 +498,7 @@ static void claw_cleanup(struct claw_private *p) {
     if (p->cron) cron_store_destroy(p->cron);
     if (p->provider) provider_destroy(p->provider);
     if (p->skills) skills_destroy(p->skills);
+    if (p->workspace_fd >= 0) close(p->workspace_fd);
 }
 
 static int claw_init(struct claw_private **priv, const struct claw_option *opts) {
@@ -501,6 +517,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
 
     struct claw_private *p = (struct claw_private *)calloc(1, sizeof(*p));
     if (!p) return -1;
+    p->workspace_fd = -1;
     config_defaults(&p->cfg);
     snprintf(p->config_path, sizeof(p->config_path), "%s", config_path);
     p->init_log_level = o->debug_level;
@@ -546,6 +563,14 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
     }
     if (fs_mkdir_p(p->cfg.workspace) != 0) {
         fprintf(stderr, "iot-claw: error: cannot create workspace %s\n", p->cfg.workspace);
+        goto fail;
+    }
+    /* Lock the directory inode, so aliases share a lock and no lock file can
+     * be replaced. Hold it until every writer (including workers) has stopped. */
+    p->workspace_fd = open(p->cfg.workspace, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (p->workspace_fd < 0 || flock(p->workspace_fd, LOCK_EX | LOCK_NB) != 0) {
+        fprintf(stderr, "iot-claw: error: cannot lock workspace %s: %s\n",
+                p->cfg.workspace, errno == EWOULDBLOCK ? "already in use" : strerror(errno));
         goto fail;
     }
     if (shell_cwd_auto) {

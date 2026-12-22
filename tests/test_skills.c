@@ -83,6 +83,7 @@ static void test_empty_and_truncation(void) {
     snprintf(content, sizeof(content),
         "---\nname: huge\ndescription: Big skill\n---\n%s\n", big);
     write_skill(ws, "huge", content);
+    write_skill(ws, "after", "---\nname: zebra\ndescription: last\n---\nFINAL_BODY\n");
 
     sk = skills_load(ws);
     TEST_ASSERT(sk != NULL);
@@ -90,6 +91,9 @@ static void test_empty_and_truncation(void) {
     TEST_ASSERT(prompt != NULL);
     TEST_ASSERT(strlen(prompt) <= 16384);
     TEST_ASSERT(strstr(prompt, "[skills truncated]") != NULL);
+    TEST_ASSERT(strstr(prompt, "FINAL_BODY") == NULL);
+    TEST_ASSERT(strcmp(skills_body_status(sk, "huge"), "partial") == 0);
+    TEST_ASSERT(strcmp(skills_body_status(sk, "after"), "omitted") == 0);
     free(prompt);
     skills_destroy(sk);
     test_remove_tree(ws);

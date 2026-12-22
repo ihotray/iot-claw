@@ -1275,7 +1275,7 @@ static int refresh_system_prompt(struct agent_core *core) {
     char *buf = NULL;
     size_t len = 0;
     size_t cap = 0;
-    int rc = 0;
+    int rc = skills_md ? 0 : -1;
 
     const char *base_prompt = custom_prompt ? custom_prompt : (agent_md ? agent_md : BASE_SYSTEM_PROMPT);
     if (prompt_append_section(&buf, &len, &cap, NULL, base_prompt) != 0) rc = -1;
@@ -1326,11 +1326,11 @@ struct agent_core *agent_core_create(const struct agent_deps *deps) {
     return core;
 }
 
-void agent_core_set_skills(struct agent_core *core, const struct skills *skills) {
-    if (!core) return;
+int agent_core_set_skills(struct agent_core *core, const struct skills *skills) {
+    if (!core) return -1;
     core->skills = skills;
     core->prompt_dirty = 1;
-    (void)refresh_system_prompt(core);
+    return refresh_system_prompt(core);
 }
 
 void agent_core_invalidate_prompt(struct agent_core *core) {
