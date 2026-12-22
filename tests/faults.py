@@ -2,11 +2,15 @@
 import base64
 import hashlib
 import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -160,6 +164,196 @@ class FaultTests(unittest.TestCase):
         cw.send("check")
         cw.read_prompt()
         self.assertIn("kept", self.server.get_requests()[-1]["json"]["messages"][1]["content"])
+
+    def test_unbind_recovery_ignores_other_workspace(self):
+        root = Path(self.ws)
+        dir_a, dir_b = root / "a", root / "b"
+        scope = it.network_scope("wechat", "account", "review")
+        for d in (dir_a, dir_b):
+            jobs_file = d / "workspace" / "cron" / "jobs.json"
+            jobs_file.parent.mkdir(parents=True)
+            jobs_file.write_text(json.dumps([dict(id="job_1", prompt="scheduled", channel=scope,
+                                                  peer="sample", next_run=2000000000)]))
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            host = "127.0.0.1:%d" % sock.getsockname()[1]
+        self.url = "http://" + host
+        cfg_path = root / "shared_config.json"
+        cfg_path.write_text(json.dumps(dict(
+            model="mock-model", api_base=self.server.api_base, api_key="mock-key",
+            workspace="./workspace",
+            gateway=dict(enabled=True, listen=host, auth_token="local-test"),
+            wechat=dict(enabled=True, account_id="review", token="local", base_url="http://127.0.0.1:1"),
+        )))
+
+        def run_in(cwd):
+            proc = subprocess.Popen([it.CLAW_BIN, "-c", str(cfg_path)], cwd=str(cwd),
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=5)) if proc.poll() is None else None)
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(self.url + "/health", timeout=1) as resp:
+                        if resp.status == 200:
+                            return proc
+                except Exception:
+                    time.sleep(0.05)
+            raise AssertionError("gateway did not start")
+
+        proc_a = run_in(dir_a)
+        cron_a = dir_a / "workspace" / "cron"
+        os.chmod(cron_a, 0o555)
+        try:
+            self.assertEqual(self.request("weixin_unbind")[0], 500)
+        finally:
+            os.chmod(cron_a, 0o755)
+        proc_a.terminate()
+        proc_a.wait(timeout=5)
+        self.assertIn("pending_cleanup", json.loads(cfg_path.read_text())["wechat"])
+
+        proc_b = run_in(dir_b)
+        time.sleep(0.2)
+        self.assertEqual(len(json.loads((dir_b / "workspace" / "cron" / "jobs.json").read_text())), 1)
+        self.assertIn("pending_cleanup", json.loads(cfg_path.read_text())["wechat"])
+        proc_b.terminate()
+        proc_b.wait(timeout=5)
+
+        proc_a2 = run_in(dir_a)
+        time.sleep(0.2)
+        self.assertEqual(json.loads((dir_a / "workspace" / "cron" / "jobs.json").read_text()), [])
+        self.assertEqual(len(json.loads((dir_b / "workspace" / "cron" / "jobs.json").read_text())), 1)
+        self.assertNotIn("pending_cleanup", json.loads(cfg_path.read_text())["wechat"])
+        proc_a2.terminate()
+        proc_a2.wait(timeout=5)
+
+    def test_wechat_rebind_failure_keeps_channel(self):
+        confirmed = threading.Event()
+
+        class MockWx(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send(self, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", "0"))
+                if n > 0:
+                    self.rfile.read(n)
+                if self.path.startswith("/ilink/bot/get_bot_qrcode"):
+                    self._send(dict(qrcode="qr1", qrcode_img_content="https://example.invalid/qr1"))
+                elif self.path.startswith("/ilink/bot/getupdates"):
+                    self._send(dict(ret=0, msgs=[], get_updates_buf="c1"))
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_GET(self):
+                if self.path.startswith("/ilink/bot/get_qrcode_status"):
+                    confirmed.set()
+                    self._send(dict(status="confirmed", bot_token="new-tok",
+                                    baseurl=f"http://127.0.0.1:{wx_port}", ilink_bot_id="new-acct"))
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockWx)
+        wx_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        cw = self.start(gateway=True, wechat=dict(enabled=True, account_id="orig-acct",
+                        token="orig-tok", base_url=f"http://127.0.0.1:{wx_port}", poll_timeout_sec=2))
+        cfg = Path(cw._cfg_path)
+        os.chmod(cfg.parent, 0o555)
+        try:
+            self.assertEqual(self.request("weixin_qrcode")[0], 200)
+            self.assertTrue(confirmed.wait(timeout=5))
+            cw.read_until("failed to save wechat binding", timeout=5)
+        finally:
+            os.chmod(cfg.parent, 0o755)
+        status_code, status_body = self.request("weixin_status")
+        self.assertEqual(status_code, 200)
+        self.assertTrue(status_body["bound"])
+        self.assertEqual(status_body["account_id"], "orig-acct")
+        with urllib.request.urlopen(self.url + "/ready", timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(json.load(resp)["checks"]["channels"]["wechat"])
+
+    def test_mqtt_switch_failure_keeps_connection(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        mqtt_port = srv.getsockname()[1]
+        srv.listen(2)
+        srv.settimeout(5)
+        self.addCleanup(srv.close)
+        stop = threading.Event()
+        closed = threading.Event()
+
+        def broker():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(0.5)
+                try:
+                    data = conn.recv(1024)
+                    if not data:
+                        return
+                    conn.sendall(bytes([0x20, 0x03, 0x00, 0x00, 0x00]))
+                    while not stop.is_set():
+                        try:
+                            chunk = conn.recv(1024)
+                            if not chunk:
+                                closed.set()
+                                return
+                        except socket.timeout:
+                            continue
+                except OSError:
+                    closed.set()
+
+        t = threading.Thread(target=broker, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (stop.set(), t.join(timeout=2)))
+
+        self.start(gateway=True)
+        code, body = self.request("mqtt_connect", broker=f"tcp://127.0.0.1:{mqtt_port}", agent_id="dev1")
+        self.assertEqual(code, 200, body)
+        with urllib.request.urlopen(self.url + "/ready", timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(json.load(resp)["checks"]["channels"]["mqtt"])
+
+        # Connect to a closed port -> must fail with 502 and keep existing connection alive.
+        with socket.socket() as unused:
+            unused.bind(("127.0.0.1", 0))
+            dead_port = unused.getsockname()[1]
+        code2, _ = self.request("mqtt_connect", broker=f"tcp://127.0.0.1:{dead_port}", agent_id="dev2")
+        self.assertEqual(code2, 502)
+        self.assertFalse(closed.is_set())
+        with urllib.request.urlopen(self.url + "/ready", timeout=4) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(json.load(resp)["checks"]["channels"]["mqtt"])
+
+    def test_overdue_calendar_cron_fires_once(self):
+        path = self.ws / "cron" / "jobs.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps([dict(id="job_1", name="daily", prompt="daily-check",
+                                         channel="tui", cron_expr="0 9 * * *", every_sec=0, next_run=1)]))
+        self.server.script([it.text_response("daily-done")])
+        cw = self.start()
+        cw.read_until("daily-done", timeout=5)
+        self.assertEqual(self.server.request_count(), 1)
+        saved = json.loads(path.read_text())
+        self.assertEqual(len(saved), 1)
+        self.assertGreater(saved[0]["next_run"], int(time.time()))
 
 
 if __name__ == "__main__":

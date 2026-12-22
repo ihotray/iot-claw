@@ -350,12 +350,12 @@ static void load_jobs_locked(struct cron_store *s) {
         j->next_run = (time_t)due;
         if (j->cron_expr[0]) {
             time_t now = time(NULL);
-            time_t recomputed = cron_expr_next(j->cron_expr, now);
-            if (recomputed == (time_t)-1 || j->every_sec != 0) {
+            /* Validate expression and forbid combining cron_expr with every_sec.
+             * Preserve overdue next_run so missed calendar runs coalesce and fire once. */
+            if (cron_expr_next(j->cron_expr, now) == (time_t)-1 || j->every_sec != 0) {
                 s->count--;
                 continue;
             }
-            if (j->next_run < now - 60) j->next_run = recomputed;
         }
 
         if (strncmp(j->id, "job_", 4) == 0) {

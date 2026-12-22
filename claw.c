@@ -2,8 +2,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
+#include <stdint.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,6 +46,15 @@ struct claw_channel_slot {
     struct agent_session *session;
 };
 
+struct claw_mqtt_candidate {
+    struct claw_private *p;
+    struct claw_channel_slot slot;
+    mqtt_connect_cb cb;
+    void *cb_ud;
+    int cancelled;
+    struct claw_mqtt_candidate *next_retired;
+};
+
 struct claw_private {
     int workspace_fd;
     struct claw_config cfg;
@@ -63,6 +75,8 @@ struct claw_private {
     struct gateway *gateway;
     struct claw_channel_slot channels[CLAW_MAX_CHANNELS];
     size_t channel_count;
+    struct claw_mqtt_candidate *mqtt_pending;
+    struct claw_mqtt_candidate *mqtt_retired;
     int stop;
 };
 
@@ -366,57 +380,188 @@ static void gw_on_security_changed(void *ud) {
     MG_INFO(("gateway: security policy updated"));
 }
 
+static int claw_has_channel(const struct claw_private *p, const char *name) {
+    if (!p || !name) return 0;
+    for (size_t i = 0; i < p->channel_count; i++) {
+        struct channel *ch = p->channels[i].channel;
+        if (ch && ch->ops && ch->ops->name && strcmp(ch->ops->name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static void claw_reap_retired(struct claw_private *p) {
+    if (!p) return;
+    while (p->mqtt_retired) {
+        struct claw_mqtt_candidate *cand = p->mqtt_retired;
+        p->mqtt_retired = cand->next_retired;
+        cand->next_retired = NULL;
+        if (cand->slot.session) agent_session_cancel(cand->slot.session);
+        if (cand->slot.channel) {
+            channel_stop(cand->slot.channel);
+            channel_destroy(cand->slot.channel);
+        }
+        if (cand->slot.session) agent_session_destroy(cand->slot.session);
+        if (cand->slot.memory) memory_destroy(cand->slot.memory);
+        free(cand);
+    }
+}
+
 static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *res) {
     struct claw_private *p = (struct claw_private *)ud;
     if (!p || !res || !res->token[0] || !res->account_id[0]) return -1;
 
     if (p->cfg.wechat.pending_cleanup[0]) return -1;
-    struct wechat_config prev = p->cfg.wechat;
-    p->cfg.wechat.enabled = 1;
-    snprintf(p->cfg.wechat.token, sizeof(p->cfg.wechat.token), "%s", res->token);
+    if (!claw_has_channel(p, "wechat") && p->channel_count >= CLAW_MAX_CHANNELS) return -1;
+
+    struct claw_config *next_cfg = (struct claw_config *)calloc(1, sizeof(*next_cfg));
+    if (!next_cfg) return -1;
+    *next_cfg = p->cfg;
+    next_cfg->wechat.enabled = 1;
+    snprintf(next_cfg->wechat.token, sizeof(next_cfg->wechat.token), "%s", res->token);
     if (res->base_url[0]) {
-        snprintf(p->cfg.wechat.base_url, sizeof(p->cfg.wechat.base_url), "%s", res->base_url);
+        snprintf(next_cfg->wechat.base_url, sizeof(next_cfg->wechat.base_url), "%s", res->base_url);
     }
-    snprintf(p->cfg.wechat.account_id, sizeof(p->cfg.wechat.account_id), "%s", res->account_id);
-    if (p->cfg.wechat.session[0] == '\0') {
-        snprintf(p->cfg.wechat.session, sizeof(p->cfg.wechat.session), "%s", "wechat");
+    snprintf(next_cfg->wechat.account_id, sizeof(next_cfg->wechat.account_id), "%s", res->account_id);
+    if (next_cfg->wechat.session[0] == '\0') {
+        snprintf(next_cfg->wechat.session, sizeof(next_cfg->wechat.session), "%s", "wechat");
     }
-    claw_detach_channel(p, "wechat");
-    struct channel *ch = channel_create_wechat(&p->mgr, &p->cfg);
-    if (!ch) {
-        p->cfg.wechat = prev;
-        p->cfg.wechat.enabled = 0;
+
+    char session_key[160];
+    struct channel *ch = channel_create_wechat(&p->mgr, next_cfg);
+    if (!ch || channel_identity(ch, next_cfg, NULL, next_cfg->wechat.session, session_key) != 0) {
+        if (ch) channel_destroy(ch);
+        free(next_cfg);
         MG_ERROR(("gateway: failed to create wechat channel after QR login"));
         return -1;
     }
-    if (claw_attach_channel(p, ch, p->cfg.wechat.session, NULL) != 0) {
+    struct memory *mem = memory_create(p->cfg.sessions_dir, session_key, p->cfg.max_history_messages);
+    struct agent_session *session = mem ? agent_session_create(p->agent_core, ch, mem, session_key) : NULL;
+    if (!mem || !session) {
+        if (session) agent_session_destroy(session);
+        if (mem) memory_destroy(mem);
         channel_destroy(ch);
-        p->cfg.wechat = prev;
-        p->cfg.wechat.enabled = 0;
-        MG_ERROR(("gateway: failed to start wechat channel after QR login"));
+        free(next_cfg);
+        MG_ERROR(("gateway: failed to prepare wechat session after QR login"));
         return -1;
     }
+
     char err[256];
     if (p->config_path[0] &&
-        config_save_wechat_binding(p->config_path, 1, p->cfg.wechat.token,
-                                   p->cfg.wechat.base_url, p->cfg.wechat.account_id, NULL,
+        config_save_wechat_binding(p->config_path, 1, next_cfg->wechat.token,
+                                   next_cfg->wechat.base_url, next_cfg->wechat.account_id, NULL,
                                    err, sizeof(err)) != 0) {
         MG_ERROR(("gateway: failed to save wechat binding: %s", err));
-        claw_detach_channel(p, "wechat");
-        p->cfg.wechat = prev;
-        p->cfg.wechat.enabled = 0;
+        agent_session_destroy(session);
+        memory_destroy(mem);
+        channel_destroy(ch);
+        free(next_cfg);
         return -1;
     }
+
+    if (channel_start(ch) != 0) {
+        MG_ERROR(("gateway: failed to start wechat channel after QR login"));
+        agent_session_destroy(session);
+        memory_destroy(mem);
+        channel_destroy(ch);
+        free(next_cfg);
+        return -1;
+    }
+
+    claw_detach_channel(p, "wechat");
+    p->cfg.wechat = next_cfg->wechat;
+    free(next_cfg);
+    struct claw_channel_slot *slot = &p->channels[p->channel_count++];
+    slot->channel = ch;
+    slot->memory = mem;
+    slot->session = session;
 
     MG_INFO(("gateway: wechat bound and started (account_id=%s)", p->cfg.wechat.account_id));
     return 0;
 }
 
-static int cleanup_workspace_id(const struct claw_config *cfg, char out[65]) {
-    char paths[1300];
-    int n = snprintf(paths, sizeof(paths), "%zu:%s%s", strlen(cfg->workspace),
-                     cfg->workspace, cfg->sessions_dir);
-    return n < 0 || (size_t)n >= sizeof(paths) ? -1 : fs_sha256_hex(paths, out, 65);
+static int canonical_path_for_id(const char *path, char out[PATH_MAX]) {
+    if (!path || !path[0]) return -1;
+    if (realpath(path, out) != NULL) return 0;
+    if (errno != ENOENT) return -1;
+
+    char work[PATH_MAX];
+    int n = snprintf(work, sizeof(work), "%s", path);
+    if (n < 0 || (size_t)n >= sizeof(work)) return -1;
+    size_t len = (size_t)n;
+    while (len > 1 && work[len - 1] == '/') work[--len] = '\0';
+
+    char suffix[PATH_MAX];
+    suffix[0] = '\0';
+    for (;;) {
+        char *slash = strrchr(work, '/');
+        const char *comp = slash ? slash + 1 : work;
+        if (!comp[0] || strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) return -1;
+        char next_suffix[PATH_MAX];
+        int sn = suffix[0]
+                     ? snprintf(next_suffix, sizeof(next_suffix), "%s/%s", comp, suffix)
+                     : snprintf(next_suffix, sizeof(next_suffix), "%s", comp);
+        if (sn < 0 || (size_t)sn >= sizeof(next_suffix)) return -1;
+        memcpy(suffix, next_suffix, (size_t)sn + 1);
+
+        const char *parent = NULL;
+        if (!slash) {
+            parent = ".";
+        } else if (slash == work) {
+            work[1] = '\0';
+            parent = work;
+        } else {
+            *slash = '\0';
+            while (slash > work + 1 && *(slash - 1) == '/') *--slash = '\0';
+            parent = work;
+        }
+
+        char base[PATH_MAX];
+        if (realpath(parent, base) != NULL) {
+            int on = strcmp(base, "/") == 0
+                         ? snprintf(out, PATH_MAX, "/%s", suffix)
+                         : snprintf(out, PATH_MAX, "%s/%s", base, suffix);
+            return (on < 0 || on >= PATH_MAX) ? -1 : 0;
+        }
+        if (errno != ENOENT || !slash || strcmp(parent, "/") == 0) return -1;
+    }
+}
+
+static void sha256_update_field(mg_sha256_ctx *ctx, const char *s) {
+    char lenbuf[32];
+    size_t len = strlen(s);
+    int n = snprintf(lenbuf, sizeof(lenbuf), "%zu:", len);
+    if (n > 0) mg_sha256_update(ctx, (const unsigned char *)lenbuf, (size_t)n);
+    if (len > 0) mg_sha256_update(ctx, (const unsigned char *)s, len);
+}
+
+static int cleanup_workspace_id(const struct claw_private *p, char out[65]) {
+    if (!p || p->workspace_fd < 0) return -1;
+    char ws_real[PATH_MAX], sess_real[PATH_MAX];
+    struct stat ws_st;
+    if (realpath(p->cfg.workspace, ws_real) == NULL ||
+        fstat(p->workspace_fd, &ws_st) != 0 ||
+        canonical_path_for_id(p->cfg.sessions_dir, sess_real) != 0) {
+        return -1;
+    }
+    char dev_ino[96];
+    int n = snprintf(dev_ino, sizeof(dev_ino), "v2:%ju:%ju",
+                     (uintmax_t)ws_st.st_dev, (uintmax_t)ws_st.st_ino);
+    if (n < 0 || (size_t)n >= sizeof(dev_ino)) return -1;
+
+    unsigned char digest[32];
+    mg_sha256_ctx ctx;
+    mg_sha256_init(&ctx);
+    sha256_update_field(&ctx, dev_ino);
+    sha256_update_field(&ctx, ws_real);
+    sha256_update_field(&ctx, sess_real);
+    mg_sha256_final(digest, &ctx);
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i * 2] = hex[(digest[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+    out[64] = '\0';
+    return 0;
 }
 
 /* The disabled binding and cleanup intent share a single atomic config write.
@@ -425,7 +570,7 @@ static int finish_wechat_cleanup(struct claw_private *p, char *err, size_t errle
     char *pending = p->cfg.wechat.pending_cleanup;
     if (!pending[0]) return 0;
     char workspace[65], scope[80], cursor[640];
-    if (cleanup_workspace_id(&p->cfg, workspace) || strncmp(workspace, pending, 64) != 0 ||
+    if (cleanup_workspace_id(p, workspace) || strncmp(workspace, pending, 64) != 0 ||
         fs_sync_parent(p->config_path) != 0) {
         snprintf(err, errlen, "WeChat cleanup pending, check workspace and config directory");
         return -1;
@@ -456,7 +601,7 @@ static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
     for (size_t i = 0; i < p->channel_count; i++) {
         struct channel *ch = p->channels[i].channel;
         if (strcmp(ch->ops->name, "wechat") != 0) continue;
-        if (cleanup_workspace_id(&p->cfg, pending) || strlen(ch->scope) != 71 ||
+        if (cleanup_workspace_id(p, pending) || strlen(ch->scope) != 71 ||
             fs_sha256_hex(wx->account_id[0] ? wx->account_id : wx->token, pending + 128, 65) != 0)
             return -1;
         memcpy(pending + 64, ch->scope + 7, 64);
@@ -472,6 +617,39 @@ static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
     return finish_wechat_cleanup(p, err, errlen);
 }
 
+static void on_mqtt_candidate_done(void *ud, int ok, const char *err) {
+    struct claw_mqtt_candidate *cand = (struct claw_mqtt_candidate *)ud;
+    if (!cand || !cand->p) return;
+    struct claw_private *p = cand->p;
+    mqtt_connect_cb cb = cand->cb;
+    void *cb_ud = cand->cb_ud;
+    cand->cb = NULL;
+    cand->cb_ud = NULL;
+    if (p->mqtt_pending == cand) p->mqtt_pending = NULL;
+
+    if (!ok || cand->cancelled) {
+        if (!cand->cancelled) {
+            cand->next_retired = p->mqtt_retired;
+            p->mqtt_retired = cand;
+        }
+        if (cb) cb(cb_ud, 0, err);
+        return;
+    }
+
+    claw_detach_channel(p, "mqtt");
+    if (p->channel_count >= CLAW_MAX_CHANNELS) {
+        cand->next_retired = p->mqtt_retired;
+        p->mqtt_retired = cand;
+        if (cb) cb(cb_ud, 0, "too many active channels");
+        return;
+    }
+    p->channels[p->channel_count++] = cand->slot;
+    memset(&cand->slot, 0, sizeof(cand->slot));
+    p->cfg.mqtt.enabled = 1;
+    free(cand);
+    if (cb) cb(cb_ud, 1, NULL);
+}
+
 static int gw_on_mqtt_connect(void *ud, const struct mqtt_hermit_opts *opts,
                               mqtt_connect_cb cb, void *cb_ud, char *err, size_t errlen) {
     struct claw_private *p = (struct claw_private *)ud;
@@ -479,20 +657,77 @@ static int gw_on_mqtt_connect(void *ud, const struct mqtt_hermit_opts *opts,
         if (err && errlen > 0) snprintf(err, errlen, "invalid mqtt_connect state");
         return -1;
     }
-    claw_detach_channel(p, "mqtt");
-    struct channel *ch = channel_create_mqtt_hermit(&p->mgr, opts, cb, cb_ud);
+    if (!claw_has_channel(p, "mqtt") && p->channel_count >= CLAW_MAX_CHANNELS) {
+        if (err && errlen > 0) snprintf(err, errlen, "too many active channels");
+        return -1;
+    }
+
+    if (p->mqtt_pending) {
+        struct claw_mqtt_candidate *old = p->mqtt_pending;
+        p->mqtt_pending = NULL;
+        old->cancelled = 1;
+        mqtt_connect_cb old_cb = old->cb;
+        void *old_cb_ud = old->cb_ud;
+        old->cb = NULL;
+        old->cb_ud = NULL;
+        if (old->slot.channel) channel_stop(old->slot.channel);
+        old->next_retired = p->mqtt_retired;
+        p->mqtt_retired = old;
+        if (old_cb) old_cb(old_cb_ud, 0, "superseded by new mqtt_connect");
+    }
+
+    struct claw_mqtt_candidate *cand = (struct claw_mqtt_candidate *)calloc(1, sizeof(*cand));
+    if (!cand) {
+        if (err && errlen > 0) snprintf(err, errlen, "out of memory");
+        return -1;
+    }
+    cand->p = p;
+    cand->cb = cb;
+    cand->cb_ud = cb_ud;
+
+    struct channel *ch = channel_create_mqtt_hermit(&p->mgr, opts, on_mqtt_candidate_done, cand);
     if (!ch) {
+        free(cand);
         if (err && errlen > 0) snprintf(err, errlen, "failed to create hermit mqtt channel");
         return -1;
     }
-    const char *session = p->cfg.mqtt.session[0] ? p->cfg.mqtt.session : "mqtt";
-    if (claw_attach_channel(p, ch, session, opts) != 0) {
-        /* channel_destroy invokes cb(cb_ud, 0, ...) which replies and frees cb_ud. */
+    const char *session_name = p->cfg.mqtt.session[0] ? p->cfg.mqtt.session : "mqtt";
+    char session_key[160];
+    if (channel_identity(ch, &p->cfg, opts, session_name, session_key) != 0) {
+        cand->cancelled = 1;
+        cand->cb = NULL;
         channel_destroy(ch);
-        p->cfg.mqtt.enabled = 0;
-        return 0;
+        free(cand);
+        if (err && errlen > 0) snprintf(err, errlen, "failed to build mqtt channel identity");
+        return -1;
     }
-    p->cfg.mqtt.enabled = 1;
+    struct memory *mem = memory_create(p->cfg.sessions_dir, session_key, p->cfg.max_history_messages);
+    struct agent_session *session = mem ? agent_session_create(p->agent_core, ch, mem, session_key) : NULL;
+    if (!mem || !session) {
+        cand->cancelled = 1;
+        cand->cb = NULL;
+        if (session) agent_session_destroy(session);
+        if (mem) memory_destroy(mem);
+        channel_destroy(ch);
+        free(cand);
+        if (err && errlen > 0) snprintf(err, errlen, "failed to create mqtt session");
+        return -1;
+    }
+    cand->slot.channel = ch;
+    cand->slot.memory = mem;
+    cand->slot.session = session;
+    p->mqtt_pending = cand;
+    if (channel_start(ch) != 0) {
+        if (p->mqtt_pending == cand) p->mqtt_pending = NULL;
+        cand->cancelled = 1;
+        cand->cb = NULL;
+        agent_session_destroy(session);
+        memory_destroy(mem);
+        channel_destroy(ch);
+        free(cand);
+        if (err && errlen > 0) snprintf(err, errlen, "failed to start hermit mqtt channel");
+        return -1;
+    }
     MG_INFO(("gateway: mqtt_connect started broker=%s agent_id=%s", opts->broker, opts->agent_id));
     return 0;
 }
@@ -508,6 +743,14 @@ static void claw_cleanup(struct claw_private *p) {
         mg_free(p->cron_timer);
         p->cron_timer = NULL;
     }
+    struct claw_mqtt_candidate *pending = p->mqtt_pending;
+    p->mqtt_pending = NULL;
+    if (pending) {
+        pending->cancelled = 1;
+        if (pending->slot.session) agent_session_cancel(pending->slot.session);
+        if (pending->slot.channel) channel_stop(pending->slot.channel);
+    }
+    claw_reap_retired(p);
     for (size_t i = 0; i < p->channel_count; i++) {
         if (p->channels[i].session) agent_session_cancel(p->channels[i].session);
     }
@@ -516,6 +759,12 @@ static void claw_cleanup(struct claw_private *p) {
     }
     if (p->executor) tool_executor_destroy(p->executor);
     if (p->mgr_inited) mg_mgr_free(&p->mgr);
+    if (pending) {
+        if (pending->slot.channel) channel_destroy(pending->slot.channel);
+        if (pending->slot.session) agent_session_destroy(pending->slot.session);
+        if (pending->slot.memory) memory_destroy(pending->slot.memory);
+        free(pending);
+    }
     for (size_t i = 0; i < p->channel_count; i++) {
         if (p->channels[i].channel) channel_destroy(p->channels[i].channel);
         if (p->channels[i].session) agent_session_destroy(p->channels[i].session);
@@ -757,6 +1006,7 @@ static void claw_run(struct claw_private *p) {
     if (!p) return;
     while (s_signo == 0 && !p->stop) {
         mg_mgr_poll(&p->mgr, 100);
+        claw_reap_retired(p);
         http_client_poll_dns(&p->mgr, &p->dns);
     }
 }
