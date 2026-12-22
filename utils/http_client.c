@@ -259,12 +259,12 @@ void http_client_tls_init_mtls(struct mg_connection *c, const char *url,
                                const char *key_pem, size_t key_len) {
     if (!c || !url) return;
     struct mg_tls_opts opts;
+    char ipbuf[128];
     memset(&opts, 0, sizeof(opts));
     struct mg_str host = mg_url_host(url);
     /* Pass IP literals as name too: mongoose verifies IP SAN without sending SNI. */
     if (host.len >= 2 && host.buf[0] == '[' && host.buf[host.len - 1] == ']' &&
-        host.len - 2 < 128) {
-        char ipbuf[128];
+        host.len - 2 < sizeof(ipbuf)) {
         size_t n = host.len - 2;
         memcpy(ipbuf, host.buf + 1, n);
         ipbuf[n] = '\0';

@@ -138,6 +138,7 @@ class FaultTests(unittest.TestCase):
             self.assertEqual(saved["enabled"], enabled)
             self.assertEqual(len(json.loads(path.read_text())), 1)
         self.assertIn("pending_cleanup", saved)
+        self.assertEqual(self.request("weixin_qrcode")[0], 409)
         self.assertEqual(cw.terminate()[0], 0)
         saved["token"] = "new-login"
         restarted = self.start(gateway=True, wechat=saved)

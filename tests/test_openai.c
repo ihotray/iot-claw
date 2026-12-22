@@ -834,12 +834,27 @@ static void test_chunked_sse_malformed_and_conflicting_cl(void) {
     }
 }
 
+static void test_ipv6_tls_init_scope(void) {
+    struct mg_mgr mgr;
+    mg_log_set(MG_LL_ERROR);
+    mg_mgr_init(&mgr);
+    struct mg_connection c;
+    memset(&c, 0, sizeof(c));
+    c.mgr = &mgr;
+    c.is_tls = 1;
+    http_client_tls_init_mtls(&c, "https://[::1]:8443/v1/chat/completions",
+                              NULL, 0, NULL, 0, NULL, 0);
+    mg_tls_free(&c);
+    mg_mgr_free(&mgr);
+}
+
 int main(void) {
     test_url_and_build_request();
     test_parse_response();
     test_async_http_roundtrip();
     test_async_http_500_and_timeout();
     test_tls_time_init();
+    test_ipv6_tls_init_scope();
     test_max_recv_cap_and_truncation();
     test_generic_provider_vtable();
     test_sse_streaming_text_and_tool_calls();

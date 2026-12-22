@@ -751,6 +751,10 @@ static void handle_weixin_qrcode(struct gateway *gw, struct mg_connection *c,
         reply_error(c, 500, "missing config");
         return;
     }
+    if (cfg->wechat.pending_cleanup[0]) {
+        reply_error(c, 409, "wechat unbind cleanup pending");
+        return;
+    }
     if (gw->wx_qr_client && !gw->wx_qr_client->is_closing && !gw->wx_qr_client->is_draining) {
         reply_error(gw->wx_qr_client, 409, "superseded by new weixin_qrcode request");
         if (gw->wx_qr_close_after) gw->wx_qr_client->is_draining = 1;

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "utils/cJSON.h"
+#include "utils/fs_util.h"
 
 #define CONFIG_MAX_FILE_BYTES (1024L * 1024L)
 
@@ -782,6 +783,10 @@ static int save_json_atomic(const char *path, cJSON *root, char *err, size_t err
     if (rename(tmp_path, path) != 0) {
         unlink(tmp_path);
         set_err(err, errlen, "failed to replace config file");
+        return -1;
+    }
+    if (fs_sync_parent(path) != 0) {
+        set_err(err, errlen, "failed to sync config directory");
         return -1;
     }
     return 0;
