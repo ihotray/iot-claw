@@ -3693,6 +3693,21 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read(timeout=5)
         self.assertEqual(code, 0)
 
+    def test_gateway_weixin_status_legacy_token(self):
+        import urllib.request
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cw = self.start_session(tui_mode=False, env={"IOT_CLAW_WECHAT_TOKEN": ""}, overrides={
+            "gateway": {"enabled": True, "listen": f"127.0.0.1:{port}"},
+            "wechat": {"enabled": True, "token": "legacy-token", "base_url": self.server.api_base},
+        })
+        cw.read_until(b"channels=1")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/hermit/command",
+                                    data=b'{"action":"weixin_status"}', timeout=3) as resp:
+            self.assertEqual(json.load(resp), {"bound": True, "account_id": ""})
+
     def test_gateway_weixin_qrcode_status_and_unbind(self):
         import hashlib
         import urllib.error
