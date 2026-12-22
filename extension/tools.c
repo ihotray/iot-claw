@@ -46,6 +46,7 @@ struct shell_tool_ctx {
 };
 
 struct fs_tool_ctx;
+static int fs_tool_ctx_add_canonical(struct fs_tool_ctx *fctx, const char *canon);
 static int fs_tool_ctx_add_protected(struct fs_tool_ctx *fctx, const char *path);
 
 static void shell_tool_ctx_destroy(void *ctx) {
@@ -302,31 +303,6 @@ void tools_update_security(struct tool_registry *reg, const struct shell_config 
     }
 }
 
-int tools_update_paths(struct tool_registry *reg, const struct claw_config *cfg,
-                       const char *config_path) {
-    if (!reg || !cfg) return -1;
-    int rc = 0;
-    for (size_t i = 0; i < reg->count; i++) {
-        const char *name = reg->entries[i].name;
-        if (strcmp(name, "read_file") != 0 && strcmp(name, "write_file") != 0) continue;
-        if (!reg->entries[i].ctx) continue;
-        struct fs_tool_ctx *fctx = (struct fs_tool_ctx *)reg->entries[i].ctx;
-        if (cfg->sessions_dir[0] &&
-            fs_tool_ctx_add_protected(fctx, cfg->sessions_dir) != 0) {
-            rc = -1;
-        }
-        if (cfg->system_prompt_path[0] &&
-            fs_tool_ctx_add_protected(fctx, cfg->system_prompt_path) != 0) {
-            rc = -1;
-        }
-        if (config_path && config_path[0] &&
-            fs_tool_ctx_add_protected(fctx, config_path) != 0) {
-            rc = -1;
-        }
-    }
-    return rc;
-}
-
 static int path_has_dotdot(const char *rel) {
     const char *p = rel;
     while (*p) {
@@ -432,6 +408,10 @@ static int fs_tool_ctx_add_protected(struct fs_tool_ctx *fctx, const char *path)
     if (!fctx || !path || !path[0]) return 0;
     char canon[PATH_MAX];
     if (canonicalize_maybe_missing(path, canon, sizeof(canon)) != 0) return -1;
+    return fs_tool_ctx_add_canonical(fctx, canon);
+}
+
+static int fs_tool_ctx_add_canonical(struct fs_tool_ctx *fctx, const char *canon) {
     int rc = 0;
     pthread_mutex_lock(&fctx->mu);
     for (size_t i = 0; i < fctx->protected_count; i++) {
@@ -509,6 +489,65 @@ static struct fs_tool_ctx *fs_tool_ctx_create(const struct claw_config *cfg, con
         return NULL;
     }
     return fctx;
+}
+
+/* Only the event loop changes path lists. Workers read them under ctx->mu.
+ * Keep the live contexts stable and prepare both replacement lists privately. */
+struct tool_paths {
+    struct fs_tool_ctx *live[2];
+    struct fs_tool_ctx *next[2];
+    size_t count;
+};
+
+void tools_finish_paths(struct tool_paths *paths, int commit) {
+    if (!paths) return;
+    for (size_t i = 0; i < paths->count; i++) {
+        struct fs_tool_ctx *live = paths->live[i], *next = paths->next[i];
+        if (commit) {
+            pthread_mutex_lock(&live->mu);
+            char **old = live->protected_paths;
+            size_t count = live->protected_count;
+            live->protected_paths = next->protected_paths;
+            live->protected_count = next->protected_count;
+            next->protected_paths = old;
+            next->protected_count = count;
+            pthread_mutex_unlock(&live->mu);
+        }
+        fs_tool_ctx_destroy(next);
+    }
+    free(paths);
+}
+
+struct tool_paths *tools_prepare_paths(struct tool_registry *reg, const struct claw_config *cfg,
+                                       const char *config_path) {
+    if (!reg || !cfg) return NULL;
+    struct tool_paths *paths = calloc(1, sizeof(*paths));
+    if (!paths) return NULL;
+    for (size_t i = 0; i < reg->count; i++) {
+        const char *name = reg->entries[i].name;
+        if (strcmp(name, "read_file") != 0 && strcmp(name, "write_file") != 0) continue;
+        struct fs_tool_ctx *live = reg->entries[i].ctx;
+        if (!live || paths->count >= 2) goto fail;
+        struct fs_tool_ctx *next = fs_tool_ctx_create(cfg, config_path);
+        if (!next) goto fail;
+        paths->live[paths->count] = live;
+        paths->next[paths->count++] = next;
+        for (size_t j = 0; j < live->protected_count; j++) {
+            if (fs_tool_ctx_add_canonical(next, live->protected_paths[j]) != 0) goto fail;
+        }
+    }
+    return paths;
+fail:
+    tools_finish_paths(paths, 0);
+    return NULL;
+}
+
+int tools_update_paths(struct tool_registry *reg, const struct claw_config *cfg,
+                       const char *config_path) {
+    struct tool_paths *paths = tools_prepare_paths(reg, cfg, config_path);
+    if (!paths) return -1;
+    tools_finish_paths(paths, 1);
+    return 0;
 }
 
 static int path_is_internal_protected(const struct fs_tool_ctx *fctx, const char *ws_real,

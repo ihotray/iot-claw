@@ -120,7 +120,7 @@ $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(ALL_CPPFLAGS) $(ALL_CFLAGS) -MMD -MP -c $< -o $@
 
--include $(DEPS)
+-include $(DEPS) $(BUILD_DIR)/tests/fault_hooks.d
 
 $(BUILD_DIR)/test_%: tests/test_%.c $(LIB_OBJS)
 	@mkdir -p $(dir $@)
@@ -139,3 +139,11 @@ endif
 
 clean:
 	rm -rf $(BUILD_DIR) $(PROG)
+
+# Native regression tests for failure paths. Requires a linker with --wrap.
+.PHONY: test-faults
+test-faults: $(BUILD_DIR)/iot-claw-faults
+	python3 tests/faults.py $<
+
+$(BUILD_DIR)/iot-claw-faults: $(APP_OBJS) $(LIB_OBJS) $(BUILD_DIR)/tests/fault_hooks.o
+	$(CC) $^ $(ALL_LDFLAGS) -Wl,--wrap=provider_chat_stream_async,--wrap=skills_build_prompt,--wrap=fsync $(ALL_LDLIBS) -o $@

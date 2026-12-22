@@ -205,13 +205,9 @@ static void on_cron_tick(void *arg) {
         if (!target || !target->session || !channel_is_running(target->channel) ||
             channel_mqtt_is_idle_hermit(target->channel)) continue;
 
-        const char *peer = job.peer[0] ? job.peer : NULL;
-        int trc = agent_session_trigger_prompt(target->session, peer, job.prompt);
+        int trc = agent_session_trigger_cron(target->session, &job);
         if (trc == AGENT_TRIGGER_OK) {
-            MG_INFO(("cron: triggered %s (%s)", job.id, job.name));
-            if (cron_store_mark_dispatched(p->cron, job.id, now) != 0) {
-                MG_ERROR(("cron: failed to persist dispatched job %s", job.id));
-            }
+            MG_INFO(("cron: started %s (%s)", job.id, job.name));
             break;
         }
         if (trc == AGENT_TRIGGER_BLOCKED) {
@@ -302,32 +298,34 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
         if (err && errlen > 0) snprintf(err, errlen, "failed to reload skills");
         return -1;
     }
-    if (tools_update_paths(p->tools, next_cfg, p->config_path) != 0) {
+    struct agent_core *prompt = agent_prepare_prompt(next_cfg, new_skills);
+    struct tool_paths *paths = prompt ? tools_prepare_paths(p->tools, next_cfg, p->config_path) : NULL;
+    /* Provider allocates all new fields before changing any live field.
+     * Everything after it succeeds is a no-fail swap on the event loop. */
+    if (!paths || provider_openai_update(p->provider, next_cfg) != 0) {
+        if (err && errlen) snprintf(err, errlen, "%s", !prompt ? "failed to rebuild system prompt" :
+                                    !paths ? "failed to update protected paths" : "failed to update provider");
+        tools_finish_paths(paths, 0);
+        agent_core_destroy(prompt);
         skills_destroy(new_skills);
         free(next_cfg);
-        if (err && errlen > 0) snprintf(err, errlen, "failed to update protected paths");
         return -1;
     }
-    if (provider_openai_update(p->provider, next_cfg) != 0) {
-        skills_destroy(new_skills);
-        free(next_cfg);
-        if (err && errlen > 0) snprintf(err, errlen, "failed to update provider");
-        return -1;
-    }
+    tools_finish_paths(paths, 1);
     p->cfg = *next_cfg;
     free(next_cfg);
     tools_update_security(p->tools, &p->cfg.shell, &p->cfg.security);
-    struct skills *old_skills = p->skills;
+    agent_commit_prompt(p->agent_core, prompt);
+    skills_destroy(p->skills);
     p->skills = new_skills;
-    int refresh_rc = agent_core_set_skills(p->agent_core, p->skills);
-    skills_destroy(old_skills);
-    if (refresh_rc != 0) {
-        if (err && errlen) snprintf(err, errlen, "failed to rebuild system prompt");
-        return -1;
-    }
     MG_INFO(("gateway: reloaded config and skills (model=%s skills=%zu)",
              p->cfg.model, skills_count(p->skills)));
     return 0;
+}
+
+static int gw_skill_loaded(void *ud, const char *id) {
+    struct claw_private *p = ud;
+    return strcmp(skills_body_status(p->skills, id), "not_loaded") != 0;
 }
 
 static int gw_on_skills_changed(void *ud, const char *id, const char **body_status,
@@ -339,24 +337,26 @@ static int gw_on_skills_changed(void *ud, const char *id, const char **body_stat
         if (err && errlen > 0) snprintf(err, errlen, "failed to reload skills");
         return -1;
     }
-    struct skills *old_skills = p->skills;
-    p->skills = new_skills;
-    int refresh_rc = agent_core_set_skills(p->agent_core, p->skills);
-    skills_destroy(old_skills);
-    if (refresh_rc != 0) {
-        if (err && errlen) snprintf(err, errlen, "failed to rebuild system prompt");
+    struct agent_core *prompt = agent_prepare_prompt(&p->cfg, new_skills);
+    if (!prompt || (body_status && !strcmp(skills_body_status(new_skills, id), "not_loaded"))) {
+        agent_core_destroy(prompt);
+        skills_destroy(new_skills);
+        if (err && errlen) snprintf(err, errlen, "failed to load skill into system prompt");
         return -1;
     }
-    *body_status = skills_body_status(new_skills, id);
+    agent_commit_prompt(p->agent_core, prompt);
+    skills_destroy(p->skills);
+    p->skills = new_skills;
+    if (body_status) *body_status = skills_body_status(new_skills, id);
     MG_INFO(("gateway: skills reloaded (count=%zu)", skills_count(p->skills)));
     return 0;
 }
 
-static void gw_on_prompt_changed(void *ud) {
+static int gw_on_prompt_changed(void *ud) {
     struct claw_private *p = (struct claw_private *)ud;
-    if (!p || !p->agent_core) return;
-    agent_core_invalidate_prompt(p->agent_core);
+    if (!p || agent_core_invalidate_prompt(p->agent_core) != 0) return -1;
     MG_INFO(("gateway: system prompt reloaded"));
+    return 0;
 }
 
 static void gw_on_security_changed(void *ud) {
@@ -370,6 +370,7 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
     struct claw_private *p = (struct claw_private *)ud;
     if (!p || !res || !res->token[0] || !res->account_id[0]) return -1;
 
+    if (p->cfg.wechat.pending_cleanup[0]) return -1;
     struct wechat_config prev = p->cfg.wechat;
     p->cfg.wechat.enabled = 1;
     snprintf(p->cfg.wechat.token, sizeof(p->cfg.wechat.token), "%s", res->token);
@@ -398,7 +399,7 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
     char err[256];
     if (p->config_path[0] &&
         config_save_wechat_binding(p->config_path, 1, p->cfg.wechat.token,
-                                   p->cfg.wechat.base_url, p->cfg.wechat.account_id,
+                                   p->cfg.wechat.base_url, p->cfg.wechat.account_id, NULL,
                                    err, sizeof(err)) != 0) {
         MG_ERROR(("gateway: failed to save wechat binding: %s", err));
         claw_detach_channel(p, "wechat");
@@ -411,36 +412,64 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
     return 0;
 }
 
+static int cleanup_workspace_id(const struct claw_config *cfg, char out[65]) {
+    char paths[1300];
+    int n = snprintf(paths, sizeof(paths), "%zu:%s%s", strlen(cfg->workspace),
+                     cfg->workspace, cfg->sessions_dir);
+    return n < 0 || (size_t)n >= sizeof(paths) ? -1 : fs_sha256_hex(paths, out, 65);
+}
+
+/* The disabled binding and cleanup intent share a single atomic config write.
+ * Resume only in the originating workspace. Never persist the old token. */
+static int finish_wechat_cleanup(struct claw_private *p, char *err, size_t errlen) {
+    char *pending = p->cfg.wechat.pending_cleanup;
+    if (!pending[0]) return 0;
+    char workspace[65], scope[80], cursor[640];
+    if (cleanup_workspace_id(&p->cfg, workspace) || strncmp(workspace, pending, 64) != 0 ||
+        fs_sync_parent(p->config_path) != 0) {
+        snprintf(err, errlen, "WeChat cleanup pending, check workspace and config directory");
+        return -1;
+    }
+    snprintf(scope, sizeof(scope), "wechat:%.64s", pending + 64);
+    int n = snprintf(cursor, sizeof(cursor), "%s/wechat_sync_buf_%.64s.txt",
+                     p->cfg.sessions_dir, pending + 128);
+    if (n < 0 || (size_t)n >= sizeof(cursor) || !p->cron ||
+        cron_store_clear_channel(p->cron, scope) != 0 ||
+        (unlink(cursor) != 0 && errno != ENOENT) ||
+        (fs_sync_parent(cursor) != 0 && errno != ENOENT)) {
+        snprintf(err, errlen, "WeChat disabled, retry unbind to finish cleanup");
+        return -1;
+    }
+    if (config_finish_wechat_cleanup(p->config_path, pending, err, errlen) != 0)
+        return -1;
+    pending[0] = '\0';
+    return 0;
+}
+
 static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
     struct claw_private *p = (struct claw_private *)ud;
     if (!p) return -1;
-    char old_account[sizeof(p->cfg.wechat.account_id)];
-    snprintf(old_account, sizeof(old_account), "%s", p->cfg.wechat.account_id);
-    for (size_t i = 0; p->cron && i < p->channel_count; i++) {
+    struct wechat_config *wx = &p->cfg.wechat;
+    if (wx->pending_cleanup[0]) return finish_wechat_cleanup(p, err, errlen);
+
+    char pending[193] = {0};
+    for (size_t i = 0; i < p->channel_count; i++) {
         struct channel *ch = p->channels[i].channel;
         if (strcmp(ch->ops->name, "wechat") != 0) continue;
-        agent_session_cancel(p->channels[i].session);
-        if (cron_store_clear_channel(p->cron, ch->scope) != 0) {
-            snprintf(err, errlen, "failed to clear WeChat cron jobs");
+        if (cleanup_workspace_id(&p->cfg, pending) || strlen(ch->scope) != 71 ||
+            fs_sha256_hex(wx->account_id[0] ? wx->account_id : wx->token, pending + 128, 65) != 0)
             return -1;
-        }
+        memcpy(pending + 64, ch->scope + 7, 64);
+        break;
     }
-    claw_detach_channel(p, "wechat");
-    const char *state_dir = p->cfg.sessions_dir[0] ? p->cfg.sessions_dir : p->cfg.workspace;
-    char sync_path[640];
-    if (state_dir[0] &&
-        wechat_sync_buf_path(state_dir, old_account[0] ? old_account : p->cfg.wechat.token, sync_path, sizeof(sync_path)) == 0) {
-        (void)unlink(sync_path);
-    }
-    p->cfg.wechat.enabled = 0;
-    p->cfg.wechat.token[0] = '\0';
-    p->cfg.wechat.account_id[0] = '\0';
-    if (p->config_path[0] &&
-        config_save_wechat_binding(p->config_path, 0, "", NULL, "", err, errlen) != 0) {
+    if (config_save_wechat_binding(p->config_path, 0, "", NULL, "", pending, err, errlen) != 0)
         return -1;
-    }
-    MG_INFO(("gateway: wechat unbound and stopped"));
-    return 0;
+    claw_detach_channel(p, "wechat");
+    wx->enabled = 0;
+    wx->token[0] = '\0';
+    wx->account_id[0] = '\0';
+    memcpy(wx->pending_cleanup, pending, sizeof(pending));
+    return finish_wechat_cleanup(p, err, errlen);
 }
 
 static int gw_on_mqtt_connect(void *ud, const struct mqtt_hermit_opts *opts,
@@ -618,6 +647,14 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
     if (p->cron) {
         (void)cron_register_tool(p->tools, p->cron);
     }
+    if (!o->tui_mode && p->cfg.wechat.pending_cleanup[0]) {
+        if (p->cfg.wechat.enabled) {
+            fprintf(stderr, "iot-claw: cannot enable WeChat with unfinished cleanup\n");
+            goto fail;
+        }
+        if (finish_wechat_cleanup(p, err, sizeof(err)) != 0)
+            MG_ERROR(("wechat: %s", err));
+    }
     size_t worker_threads = (size_t)(p->cfg.tui.enabled ? 1 : 0) +
                             (size_t)(p->cfg.mqtt.enabled ? 1 : 0) +
                             (size_t)(p->cfg.wechat.enabled ? 1 : 0) +
@@ -690,6 +727,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
         gw_hooks.on_reload = gw_on_reload;
         gw_hooks.on_wechat_confirmed = gw_on_wechat_confirmed;
         gw_hooks.on_wechat_unbind = gw_on_wechat_unbind;
+        gw_hooks.skill_loaded = gw_skill_loaded;
         gw_hooks.on_skills_changed = gw_on_skills_changed;
         gw_hooks.on_prompt_changed = gw_on_prompt_changed;
         gw_hooks.on_security_changed = gw_on_security_changed;

@@ -24,6 +24,7 @@ struct memory {
     int max_history_messages;
     cJSON *history;
     size_t disk_lines;
+    int sync_dirty;
 };
 
 static int valid_message(const cJSON *item) {
@@ -387,8 +388,14 @@ struct memory *memory_create(const char *sessions_dir, const char *session_key, 
     return mem;
 }
 
+static void sync_history_dir(struct memory *mem) {
+    mem->sync_dirty = fs_sync_parent(mem->path) != 0;
+    if (mem->sync_dirty) fprintf(stderr, "memory: failed to sync parent of %s\n", mem->path);
+}
+
 void memory_destroy(struct memory *mem) {
     if (!mem) return;
+    if (mem->sync_dirty) sync_history_dir(mem);
     cJSON_Delete(mem->history);
     free(mem->path);
     free(mem);
@@ -425,7 +432,7 @@ static int memory_compact(struct memory *mem) {
         cJSON_free(printed);
         if (!ok) break;
     }
-    if (fflush(f) != 0) ok = 0;
+    if (fflush(f) != 0 || fsync(fileno(f)) != 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
     if (!ok || rename(tmp, mem->path) != 0) {
         remove(tmp);
@@ -433,6 +440,8 @@ static int memory_compact(struct memory *mem) {
         return -1;
     }
     free(tmp);
+    /* Rename is visible. Never roll back only the in-memory history. */
+    sync_history_dir(mem);
     mem->disk_lines = (size_t)count;
     return 0;
 }
@@ -546,6 +555,7 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
     cJSON_Delete(pending);
     trim_history(mem->history, mem->max_history_messages);
     trim_history_bytes(mem->history);
+    if (mem->sync_dirty) sync_history_dir(mem);
     maybe_compact(mem);
     return 0;
 }

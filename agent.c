@@ -89,6 +89,7 @@ struct agent_session {
     int manual_compact;
     int emergency_retried;
     int is_cron_turn;
+    char pending_cron_id[sizeof(((struct cron_due_job *)0)->id)];
 };
 
 struct turn_cb_ctx {
@@ -155,6 +156,7 @@ static void session_reset_turn(struct agent_session *s) {
     s->manual_compact = 0;
     s->emergency_retried = 0;
     s->is_cron_turn = 0;
+    s->pending_cron_id[0] = '\0';
     s->tool_rounds = 0;
     s->total_tool_calls = 0;
     s->state = AGENT_IDLE;
@@ -594,17 +596,20 @@ static int start_request(struct agent_session *s) {
         session_fail(s, "out of memory");
         return -1;
     }
-    if (s->tool_rounds == 0 || !s->core->system_prompt) {
-        (void)refresh_system_prompt(s->core);
+    if ((s->tool_rounds == 0 || s->core->prompt_dirty || !s->core->system_prompt) &&
+        refresh_system_prompt(s->core) != 0) {
+        cJSON_Delete(sys);
+        cJSON_Delete(messages);
+        session_fail(s, "failed to rebuild system prompt");
+        return -1;
     }
-    if (!s->core->system_prompt) {
+    if (!cJSON_AddStringToObject(sys, "role", "system") ||
+        !cJSON_AddStringToObject(sys, "content", s->core->system_prompt)) {
         cJSON_Delete(sys);
         cJSON_Delete(messages);
         session_fail(s, "out of memory");
         return -1;
     }
-    cJSON_AddStringToObject(sys, "role", "system");
-    cJSON_AddStringToObject(sys, "content", s->core->system_prompt);
     cJSON_AddItemToArray(messages, sys);
 
     const cJSON *history = memory_history(s->mem);
@@ -612,14 +617,24 @@ static int start_request(struct agent_session *s) {
         const cJSON *item = NULL;
         cJSON_ArrayForEach(item, history) {
             cJSON *dup = cJSON_Duplicate(item, 1);
-            if (dup) cJSON_AddItemToArray(messages, dup);
+            if (!dup) {
+                cJSON_Delete(messages);
+                session_fail(s, "out of memory");
+                return -1;
+            }
+            cJSON_AddItemToArray(messages, dup);
         }
     }
     if (s->staged) {
         const cJSON *item = NULL;
         cJSON_ArrayForEach(item, s->staged) {
             cJSON *dup = cJSON_Duplicate(item, 1);
-            if (dup) cJSON_AddItemToArray(messages, dup);
+            if (!dup) {
+                cJSON_Delete(messages);
+                session_fail(s, "out of memory");
+                return -1;
+            }
+            cJSON_AddItemToArray(messages, dup);
         }
     }
     MG_DEBUG(("agent: llm request ch=%s peer=%s round=%d msgs=%d",
@@ -650,6 +665,12 @@ static int start_request(struct agent_session *s) {
         if (s->pending_llm_ctx == cb) s->pending_llm_ctx = NULL;
         free(cb);
         session_fail(s, "failed to send request");
+    } else if (s->pending_cron_id[0]) {
+        /* An automatic summary can precede the first actual request. Only
+         * advance the schedule here, once, never for a summary or tool round. */
+        if (cron_store_mark_dispatched(s->core->cron, s->pending_cron_id, time(NULL)) != 0)
+            MG_ERROR(("cron: failed to persist dispatched job %s", s->pending_cron_id));
+        s->pending_cron_id[0] = '\0';
     }
     return rc;
 }
@@ -712,6 +733,10 @@ static void on_compact_result(void *ud, struct provider_result result) {
              session_ch_name(s), s->active_peer ? s->active_peer : "-", applied));
     cJSON_Delete(result.message);
     free(result.error);
+    if (s->pending_cron_id[0] && !channel_is_running(s->ch)) {
+        session_finish_turn(s);
+        return;
+    }
     start_request(s);
 }
 
@@ -759,7 +784,7 @@ static int start_compaction(struct agent_session *s, int split_idx) {
     return 0;
 }
 
-static void start_task(struct agent_session *s, const char *msg, const char *peer) {
+static int start_task(struct agent_session *s, const char *msg, const char *peer) {
     s->turn_id++;
     s->state = AGENT_WAIT_LLM;
     s->tool_rounds = 0;
@@ -774,29 +799,29 @@ static void start_task(struct agent_session *s, const char *msg, const char *pee
     s->staged_bytes = 0;
     if (!s->staged || (peer && peer[0] && !s->active_peer)) {
         session_fail(s, "out of memory");
-        return;
+        return -1;
     }
     cJSON *user = cJSON_CreateObject();
-    if (!user) {
+    if (!user || !cJSON_AddStringToObject(user, "role", "user") ||
+        !cJSON_AddStringToObject(user, "content", msg)) {
+        cJSON_Delete(user);
         session_fail(s, "out of memory");
-        return;
+        return -1;
     }
-    cJSON_AddStringToObject(user, "role", "user");
-    cJSON_AddStringToObject(user, "content", msg);
     size_t user_size = json_measure_bounded(user, AGENT_MAX_STAGED_BYTES, 0);
     if (user_size > AGENT_MAX_STAGED_BYTES) {
         cJSON_Delete(user);
         session_fail(s, "input exceeds size limit");
-        return;
+        return -1;
     }
     cJSON_AddItemToArray(s->staged, user);
     s->staged_bytes += user_size;
     int split_idx = 0;
     if (memory_compaction_split(s->mem, s->core->cfg->max_history_bytes, &split_idx) &&
         start_compaction(s, split_idx) == 0) {
-        return;
+        return 0;
     }
-    start_request(s);
+    return start_request(s);
 }
 
 static int is_tui_channel(const struct channel *ch) {
@@ -1064,15 +1089,23 @@ static const char *const PROMPT_RELPATHS[PROMPT_FILE_COUNT - 1] = {
 };
 
 static char *load_workspace_markdown(const char *workspace, const char *relpath,
-                                     long max_bytes, int keep_tail) {
+                                     long max_bytes, int keep_tail, int *failed) {
     if (!workspace || !workspace[0] || !relpath || !relpath[0] || max_bytes <= 0) return NULL;
     char path[640];
     int n = snprintf(path, sizeof(path), "%s/%s", workspace, relpath);
     if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
     int fd = open(path, O_RDONLY | O_NONBLOCK);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        if (errno != ENOENT && errno != ELOOP) *failed = 1;
+        return NULL;
+    }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0) {
+        *failed = 1;
+        close(fd);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
         close(fd);
         return NULL;
     }
@@ -1091,6 +1124,7 @@ static char *load_workspace_markdown(const char *workspace, const char *relpath,
         fprintf(stderr, "agent: %s exceeds %ld bytes; keeping latest %ld bytes\n",
                 path, max_bytes, max_bytes);
         if (lseek(fd, st.st_size - max_bytes, SEEK_SET) < 0) {
+            *failed = 1;
             close(fd);
             return NULL;
         }
@@ -1099,17 +1133,20 @@ static char *load_workspace_markdown(const char *workspace, const char *relpath,
     }
     FILE *f = fdopen(fd, "rb");
     if (!f) {
+        *failed = 1;
         close(fd);
         return NULL;
     }
     char *raw = (char *)malloc(sz + 1);
     if (!raw) {
+        *failed = 1;
         fclose(f);
         return NULL;
     }
     size_t got = fread(raw, 1, sz, f);
     fclose(f);
-    if (got == 0) {
+    if (got != sz) {
+        *failed = 1;
         free(raw);
         return NULL;
     }
@@ -1125,6 +1162,7 @@ static char *load_workspace_markdown(const char *workspace, const char *relpath,
     }
     char *trimmed = trim_copy(start);
     free(raw);
+    if (!trimmed) *failed = 1;
     if (!trimmed || trimmed[0] == '\0') {
         free(trimmed);
         return NULL;
@@ -1170,17 +1208,26 @@ static void resolve_custom_prompt_path(const struct claw_config *cfg, char *out,
     }
 }
 
-static char *load_text_file_bounded(const char *path, size_t max_bytes) {
+static char *load_text_file_bounded(const char *path, size_t max_bytes, int *failed) {
     if (!path || !path[0]) return NULL;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        if (errno != ENOENT && errno != ELOOP) *failed = 1;
+        return NULL;
+    }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0) {
+        *failed = 1;
+        close(fd);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode)) {
         close(fd);
         return NULL;
     }
     char *buf = (char *)malloc(max_bytes + 1);
     if (!buf) {
+        *failed = 1;
         close(fd);
         return NULL;
     }
@@ -1189,6 +1236,7 @@ static char *load_text_file_bounded(const char *path, size_t max_bytes) {
         ssize_t r = read(fd, buf + n, max_bytes - n);
         if (r < 0) {
             if (errno == EINTR) continue;
+            *failed = 1;
             free(buf);
             close(fd);
             return NULL;
@@ -1264,18 +1312,19 @@ static int refresh_system_prompt(struct agent_core *core) {
     const char *ws = core->cfg->workspace;
     char custom_path[640];
     resolve_custom_prompt_path(core->cfg, custom_path, sizeof(custom_path));
-    char *custom_prompt = load_text_file_bounded(custom_path, AGENT_PROMPT_MAX_BYTES);
-    char *agent_md = custom_prompt ? NULL : load_workspace_markdown(ws, "AGENT.md", AGENT_PROMPT_MAX_BYTES, 0);
-    char *soul_md = load_workspace_markdown(ws, "SOUL.md", AGENT_PROMPT_MAX_BYTES, 0);
-    char *user_md = load_workspace_markdown(ws, "USER.md", AGENT_PROMPT_MAX_BYTES, 0);
+    int read_failed = 0;
+    char *custom_prompt = load_text_file_bounded(custom_path, AGENT_PROMPT_MAX_BYTES, &read_failed);
+    char *agent_md = custom_prompt ? NULL : load_workspace_markdown(ws, "AGENT.md", AGENT_PROMPT_MAX_BYTES, 0, &read_failed);
+    char *soul_md = load_workspace_markdown(ws, "SOUL.md", AGENT_PROMPT_MAX_BYTES, 0, &read_failed);
+    char *user_md = load_workspace_markdown(ws, "USER.md", AGENT_PROMPT_MAX_BYTES, 0, &read_failed);
     char *skills_md = skills_build_prompt(core->skills);
-    char *memory_md = load_workspace_markdown(ws, "memory/MEMORY.md", AGENT_MEMORY_MAX_BYTES, 1);
-    if (!memory_md) memory_md = load_workspace_markdown(ws, "MEMORY.md", AGENT_MEMORY_MAX_BYTES, 1);
+    char *memory_md = load_workspace_markdown(ws, "memory/MEMORY.md", AGENT_MEMORY_MAX_BYTES, 1, &read_failed);
+    if (!memory_md) memory_md = load_workspace_markdown(ws, "MEMORY.md", AGENT_MEMORY_MAX_BYTES, 1, &read_failed);
 
     char *buf = NULL;
     size_t len = 0;
     size_t cap = 0;
-    int rc = skills_md ? 0 : -1;
+    int rc = skills_md && !read_failed ? 0 : -1;
 
     const char *base_prompt = custom_prompt ? custom_prompt : (agent_md ? agent_md : BASE_SYSTEM_PROMPT);
     if (prompt_append_section(&buf, &len, &cap, NULL, base_prompt) != 0) rc = -1;
@@ -1326,17 +1375,32 @@ struct agent_core *agent_core_create(const struct agent_deps *deps) {
     return core;
 }
 
-int agent_core_set_skills(struct agent_core *core, const struct skills *skills) {
-    if (!core) return -1;
-    core->skills = skills;
-    core->prompt_dirty = 1;
-    return refresh_system_prompt(core);
+/* Build against the candidate configuration without touching active sessions. */
+struct agent_core *agent_prepare_prompt(const struct claw_config *cfg, const struct skills *skills) {
+    struct agent_core *candidate = calloc(1, sizeof(*candidate));
+    if (!candidate) return NULL;
+    candidate->cfg = cfg;
+    candidate->skills = skills;
+    if (refresh_system_prompt(candidate) != 0) {
+        agent_core_destroy(candidate);
+        return NULL;
+    }
+    return candidate;
 }
 
-void agent_core_invalidate_prompt(struct agent_core *core) {
-    if (!core) return;
+void agent_commit_prompt(struct agent_core *core, struct agent_core *candidate) {
+    free(core->system_prompt);
+    core->system_prompt = candidate->system_prompt;
+    core->skills = candidate->skills;
+    memcpy(core->prompt_stamps, candidate->prompt_stamps, sizeof(core->prompt_stamps));
+    core->prompt_dirty = 0;
+    free(candidate);
+}
+
+int agent_core_invalidate_prompt(struct agent_core *core) {
+    if (!core) return -1;
     core->prompt_dirty = 1;
-    (void)refresh_system_prompt(core);
+    return refresh_system_prompt(core);
 }
 
 void agent_core_destroy(struct agent_core *core) {
@@ -1377,7 +1441,10 @@ void agent_session_cancel(struct agent_session *s) {
     session_reset_turn(s);
 }
 
-int agent_session_trigger_prompt(struct agent_session *s, const char *peer, const char *prompt) {
+int agent_session_trigger_cron(struct agent_session *s, const struct cron_due_job *job) {
+    if (!job || !job->id[0]) return AGENT_TRIGGER_BUSY;
+    const char *peer = job->peer[0] ? job->peer : NULL;
+    const char *prompt = job->prompt;
     if (!s || !prompt || !prompt[0] || s->state != AGENT_IDLE) return AGENT_TRIGGER_BUSY;
     if (prompt_guard_blocked(s->core->cfg, prompt)) {
         MG_INFO(("agent: blocked cron prompt by prompt_guard ch=%s", session_ch_name(s)));
@@ -1387,9 +1454,10 @@ int agent_session_trigger_prompt(struct agent_session *s, const char *peer, cons
     const char *prev_peer = s->ch ? s->ch->inbound_peer : NULL;
     if (s->ch) s->ch->inbound_peer = (peer && peer[0]) ? peer : NULL;
     s->is_cron_turn = 1;
-    start_task(s, prompt, peer);
+    snprintf(s->pending_cron_id, sizeof(s->pending_cron_id), "%s", job->id);
+    int rc = start_task(s, prompt, peer);
     if (s->ch) s->ch->inbound_peer = prev_peer;
-    return AGENT_TRIGGER_OK;
+    return rc == 0 ? AGENT_TRIGGER_OK : AGENT_TRIGGER_BUSY;
 }
 
 void agent_session_destroy(struct agent_session *s) {

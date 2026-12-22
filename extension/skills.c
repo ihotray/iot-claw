@@ -110,11 +110,19 @@ static int sb_appendf(struct strbuf *sb, const char *fmt, ...) {
     return 0;
 }
 
-static char *read_file(const char *path) {
+static char *read_file(const char *path, int *failed) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        if (errno != ENOENT && errno != ENOTDIR && errno != ELOOP) *failed = 1;
+        return NULL;
+    }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+    if (fstat(fd, &st) != 0) {
+        *failed = 1;
+        close(fd);
+        return NULL;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 ||
         st.st_size > SKILLS_MAX_FILE_BYTES) {
         close(fd);
         return NULL;
@@ -122,6 +130,7 @@ static char *read_file(const char *path) {
     size_t size = (size_t)st.st_size;
     char *buf = (char *)malloc(size + 1);
     if (!buf) {
+        *failed = 1;
         close(fd);
         return NULL;
     }
@@ -137,6 +146,7 @@ static char *read_file(const char *path) {
     }
     close(fd);
     if (off != size) {
+        *failed = 1;
         free(buf);
         return NULL;
     }
@@ -307,19 +317,33 @@ static struct skills *load_skills(const char *workspace, const char *replace_id,
     snprintf(dirpath, sizeof(dirpath), "%s/skills", workspace);
     DIR *dir = opendir(dirpath);
     if (!dir) {
-        if (!replace_id) return sk;
+        if (!replace_id && errno == ENOENT) return sk;
         free(sk);
         return NULL;
     }
 
     size_t total_bytes = 0;
     struct dirent *de;
-    while ((de = readdir(dir)) != NULL) {
+    for (;;) {
+        errno = 0;
+        de = readdir(dir);
+        if (!de) {
+            if (errno == 0) break;
+            closedir(dir);
+            skills_destroy(sk);
+            return NULL;
+        }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char path[1800];
         snprintf(path, sizeof(path), "%s/%s/SKILL.md", dirpath, de->d_name);
         int replace = replace_id && strcmp(de->d_name, replace_id) == 0;
-        char *content = replace ? strdup(replacement) : read_file(path);
+        int failed = 0;
+        char *content = replace ? strdup(replacement) : read_file(path, &failed);
+        if (failed || (replace && !content)) {
+            closedir(dir);
+            skills_destroy(sk);
+            return NULL;
+        }
         if (!content) continue;
 
         struct skill item = {0};
@@ -345,9 +369,9 @@ static struct skills *load_skills(const char *workspace, const char *replace_id,
             free(item.name);
             free(item.description);
             free(item.body);
-            included = 0;
-            if (!replace_id) fprintf(stderr, "skills: capacity or allocation limit reached at %s\n", de->d_name);
-            break;
+            closedir(dir);
+            skills_destroy(sk);
+            return NULL;
         }
         sk->items = grown;
         item.id = strdup(de->d_name);

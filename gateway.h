@@ -26,8 +26,9 @@ struct gateway_hooks {
     int (*on_reload)(void *ud, char *err, size_t errlen);
     int (*on_wechat_confirmed)(void *ud, const struct wechat_login_result *res);
     int (*on_wechat_unbind)(void *ud, char *err, size_t errlen);
+    int (*skill_loaded)(void *ud, const char *id);
     int (*on_skills_changed)(void *ud, const char *id, const char **body_status, char *err, size_t errlen);
-    void (*on_prompt_changed)(void *ud);
+    int (*on_prompt_changed)(void *ud);
     void (*on_security_changed)(void *ud);
     int (*on_mqtt_connect)(void *ud, const struct mqtt_hermit_opts *opts,
                            mqtt_connect_cb cb, void *cb_ud, char *err, size_t errlen);

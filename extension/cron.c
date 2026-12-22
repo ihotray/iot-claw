@@ -564,6 +564,10 @@ int cron_store_clear(struct cron_store *store, const char *channel, const char *
 int cron_store_clear_channel(struct cron_store *store, const char *channel) {
     if (!store || !channel || !channel[0]) return -1;
     pthread_mutex_lock(&store->mu);
+    if (store->load_failed) {
+        pthread_mutex_unlock(&store->mu);
+        return -1;
+    }
     struct cron_job *backup = store->count ? (struct cron_job *)malloc(store->count * sizeof(*backup)) : NULL;
     if (store->count && !backup) {
         pthread_mutex_unlock(&store->mu);
@@ -584,6 +588,10 @@ int cron_store_clear_channel(struct cron_store *store, const char *channel) {
     if (rc != 0 && backup) {
         memcpy(store->jobs, backup, old_count * sizeof(*backup));
         store->count = old_count;
+    }
+    if (rc == 0 && store->sync_dirty) {
+        sync_jobs_locked(store);
+        if (store->sync_dirty) rc = -1;
     }
     free(backup);
     pthread_mutex_unlock(&store->mu);

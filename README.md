@@ -178,6 +178,7 @@ make TLS=builtin test       # 使用内置 TLS 后端构建并测试
 make test-unit
 make test-integration
 make test
+make test-faults            # 本机故障注入回归，需要链接器支持 --wrap，使用普通用户运行
 ```
 
 交叉编译示例（传入 `CROSS_COMPILE` / `STAGING_DIR` / `PKG_CONFIG_SYSROOT_DIR` 时自动禁用宿主机 `/usr/include` 与 `/usr/local` 路径探测）：
@@ -230,7 +231,7 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 - MQTT 的回复主题或 Hermit 客户端 ID、微信的用户 ID、企业微信的聊天或用户 ID 分别作为 peer。网络会话文件名由通道身份、配置的会话名和独立的 peer 摘要组成，格式为 `net-会话摘要-peer摘要.jsonl`。无 peer 时省略最后一段。TUI 沿用原会话名，以 `net-` 开头的 TUI 名称会加上 `net-tui-` 前缀。
 - 微信按 `account_id` 隔离历史、同步游标和定时任务。没有账号 ID，或环境变量替换了配置中已绑定的 token 时，采用 token 派生的标识，此时更换 token 会开启新会话。企业微信按服务地址和 bot ID 隔离。经典 MQTT 按 broker、客户端 ID、用户名和收发主题隔离。Hermit MQTT 按 broker、agent ID 和主题前缀隔离。
 - **升级注意**　旧网络会话文件保留在原目录，不自动导入。旧版只记录通道名称的网络任务无法确认账号归属，保留在 `cron/jobs.json` 中且暂停派发，需要在对应账号下重新创建。切换账号后，其他账号的任务暂停，切回原身份后可继续执行。显式解绑微信会清除当前账号的任务。暂停的记录仍占用 32 个任务名额。
-- MQTT 未收到连接确认、通道离线或运行模式未启用目标通道时，任务保留到该通道恢复。daemon 不会消费 TUI 的任务。任务一旦被 Agent 接受就会推进调度。如果此后连接断开，系统不保证回复送达。任务文件原子替换后会同步目录，目录同步失败时保留当前任务状态并重试同步。
+- MQTT 未收到连接确认、通道离线或运行模式未启用目标通道时，任务保留到该通道恢复。daemon 不会消费 TUI 的任务。实际任务的模型请求成功启动后才推进调度。若先压缩历史，摘要请求不会消耗任务。启动失败时任务保留，等待下次调度。如果此后连接断开，系统不保证回复送达。任务文件原子替换后会同步目录，目录同步失败时保留当前任务状态并重试同步。
 - 定时任务的 `next_run` 使用整数 Unix 秒，`every_sec` 为 0 或 5 到 31536000 之间的整数。加载时跳过无效条目，缺少通道的任务不会自动交给其他通道。整个文件无法解析或有效任务超过容量时，拒绝覆盖原文件。修复文件后重启服务。
 - `shell.cwd` 留空时默认使用 `workspace` 目录；`shell.deny_patterns` 支持自定义禁止执行的命令子串列表（不配置时加载默认高危规则，配置为 `[]` 时关闭拦截，详见 `config.example.json`）。
 - `mqtt` 通道：参考 `iot-rpcd`/`iot-http` 的 mongoose MQTT 事件循环与定时重连/保活模式，订阅 `req_topic`（支持纯文本或 `{"prompt":"...","reply_topic":"..."}` JSON，非 JSON 或缺少 `prompt`/`text` 的纯文本按原样作为提示词），回复发布到 `resp_topic` 或指定 `reply_topic`；`client_id` 配置为空字符串时启动时生成随机 `iot-claw-...` 客户端 ID。
@@ -263,7 +264,11 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 
 其中 `kind` 为 `skill` 或 `prompt`，`target` 对 skill 为 `skill_id`、对 prompt 为空字符串，delete 操作的 `decoded_content` 按空字节串计算 SHA-256，最终以 HMAC-SHA256（hex）作为 `signature`。`security_policy_update` 仅支持 `commands.allow`、`commands.deny`、`prompt_guard.txt`；未实现的 `commands.user.allow`、`channels.role` 会被拒绝。`mqtt_connect` 的 `tls_ca`/`tls_cert`/`tls_key` 支持 PEM 字符串或文件路径；IP 字面量 broker 会省略 SNI 并依据证书 IP SAN 校验身份。
 
-签名更新先在工作区的 `.gateway_versions.json` 中原子写入待执行版本和请求指纹，再替换或删除内容文件，最后确认为已完成版本。状态文件读写上限均为 64 KiB。写入内容前发生错误时尝试恢复旧版本。若进程中断或最终确认失败，内容可能已生效，请使用完全相同的已签名请求重试，或提交更高版本。已确认的版本不能重复提交。
+配置热重载会预先构建提示词并准备文件工具保护路径。若准备失败，服务保留原模型和配置。对话开始时提示词刷新失败会中止该轮请求。历史压缩先同步临时文件，再原子替换并同步父目录。目录同步失败时保留已替换的历史，在后续追加或关闭会话时重试同步。
+
+微信解绑先把停用状态和 `wechat.pending_cleanup` 一起写入配置。写入失败会保留原通道和任务。若后续清理失败，微信保持停用，可在原工作区重试 `weixin_unbind` 或重启 daemon 继续清理。清理完成后自动移除该字段。清理期间请保持工作区与会话目录的路径配置不变。
+
+签名更新先在工作区的 `.gateway_versions.json` 中原子写入待执行版本和请求指纹，再替换或删除内容文件，运行时重载成功后才确认版本。重载失败时签名版本保留为 `pending`，可用同一份签名请求重试。状态文件读写上限均为 64 KiB。写入内容前发生错误时尝试恢复旧版本。若进程中断或最终确认失败，内容可能已生效，请使用完全相同的已签名请求重试，或提交更高版本。已确认的版本不能重复提交。
 
 网关启动时检查待确认记录。只有磁盘内容或删除结果与签名请求匹配时才自动确认，不会重放写入。密钥变更或文件内容不匹配时保留待确认记录。使用 `POST /api/hermit/command` 查询签名版本，省略 `payload.skill_id` 时查询系统提示词。
 

@@ -795,6 +795,13 @@ static void handle_weixin_status(struct gateway *gw, struct mg_connection *c) {
 }
 
 static void handle_weixin_unbind(struct gateway *gw, struct mg_connection *c) {
+    char err[256];
+    err[0] = '\0';
+    if (gw->hooks.on_wechat_unbind &&
+        gw->hooks.on_wechat_unbind(gw->hooks.ud, err, sizeof(err)) != 0) {
+        reply_error(c, 500, err[0] ? err : "failed to unbind wechat");
+        return;
+    }
     if (gw->wx_qr_client && !gw->wx_qr_client->is_closing && !gw->wx_qr_client->is_draining) {
         reply_error(gw->wx_qr_client, 409, "wechat unbound");
         if (gw->wx_qr_close_after) gw->wx_qr_client->is_draining = 1;
@@ -806,13 +813,6 @@ static void handle_weixin_unbind(struct gateway *gw, struct mg_connection *c) {
         gw->wx_qr = NULL;
     }
 
-    char err[256];
-    err[0] = '\0';
-    if (gw->hooks.on_wechat_unbind &&
-        gw->hooks.on_wechat_unbind(gw->hooks.ud, err, sizeof(err)) != 0) {
-        reply_error(c, 500, err[0] ? err : "failed to unbind wechat");
-        return;
-    }
     cJSON *res = cJSON_CreateObject();
     if (!res) {
         reply_error(c, 500, "out of memory");
@@ -1078,7 +1078,7 @@ static int save_version_state(const struct gateway *gw, const cJSON *state, char
  * authenticated request can finish that version. Never store a usable signature. */
 static int apply_update(struct gateway *gw, struct mg_connection *c, const char *path,
                         const char *skill_id, const char *version, const char *signature,
-                        const char *content, size_t len) {
+                        const char *content, size_t len, const char **body_status) {
     cJSON *state = NULL, *previous = NULL, *map = NULL;
     const char *key = skill_id ? skill_id : "prompt";
     char err[256] = "failed to prepare gateway version state";
@@ -1133,6 +1133,15 @@ static int apply_update(struct gateway *gw, struct mg_connection *c, const char 
                  skill_id ? "skill file" : "custom system prompt");
         /* Keep the intent on uncertain durability. The new file may already be visible. */
         if (previous && rc == -1) (void)save_version_state(gw, previous, err, sizeof(err));
+        goto done;
+    }
+    /* Keep the signed intent retryable until the live agent accepts the update. */
+    if (skill_id) {
+        if (gw->hooks.on_skills_changed &&
+            gw->hooks.on_skills_changed(gw->hooks.ud, skill_id, body_status, err, sizeof(err)) != 0)
+            goto done;
+    } else if (gw->hooks.on_prompt_changed && gw->hooks.on_prompt_changed(gw->hooks.ud) != 0) {
+        snprintf(err, sizeof(err), "failed to rebuild system prompt");
         goto done;
     }
     if (state) {
@@ -1259,7 +1268,8 @@ static int matches_pending(const char *key, const char *id, const char *op,
     return const_time_eq(digest, 64, fingerprint, 64);
 }
 
-static int recover_entry(const struct claw_config *cfg, cJSON *map, cJSON *item, const char *id) {
+static int recover_entry(struct gateway *gw, cJSON *map, cJSON *item, const char *id) {
+    const struct claw_config *cfg = gw->hooks.cfg;
     const cJSON *version = cJSON_GetObjectItemCaseSensitive(item, "version");
     const cJSON *pending = cJSON_GetObjectItemCaseSensitive(item, "pending");
     if (!cJSON_IsString(version) || !cJSON_IsString(pending) ||
@@ -1299,6 +1309,9 @@ static int recover_entry(const struct claw_config *cfg, cJSON *map, cJSON *item,
         close(fd);
     }
     if (!match || (exists && fs_sync_parent(path) != 0)) return 0;
+    /* Agent startup precedes recovery. Capacity limits can exclude a disk skill. */
+    if (id && gw->hooks.skill_loaded && gw->hooks.skill_loaded(gw->hooks.ud, id) != (fd >= 0))
+        return 0;
     cJSON *confirmed = cJSON_CreateString(version->valuestring);
     if (!confirmed || !cJSON_ReplaceItemInObjectCaseSensitive(map, id ? id : "prompt", confirmed)) {
         cJSON_Delete(confirmed);
@@ -1316,11 +1329,11 @@ static void recover_updates(struct gateway *gw) {
     }
     int changed = 0;
     cJSON *prompt = cJSON_GetObjectItemCaseSensitive(state, "prompt");
-    if (cJSON_IsObject(prompt)) changed = recover_entry(gw->hooks.cfg, state, prompt, NULL);
+    if (cJSON_IsObject(prompt)) changed = recover_entry(gw, state, prompt, NULL);
     cJSON *skills = cJSON_GetObjectItemCaseSensitive(state, "skills");
     for (cJSON *it = cJSON_IsObject(skills) ? skills->child : NULL, *next; it; it = next) {
         next = it->next;
-        if (cJSON_IsObject(it)) changed |= recover_entry(gw->hooks.cfg, skills, it, it->string);
+        if (cJSON_IsObject(it)) changed |= recover_entry(gw, skills, it, it->string);
     }
     if (changed && save_version_state(gw, state, err, sizeof(err)) != 0)
         MG_ERROR(("gateway: cannot confirm pending updates: %s", err));
@@ -1389,6 +1402,7 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
         return;
     }
 
+    const char *body_status = "not_loaded";
     char dir_path[PATH_MAX];
     char file_path[PATH_MAX];
     char *decoded = NULL;
@@ -1407,7 +1421,7 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
             return;
         }
         if (!apply_update(gw, c, exists ? file_path : NULL, skill_id, version,
-                          signing ? signature : NULL, NULL, 0)) return;
+                          signing ? signature : NULL, NULL, 0, NULL)) return;
         if (exists) (void)rmdir(dir_path);
     } else {
         const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
@@ -1439,17 +1453,9 @@ static void handle_skill_update(struct gateway *gw, struct mg_connection *c, con
             return;
         }
         int applied = apply_update(gw, c, file_path, skill_id, version,
-                                   signing ? signature : NULL, decoded, decoded_len);
+                                   signing ? signature : NULL, decoded, decoded_len, &body_status);
         free(decoded);
         if (!applied) return;
-    }
-
-    err[0] = '\0';
-    const char *body_status = "not_loaded";
-    if (gw->hooks.on_skills_changed &&
-        gw->hooks.on_skills_changed(gw->hooks.ud, skill_id, &body_status, err, sizeof(err)) != 0) {
-        reply_error(c, 500, err[0] ? err : "failed to reload skills");
-        return;
     }
 
     cJSON *res = cJSON_CreateObject();
@@ -1517,7 +1523,7 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
             return;
         }
         if (!apply_update(gw, c, prompt_path, NULL, version,
-                          signing ? signature : NULL, NULL, 0)) return;
+                          signing ? signature : NULL, NULL, 0, NULL)) return;
     } else {
         const cJSON *content_j = cJSON_GetObjectItemCaseSensitive(payload, "content");
         if (!cJSON_IsString(content_j) || !content_j->valuestring) {
@@ -1558,13 +1564,9 @@ static void handle_prompt_update(struct gateway *gw, struct mg_connection *c, co
             return;
         }
         int applied = apply_update(gw, c, prompt_path, NULL, version,
-                                   signing ? signature : NULL, decoded, decoded_len);
+                                   signing ? signature : NULL, decoded, decoded_len, NULL);
         free(decoded);
         if (!applied) return;
-    }
-
-    if (gw->hooks.on_prompt_changed) {
-        gw->hooks.on_prompt_changed(gw->hooks.ud);
     }
 
     cJSON *res = cJSON_CreateObject();

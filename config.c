@@ -303,6 +303,13 @@ static int parse_wechat(cJSON *root, struct wechat_config *wechat, char *err, si
     if (parse_string_field(obj, "base_url", wechat->base_url, sizeof(wechat->base_url), err, errlen) != 0) return -1;
     if (parse_string_field(obj, "token", wechat->token, sizeof(wechat->token), err, errlen) != 0) return -1;
     if (parse_string_field(obj, "account_id", wechat->account_id, sizeof(wechat->account_id), err, errlen) != 0) return -1;
+    if (parse_string_field(obj, "pending_cleanup", wechat->pending_cleanup,
+                           sizeof(wechat->pending_cleanup), err, errlen) != 0) return -1;
+    if (wechat->pending_cleanup[0] && (strlen(wechat->pending_cleanup) != 192 ||
+        strspn(wechat->pending_cleanup, "0123456789abcdef") != 192)) {
+        set_err(err, errlen, "invalid wechat.pending_cleanup");
+        return -1;
+    }
     if (parse_int_field(obj, "poll_timeout_sec", &wechat->poll_timeout_sec, err, errlen) != 0) return -1;
     if (parse_string_field(obj, "session", wechat->session, sizeof(wechat->session), err, errlen) != 0) return -1;
     return 0;
@@ -864,8 +871,25 @@ int config_save_wechat_credentials(const char *path, const char *token, const ch
     return rc;
 }
 
+/* Preserve credentials changed by the login CLI after an interrupted unbind. */
+int config_finish_wechat_cleanup(const char *path, const char *pending, char *err, size_t errlen) {
+    cJSON *root = load_or_create_config_json(path, err, errlen);
+    if (!root) return -1;
+    cJSON *wx = cJSON_GetObjectItemCaseSensitive(root, "wechat");
+    const cJSON *marker = cJSON_GetObjectItemCaseSensitive(wx, "pending_cleanup");
+    if (!cJSON_IsString(marker) || strcmp(marker->valuestring, pending) != 0) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "WeChat cleanup state changed, restart with the current configuration");
+        return -1;
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(wx, "pending_cleanup");
+    int rc = save_json_atomic(path, root, err, errlen);
+    cJSON_Delete(root);
+    return rc;
+}
+
 int config_save_wechat_binding(const char *path, int enabled, const char *token,
-                               const char *base_url, const char *account_id,
+                               const char *base_url, const char *account_id, const char *pending_cleanup,
                                char *err, size_t errlen) {
     if (!path || !path[0]) {
         set_err(err, errlen, "config path is empty");
@@ -909,6 +933,13 @@ int config_save_wechat_binding(const char *path, int enabled, const char *token,
         return -1;
     }
 
+    cJSON_DeleteItemFromObjectCaseSensitive(wx, "pending_cleanup");
+    if (pending_cleanup && pending_cleanup[0] &&
+        !cJSON_AddStringToObject(wx, "pending_cleanup", pending_cleanup)) {
+        cJSON_Delete(root);
+        set_err(err, errlen, "failed to prepare WeChat cleanup");
+        return -1;
+    }
     if (set_json_bool(wx, "enabled", enabled ? 1 : 0) != 0 ||
         set_json_string(wx, "token", token ? token : "") != 0 ||
         set_json_string(wx, "account_id", account_id ? account_id : "") != 0 ||
