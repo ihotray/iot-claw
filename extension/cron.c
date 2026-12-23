@@ -116,8 +116,11 @@ time_t cron_expr_next(const char *expr, time_t after) {
         parse_cron_field(fields[4], 0, 6, 1, &m_dow) != 0) {
         return (time_t)-1;
     }
-    int dom_wild = fields[2][0] == '*';
-    int dow_wild = fields[4][0] == '*';
+    int dom_wild = strcmp(fields[2], "*") == 0;
+    int dow_wild = strcmp(fields[4], "*") == 0;
+
+    struct tm after_tm;
+    int have_after_tm = (localtime_r(&after, &after_tm) != NULL);
 
     time_t t, limit;
     if (after < 0 || __builtin_add_overflow(after, 60 - after % 60, &t)) return (time_t)-1;
@@ -166,6 +169,14 @@ time_t cron_expr_next(const char *expr, time_t after) {
             continue;
         }
         if (!(m_min & (1ULL << tm_v.tm_min))) {
+            if (__builtin_add_overflow(t, 60, &t)) return (time_t)-1;
+            continue;
+        }
+        /* Avoid double-firing the same local wall-clock minute on DST fall-back. */
+        if (have_after_tm && after_tm.tm_isdst > 0 && tm_v.tm_isdst == 0 &&
+            tm_v.tm_year == after_tm.tm_year && tm_v.tm_mon == after_tm.tm_mon &&
+            tm_v.tm_mday == after_tm.tm_mday && tm_v.tm_hour == after_tm.tm_hour &&
+            tm_v.tm_min == after_tm.tm_min) {
             if (__builtin_add_overflow(t, 60, &t)) return (time_t)-1;
             continue;
         }

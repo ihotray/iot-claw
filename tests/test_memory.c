@@ -663,8 +663,51 @@ static void test_short_write_preserves_next_turn(void) {
     test_remove_tree(ws);
 }
 
+static void test_compact_preserves_mode_and_ignores_tmp_symlink(void) {
+    char ws[512], path[640], tmplink[660], victim[640];
+    test_make_tmpdir(ws, sizeof(ws));
+    snprintf(path, sizeof(path), "%s/sessions/sec.jsonl", ws);
+    snprintf(tmplink, sizeof(tmplink), "%s.tmp", path);
+    snprintf(victim, sizeof(victim), "%s/victim.txt", ws);
+    test_write_file(victim, "KEEP_ME");
+
+    struct memory *m = create_mem(ws, "sec", 4);
+    TEST_ASSERT(m != NULL);
+    cJSON *t1 = make_pair("q1", "a1");
+    cJSON *t2 = make_pair("q2", "a2");
+    TEST_ASSERT(memory_append_turn(m, t1) == 0);
+    TEST_ASSERT(memory_append_turn(m, t2) == 0);
+    cJSON_Delete(t1);
+    cJSON_Delete(t2);
+
+    TEST_ASSERT(symlink(victim, tmplink) == 0);
+    TEST_ASSERT(memory_apply_compaction(m, 2, "sum", 1024) == 0);
+    struct stat st;
+    TEST_ASSERT(lstat(path, &st) == 0 && S_ISREG(st.st_mode));
+    TEST_ASSERT((st.st_mode & 0777) == 0600);
+    FILE *vf = fopen(victim, "rb");
+    char vbuf[32] = {0};
+    TEST_ASSERT(vf != NULL && fread(vbuf, 1, sizeof(vbuf) - 1, vf) == 7);
+    fclose(vf);
+    TEST_ASSERT(strcmp(vbuf, "KEEP_ME") == 0);
+
+    /* memory_clear must reject symlinks rather than truncating their target. */
+    TEST_ASSERT(unlink(path) == 0);
+    TEST_ASSERT(symlink(victim, path) == 0);
+    TEST_ASSERT(memory_clear(m) != 0);
+    vf = fopen(victim, "rb");
+    memset(vbuf, 0, sizeof(vbuf));
+    TEST_ASSERT(vf != NULL && fread(vbuf, 1, sizeof(vbuf) - 1, vf) == 7);
+    fclose(vf);
+    TEST_ASSERT(strcmp(vbuf, "KEEP_ME") == 0);
+
+    memory_destroy(m);
+    test_remove_tree(ws);
+}
+
 int main(void) {
     test_short_write_preserves_next_turn();
+    test_compact_preserves_mode_and_ignores_tmp_symlink();
     test_create_sanitize_append_reload();
     test_peer_filenames_collision_free_and_bounded();
     test_trim_by_complete_turns();

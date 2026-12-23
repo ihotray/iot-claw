@@ -3,18 +3,23 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define HTTP_DEFAULT_TIMEOUT 30
 #define HTTP_DEFAULT_MAX_RESPONSE (4 * 1024 * 1024)
 #define HTTP_STREAM_HARD_TIMEOUT_MULT 10
 #define HTTP_MAX_CHUNK_LINE_BYTES 256
 #define HTTP_NONSTREAM_OVERFLOW_SLACK (64 * 1024)
+#define HTTP_MAX_CA_BUNDLE_BYTES (4 * 1024 * 1024)
 
 struct http_ctx {
     char *method;
@@ -253,11 +258,104 @@ static void drain_stream(struct mg_connection *c, struct http_ctx *ctx) {
     }
 }
 
+static pthread_mutex_t s_ca_mu = PTHREAD_MUTEX_INITIALIZER;
+static int s_ca_loaded = 0;
+static char s_cfg_ca_path[512] = "";
+static char *s_ca_pem = NULL;
+static size_t s_ca_len = 0;
+
+void http_client_set_ca_file(const char *path) {
+    pthread_mutex_lock(&s_ca_mu);
+    snprintf(s_cfg_ca_path, sizeof(s_cfg_ca_path), "%s", path ? path : "");
+    free(s_ca_pem);
+    s_ca_pem = NULL;
+    s_ca_len = 0;
+    s_ca_loaded = 0;
+    pthread_mutex_unlock(&s_ca_mu);
+}
+
+static int read_ca_file(const char *path, char **out_pem, size_t *out_len) {
+    if (!path || !path[0]) return -1;
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size > HTTP_MAX_CA_BUNDLE_BYTES) {
+        close(fd);
+        return -1;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = (char *)malloc(sz + 1);
+    if (!buf) {
+        close(fd);
+        return -1;
+    }
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t n = read(fd, buf + off, sz - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+    close(fd);
+    if (off != sz || memchr(buf, '\0', off) != NULL) {
+        free(buf);
+        return -1;
+    }
+    buf[off] = '\0';
+    if (strstr(buf, "-----BEGIN CERTIFICATE-----") == NULL) {
+        free(buf);
+        return -1;
+    }
+    *out_pem = buf;
+    *out_len = off;
+    return 0;
+}
+
+/* Returns: 1 if an explicit CA was configured and loaded, 0 if no CA was configured,
+ * -1 if an explicit CA was configured via env or config but failed to load. */
+static int load_configured_ca_bundle(const char **out_pem, size_t *out_len) {
+    *out_pem = NULL;
+    *out_len = 0;
+    pthread_mutex_lock(&s_ca_mu);
+    const char *env_ca = getenv("IOT_CLAW_TLS_CA_FILE");
+    const char *path = (env_ca && env_ca[0]) ? env_ca : (s_cfg_ca_path[0] ? s_cfg_ca_path : NULL);
+    if (!path) {
+        pthread_mutex_unlock(&s_ca_mu);
+        return 0;
+    }
+    if (!s_ca_loaded) {
+        (void)read_ca_file(path, &s_ca_pem, &s_ca_len);
+        s_ca_loaded = 1;
+    }
+    int rc = -1;
+    if (s_ca_pem && s_ca_len > 0) {
+        *out_pem = s_ca_pem;
+        *out_len = s_ca_len;
+        rc = 1;
+    }
+    pthread_mutex_unlock(&s_ca_mu);
+    return rc;
+}
+
 void http_client_tls_init_mtls(struct mg_connection *c, const char *url,
                                const char *ca_pem, size_t ca_len,
                                const char *cert_pem, size_t cert_len,
                                const char *key_pem, size_t key_len) {
     if (!c || !url) return;
+    const char *eff_ca = ca_pem;
+    size_t eff_ca_len = ca_len;
+    if (!eff_ca || eff_ca_len == 0) {
+        int crc = load_configured_ca_bundle(&eff_ca, &eff_ca_len);
+        if (crc < 0) {
+            MG_ERROR(("tls: configured CA bundle failed to load; refusing TLS connection"));
+            mg_error(c, "failed to load configured TLS CA bundle");
+            return;
+        }
+    }
     struct mg_tls_opts opts;
     char ipbuf[128];
     memset(&opts, 0, sizeof(opts));
@@ -272,7 +370,7 @@ void http_client_tls_init_mtls(struct mg_connection *c, const char *url,
     } else if (host.len > 0) {
         opts.name = host;
     }
-    if (ca_pem && ca_len > 0) opts.ca = mg_str_n(ca_pem, ca_len);
+    if (eff_ca && eff_ca_len > 0) opts.ca = mg_str_n(eff_ca, eff_ca_len);
     if (cert_pem && cert_len > 0) opts.cert = mg_str_n(cert_pem, cert_len);
     if (key_pem && key_len > 0) opts.key = mg_str_n(key_pem, key_len);
     mg_tls_init(c, &opts);
@@ -597,8 +695,17 @@ static char *copy_str_or_empty(const char *s) {
     return strdup(s ? s : "");
 }
 
+static int valid_http_token_str(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7F) return 0;
+    }
+    return 1;
+}
+
 static struct http_ctx *http_ctx_create(const struct http_request *req, http_done_fn done,
                                         void *userdata) {
+    if (!valid_http_token_str(req->method) || !valid_http_token_str(req->url)) return NULL;
     struct http_ctx *ctx = (struct http_ctx *)calloc(1, sizeof(*ctx));
     if (!ctx) return NULL;
     ctx->method = strdup(req->method);

@@ -644,7 +644,9 @@ static int resolve_workspace_path(const struct fs_tool_ctx *fctx, const char *re
         struct stat pst;
         if (lstat(probe, &pst) == 0) {
             char anc_real[PATH_MAX];
-            if (!realpath(probe, anc_real) || !path_within_root(ws_real, anc_real)) {
+            if (!realpath(probe, anc_real) || !path_within_root(ws_real, anc_real) ||
+                (strcmp(anc_real, ws_real) != 0 &&
+                 path_is_internal_protected(fctx, ws_real, anc_real))) {
                 return -1;
             }
             break;

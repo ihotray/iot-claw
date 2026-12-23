@@ -23,6 +23,7 @@ static int to_absindex(lua_State *L, int idx) {
 }
 
 static const char *lua_err_text(lua_State *L) {
+    if (lua_type(L, -1) != LUA_TSTRING) return "(non-string Lua error)";
     const char *msg = lua_tostring(L, -1);
     return msg ? msg : "(non-string Lua error)";
 }
@@ -155,6 +156,52 @@ static void lua_hook(lua_State *L, lua_Debug *ar) {
     luaL_error(L, "lua tool instruction limit exceeded");
 }
 
+#define LUA_STR_PATTERN_MAX_LEN 64
+#define LUA_STR_PATTERN_MAX_INPUT 4096
+#define LUA_STR_PATTERN_MAX_QUANTIFIERS 2
+
+static int lua_safe_string_pattern_call(lua_State *L, int is_find) {
+    int nargs = lua_gettop(L);
+    int plain = is_find && nargs >= 4 && lua_toboolean(L, 4);
+    if (!plain) {
+        size_t slen = 0, plen = 0;
+        (void)luaL_checklstring(L, 1, &slen);
+        const char *pat = luaL_checklstring(L, 2, &plen);
+        if (slen > LUA_STR_PATTERN_MAX_INPUT || plen > LUA_STR_PATTERN_MAX_LEN) {
+            return luaL_error(L, "lua string pattern or input too large");
+        }
+        int quants = 0;
+        for (size_t i = 0; i < plen; i++) {
+            if (pat[i] == '%') {
+                if (i + 1 < plen) i++;
+                continue;
+            }
+            if (pat[i] == '*' || pat[i] == '+' || pat[i] == '-' || pat[i] == '?') {
+                if (++quants > LUA_STR_PATTERN_MAX_QUANTIFIERS) {
+                    return luaL_error(L, "lua string pattern too complex");
+                }
+            }
+        }
+    }
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    lua_call(L, nargs, LUA_MULTRET);
+    return lua_gettop(L);
+}
+
+static int lua_safe_string_find(lua_State *L) { return lua_safe_string_pattern_call(L, 1); }
+static int lua_safe_string_pat(lua_State *L) { return lua_safe_string_pattern_call(L, 0); }
+
+static void wrap_string_fn(lua_State *L, const char *name, lua_CFunction wrapper) {
+    lua_getfield(L, -1, name);
+    if (lua_isfunction(L, -1)) {
+        lua_pushcclosure(L, wrapper, 1);
+        lua_setfield(L, -2, name);
+    } else {
+        lua_pop(L, 1);
+    }
+}
+
 static void open_safe_libs(lua_State *L) {
     static const luaL_Reg safe_libs[] = {
         {"", luaopen_base},
@@ -168,9 +215,17 @@ static void open_safe_libs(lua_State *L) {
         lua_pushstring(L, lib->name);
         lua_call(L, 1, 0);
     }
+    lua_getglobal(L, LUA_STRLIBNAME);
+    if (lua_istable(L, -1)) {
+        wrap_string_fn(L, "find", lua_safe_string_find);
+        wrap_string_fn(L, "match", lua_safe_string_pat);
+        wrap_string_fn(L, "gsub", lua_safe_string_pat);
+        wrap_string_fn(L, "gmatch", lua_safe_string_pat);
+    }
+    lua_pop(L, 1);
     static const char *blocked[] = {
         "dofile", "loadfile", "load", "loadstring", "pcall", "xpcall",
-        "coroutine", "setfenv", "getfenv", NULL
+        "coroutine", "setfenv", "getfenv", "newproxy", NULL
     };
     for (size_t i = 0; blocked[i]; i++) {
         lua_pushnil(L);
@@ -249,22 +304,35 @@ static int lua_invoke_handler(lua_State *L) {
     return 1;
 }
 
-static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
-    if (depth > LUA_CONVERT_MAX_DEPTH || !nodes) return NULL;
+static int budget_add(size_t *bytes, size_t add) {
+    if (!bytes || add > LUA_RESULT_MAX_BYTES || *bytes > LUA_RESULT_MAX_BYTES - add) return 0;
+    *bytes += add;
+    return 1;
+}
+
+static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes, size_t *bytes) {
+    if (depth > LUA_CONVERT_MAX_DEPTH || !nodes || !bytes) return NULL;
     if (++(*nodes) > LUA_CONVERT_MAX_NODES) return NULL;
     if (!lua_checkstack(L, 4)) return NULL;
     int absidx = to_absindex(L, idx);
     int type = lua_type(L, absidx);
     switch (type) {
         case LUA_TNIL:
-            return cJSON_CreateNull();
+            return budget_add(bytes, 5) ? cJSON_CreateNull() : NULL;
         case LUA_TBOOLEAN:
-            return lua_toboolean(L, absidx) ? cJSON_CreateTrue() : cJSON_CreateFalse();
+            return budget_add(bytes, 6)
+                       ? (lua_toboolean(L, absidx) ? cJSON_CreateTrue() : cJSON_CreateFalse())
+                       : NULL;
         case LUA_TNUMBER:
-            return cJSON_CreateNumber((double)lua_tonumber(L, absidx));
-        case LUA_TSTRING:
-            return cJSON_CreateString(lua_tostring(L, absidx));
+            return budget_add(bytes, 24) ? cJSON_CreateNumber((double)lua_tonumber(L, absidx)) : NULL;
+        case LUA_TSTRING: {
+            size_t slen = 0;
+            const char *s = lua_tolstring(L, absidx, &slen);
+            if (!budget_add(bytes, slen + 3)) return NULL;
+            return cJSON_CreateString(s ? s : "");
+        }
         case LUA_TTABLE: {
+            if (!budget_add(bytes, 2)) return NULL;
             int is_array = 1;
             int count = 0;
             int max = 0;
@@ -293,7 +361,7 @@ static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
                 if (!arr) return NULL;
                 for (int i = 1; i <= max; i++) {
                     lua_rawgeti(L, absidx, i);
-                    cJSON *v = cjson_from_lua(L, -1, depth + 1, nodes);
+                    cJSON *v = cjson_from_lua(L, -1, depth + 1, nodes, bytes);
                     lua_pop(L, 1);
                     if (!v) {
                         cJSON_Delete(arr);
@@ -309,15 +377,22 @@ static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
             while (lua_next(L, absidx) != 0) {
                 char keybuf[64];
                 const char *key = NULL;
+                size_t klen = 0;
                 int kt = lua_type(L, -2);
                 if (kt == LUA_TSTRING) {
-                    key = lua_tostring(L, -2);
+                    key = lua_tolstring(L, -2, &klen);
                 } else if (kt == LUA_TNUMBER) {
-                    snprintf(keybuf, sizeof(keybuf), "%g", (double)lua_tonumber(L, -2));
+                    int n = snprintf(keybuf, sizeof(keybuf), "%g", (double)lua_tonumber(L, -2));
                     key = keybuf;
+                    klen = n > 0 ? (size_t)n : 0;
                 }
                 if (key) {
-                    cJSON *v = cjson_from_lua(L, -1, depth + 1, nodes);
+                    if (!budget_add(bytes, klen + 4)) {
+                        lua_pop(L, 2);
+                        cJSON_Delete(obj);
+                        return NULL;
+                    }
+                    cJSON *v = cjson_from_lua(L, -1, depth + 1, nodes, bytes);
                     if (!v || !cJSON_AddItemToObject(obj, key, v)) {
                         cJSON_Delete(v);
                         lua_pop(L, 2);
@@ -330,7 +405,7 @@ static cJSON *cjson_from_lua(lua_State *L, int idx, int depth, int *nodes) {
             return obj;
         }
         default:
-            return cJSON_CreateNull();
+            return budget_add(bytes, 5) ? cJSON_CreateNull() : NULL;
     }
 }
 
@@ -351,6 +426,73 @@ static void lua_tool_ctx_destroy(void *ctx) {
     if (!tc) return;
     free(tc->path);
     free(tc);
+}
+
+struct lua_exec_env {
+    const char *path;
+    const cJSON *args;
+    char *result;
+    int is_error;
+};
+
+static int lua_exec_protected(lua_State *L) {
+    struct lua_exec_env *env = (struct lua_exec_env *)lua_touserdata(L, 1);
+    if (lua_load_text_file(L, env->path) != LUA_OK) {
+        env->result = tools_make_error_json("lua load error: %s", lua_err_text(L));
+        env->is_error = 1;
+        return 0;
+    }
+    if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
+        env->result = tools_make_error_json("lua script error: %s", lua_err_text(L));
+        env->is_error = 1;
+        return 0;
+    }
+    if (!lua_istable(L, -1)) {
+        env->result = tools_make_error_json("lua script did not return a table");
+        env->is_error = 1;
+        return 0;
+    }
+    lua_pushcfunction(L, lua_invoke_handler);
+    lua_insert(L, -2);
+    lua_pushlightuserdata(L, (void *)env->args);
+    if (lua_pcall(L, 2, 1, 0) != LUA_OK) {
+        env->result = tools_make_error_json("lua handler error: %s", lua_err_text(L));
+        env->is_error = 1;
+        return 0;
+    }
+    if (lua_type(L, -1) == LUA_TSTRING) {
+        size_t rlen = 0;
+        const char *rstr = lua_tolstring(L, -1, &rlen);
+        if (rlen > LUA_RESULT_MAX_BYTES) {
+            env->result = tools_make_error_json("lua tool result too large");
+            env->is_error = 1;
+        } else {
+            env->result = strdup(rstr ? rstr : "");
+            env->is_error = 0;
+        }
+    } else {
+        int convert_nodes = 0;
+        size_t convert_bytes = 0;
+        cJSON *converted = cjson_from_lua(L, -1, 0, &convert_nodes, &convert_bytes);
+        if (!converted) {
+            env->result = tools_make_error_json("failed to convert lua result");
+            env->is_error = 1;
+        } else {
+            env->result = cJSON_PrintUnformatted(converted);
+            cJSON_Delete(converted);
+            if (!env->result) {
+                env->result = tools_make_error_json("out of memory");
+                env->is_error = 1;
+            } else if (strlen(env->result) > LUA_RESULT_MAX_BYTES) {
+                free(env->result);
+                env->result = tools_make_error_json("lua tool result too large");
+                env->is_error = 1;
+            } else {
+                env->is_error = 0;
+            }
+        }
+    }
+    return 0;
 }
 
 static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error,
@@ -378,131 +520,107 @@ static char *lua_tool_execute(void *ctx, const char *args_json, int *is_error,
         return tools_make_error_json("cannot create Lua state");
     }
     lctx->cancel = cancel;
-    lua_State *L = lctx->L;
-    char *result = NULL;
 
-    if (lua_load_text_file(L, tool->path) != LUA_OK) {
-        const char *msg = lua_tostring(L, -1);
-        result = tools_make_error_json("lua load error: %s", msg ? msg : "unknown");
-        set_error_flag(is_error, 1);
-        goto done;
-    }
-    if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
-        const char *msg = lua_tostring(L, -1);
-        result = tools_make_error_json("lua script error: %s", msg ? msg : "unknown");
-        set_error_flag(is_error, 1);
-        goto done;
-    }
-    if (!lua_istable(L, -1)) {
-        result = tools_make_error_json("lua script did not return a table");
-        set_error_flag(is_error, 1);
-        goto done;
-    }
-    lua_pushcfunction(L, lua_invoke_handler);
-    lua_insert(L, -2);
-    lua_pushlightuserdata(L, args);
-    if (lua_pcall(L, 2, 1, 0) != LUA_OK) {
-        const char *msg = lua_tostring(L, -1);
-        result = tools_make_error_json("lua handler error: %s", msg ? msg : "unknown");
-        set_error_flag(is_error, 1);
-        goto done;
-    }
-    if (lua_type(L, -1) == LUA_TSTRING) {
-        size_t rlen = 0;
-        const char *rstr = lua_tolstring(L, -1, &rlen);
-        if (rlen > LUA_RESULT_MAX_BYTES) {
-            result = tools_make_error_json("lua tool result too large");
-            set_error_flag(is_error, 1);
-        } else {
-            result = strdup(rstr ? rstr : "");
-            set_error_flag(is_error, 0);
-        }
-    } else {
-        int convert_nodes = 0;
-        cJSON *converted = cjson_from_lua(L, -1, 0, &convert_nodes);
-        if (!converted) {
-            result = tools_make_error_json("failed to convert lua result");
-            set_error_flag(is_error, 1);
-        } else {
-            result = cJSON_PrintUnformatted(converted);
-            cJSON_Delete(converted);
-            if (!result) {
-                result = tools_make_error_json("out of memory");
-                set_error_flag(is_error, 1);
-            } else if (strlen(result) > LUA_RESULT_MAX_BYTES) {
-                free(result);
-                result = tools_make_error_json("lua tool result too large");
-                set_error_flag(is_error, 1);
-            } else {
-                set_error_flag(is_error, 0);
-            }
-        }
+    struct lua_exec_env env;
+    memset(&env, 0, sizeof(env));
+    env.path = tool->path;
+    env.args = args;
+    env.is_error = 1;
+
+    if (lua_cpcall(lctx->L, lua_exec_protected, &env) != LUA_OK) {
+        free(env.result);
+        env.result = tools_make_error_json("lua runtime error: %s", lua_err_text(lctx->L));
+        env.is_error = 1;
     }
 
-done:
-    if (!result) result = tools_make_error_json("lua tool failed");
+    if (!env.result) {
+        env.result = tools_make_error_json("lua tool failed");
+        env.is_error = 1;
+    }
+    set_error_flag(is_error, env.is_error);
     cJSON_Delete(args);
     lua_ctx_destroy(lctx);
-    return result;
+    return env.result;
 }
 
-static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
-    struct lua_ctx *lctx = lua_ctx_create();
-    if (!lctx) return -1;
-    lua_State *L = lctx->L;
+struct lua_load_env {
+    struct tool_registry *reg;
+    const char *path;
+    char *name;
+    char *description;
+    cJSON *parameters;
+    int ok;
+};
 
-    int rc = -1;
-    char *name = NULL;
-    char *description = NULL;
-    cJSON *parameters = NULL;
-    struct lua_tool_ctx *tc = NULL;
-
-    if (lua_load_text_file(L, path) != LUA_OK) {
-        fprintf(stderr, "tools: failed to load %s: %s\n", path, lua_err_text(L));
-        goto done;
+static int lua_load_protected(lua_State *L) {
+    struct lua_load_env *env = (struct lua_load_env *)lua_touserdata(L, 1);
+    if (lua_load_text_file(L, env->path) != LUA_OK) {
+        fprintf(stderr, "tools: failed to load %s: %s\n", env->path, lua_err_text(L));
+        return 0;
     }
     if (lua_pcall(L, 0, 1, 0) != LUA_OK) {
-        fprintf(stderr, "tools: failed to evaluate %s: %s\n", path, lua_err_text(L));
-        goto done;
+        fprintf(stderr, "tools: failed to evaluate %s: %s\n", env->path, lua_err_text(L));
+        return 0;
     }
     if (!lua_istable(L, -1)) {
-        fprintf(stderr, "tools: %s did not return a table\n", path);
-        goto done;
+        fprintf(stderr, "tools: %s did not return a table\n", env->path);
+        return 0;
     }
     int tbl = lua_gettop(L);
 
-    name = get_lua_raw_field_string(L, tbl, "name");
-    description = get_lua_raw_field_string(L, tbl, "description");
-    if (!name || !tools_valid_name(name) || tools_has(reg, name)) {
-        fprintf(stderr, "tools: skipping %s: invalid or duplicate name\n", path);
-        goto done;
+    env->name = get_lua_raw_field_string(L, tbl, "name");
+    env->description = get_lua_raw_field_string(L, tbl, "description");
+    if (!env->name || !tools_valid_name(env->name) || tools_has(env->reg, env->name)) {
+        fprintf(stderr, "tools: skipping %s: invalid or duplicate name\n", env->path);
+        return 0;
     }
-    if (!description || description[0] == '\0') {
-        fprintf(stderr, "tools: skipping %s: missing description\n", path);
-        goto done;
+    if (!env->description || env->description[0] == '\0') {
+        fprintf(stderr, "tools: skipping %s: missing description\n", env->path);
+        return 0;
     }
     lua_pushliteral(L, "parameters");
     lua_rawget(L, tbl);
     if (!lua_istable(L, -1)) {
         lua_pop(L, 1);
-        fprintf(stderr, "tools: skipping %s: missing parameters table\n", path);
-        goto done;
+        fprintf(stderr, "tools: skipping %s: missing parameters table\n", env->path);
+        return 0;
     }
     int convert_nodes = 0;
-    parameters = cjson_from_lua(L, -1, 0, &convert_nodes);
+    size_t convert_bytes = 0;
+    env->parameters = cjson_from_lua(L, -1, 0, &convert_nodes, &convert_bytes);
     lua_pop(L, 1);
-    if (!parameters || !cJSON_IsObject(parameters)) {
-        fprintf(stderr, "tools: skipping %s: parameters must be an object\n", path);
-        goto done;
+    if (!env->parameters || !cJSON_IsObject(env->parameters)) {
+        fprintf(stderr, "tools: skipping %s: parameters must be an object\n", env->path);
+        return 0;
     }
     lua_pushliteral(L, "handler");
     lua_rawget(L, tbl);
     int has_handler = lua_isfunction(L, -1);
     lua_pop(L, 1);
     if (!has_handler) {
-        fprintf(stderr, "tools: skipping %s: missing handler function\n", path);
+        fprintf(stderr, "tools: skipping %s: missing handler function\n", env->path);
+        return 0;
+    }
+    env->ok = 1;
+    return 0;
+}
+
+static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
+    struct lua_ctx *lctx = lua_ctx_create();
+    if (!lctx) return -1;
+
+    int rc = -1;
+    struct lua_tool_ctx *tc = NULL;
+    struct lua_load_env env;
+    memset(&env, 0, sizeof(env));
+    env.reg = reg;
+    env.path = path;
+
+    if (lua_cpcall(lctx->L, lua_load_protected, &env) != LUA_OK) {
+        fprintf(stderr, "tools: failed to inspect %s: %s\n", path, lua_err_text(lctx->L));
         goto done;
     }
+    if (!env.ok) goto done;
 
     tc = (struct lua_tool_ctx *)calloc(1, sizeof(*tc));
     if (!tc) goto done;
@@ -510,23 +628,23 @@ static int load_lua_tool_file(struct tool_registry *reg, const char *path) {
     if (!tc->path) goto done;
 
     struct tool_def def;
-    def.name = name;
-    def.description = description;
-    def.parameters = parameters;
+    def.name = env.name;
+    def.description = env.description;
+    def.parameters = env.parameters;
     def.execute = lua_tool_execute;
     def.ctx = tc;
     def.destroy_ctx = lua_tool_ctx_destroy;
 
     if (tools_register(reg, &def) == 0) {
-        parameters = NULL;
+        env.parameters = NULL;
         tc = NULL;
         rc = 0;
     }
 
 done:
-    free(name);
-    free(description);
-    cJSON_Delete(parameters);
+    free(env.name);
+    free(env.description);
+    cJSON_Delete(env.parameters);
     lua_tool_ctx_destroy(tc);
     lua_ctx_destroy(lctx);
     return rc;

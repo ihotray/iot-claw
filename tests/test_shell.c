@@ -189,6 +189,11 @@ static void test_deny_patterns(void) {
     TEST_ASSERT(res.error != NULL && strstr(res.error, "safety policy") != NULL);
     shell_result_free(&res);
 
+    /* Extra whitespace/tabs cannot evade deny_patterns. */
+    TEST_ASSERT(shell_exec("rm\t  -rf /tmp/nonexistent-test-dir", &opts, &res) == -1);
+    TEST_ASSERT(res.error != NULL && strstr(res.error, "safety policy") != NULL);
+    shell_result_free(&res);
+
     TEST_ASSERT(shell_exec("printf safe", &opts, &res) == 0);
     TEST_ASSERT(res.exit_code == 0 && strcmp(res.stdout_buf, "safe") == 0);
     shell_result_free(&res);
@@ -209,6 +214,18 @@ static void test_allow_patterns(void) {
 
     TEST_ASSERT(shell_exec("printf ok; ls", &opts, &res) == -1);
     TEST_ASSERT(res.error != NULL && strstr(res.error, "allowlist") != NULL);
+    shell_result_free(&res);
+
+    /* Quotes, backslashes, globs, and ${...} are rejected in allowlist mode. */
+    TEST_ASSERT(shell_exec("printf 'ok'", &opts, &res) == -1);
+    shell_result_free(&res);
+    TEST_ASSERT(shell_exec("printf \"ok\"", &opts, &res) == -1);
+    shell_result_free(&res);
+    TEST_ASSERT(shell_exec("printf o\\k", &opts, &res) == -1);
+    shell_result_free(&res);
+    TEST_ASSERT(shell_exec("printf ok*", &opts, &res) == -1);
+    shell_result_free(&res);
+    TEST_ASSERT(shell_exec("printf ${HOME}", &opts, &res) == -1);
     shell_result_free(&res);
 
     allow[1] = "echo status";

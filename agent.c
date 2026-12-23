@@ -1106,7 +1106,7 @@ static char *load_workspace_markdown(const char *workspace, const char *relpath,
     char path[640];
     int n = snprintf(path, sizeof(path), "%s/%s", workspace, relpath);
     if (n < 0 || (size_t)n >= sizeof(path)) return NULL;
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         if (errno != ENOENT && errno != ELOOP) *failed = 1;
         return NULL;
@@ -1275,7 +1275,7 @@ static void collect_prompt_stamps(const struct claw_config *cfg,
         int n = snprintf(path, sizeof(path), "%s/%s", cfg->workspace, PROMPT_RELPATHS[i]);
         if (n < 0 || (size_t)n >= sizeof(path)) continue;
         struct stat st;
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
             out[i].exists = 1;
             out[i].mtime_sec = st.st_mtim.tv_sec;
             out[i].mtime_nsec = st.st_mtim.tv_nsec;
@@ -1287,7 +1287,7 @@ static void collect_prompt_stamps(const struct claw_config *cfg,
     resolve_custom_prompt_path(cfg, custom_path, sizeof(custom_path));
     if (custom_path[0]) {
         struct stat st;
-        if (stat(custom_path, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (lstat(custom_path, &st) == 0 && S_ISREG(st.st_mode)) {
             int idx = PROMPT_FILE_COUNT - 1;
             out[idx].exists = 1;
             out[idx].mtime_sec = st.st_mtim.tv_sec;

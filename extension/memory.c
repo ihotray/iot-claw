@@ -411,12 +411,25 @@ size_t memory_history_count(const struct memory *mem) {
 }
 
 static int memory_compact(struct memory *mem) {
-    size_t plen = strlen(mem->path) + 5;
+    size_t plen = strlen(mem->path) + 12;
     char *tmp = (char *)malloc(plen);
     if (!tmp) return -1;
-    snprintf(tmp, plen, "%s.tmp", mem->path);
-    FILE *f = fopen(tmp, "wb");
+    snprintf(tmp, plen, "%s.tmp.XXXXXX", mem->path);
+    int fd = mkstemp(tmp);
+    if (fd < 0) {
+        free(tmp);
+        return -1;
+    }
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(tmp);
+        free(tmp);
+        return -1;
+    }
+    FILE *f = fdopen(fd, "wb");
     if (!f) {
+        close(fd);
+        unlink(tmp);
         free(tmp);
         return -1;
     }
@@ -435,7 +448,7 @@ static int memory_compact(struct memory *mem) {
     if (fflush(f) != 0 || fsync(fileno(f)) != 0) ok = 0;
     if (fclose(f) != 0) ok = 0;
     if (!ok || rename(tmp, mem->path) != 0) {
-        remove(tmp);
+        unlink(tmp);
         free(tmp);
         return -1;
     }
@@ -562,11 +575,13 @@ int memory_append_turn(struct memory *mem, const cJSON *turn_messages) {
 
 int memory_clear(struct memory *mem) {
     if (!mem) return -1;
-    struct stat st;
-    if (stat(mem->path, &st) == 0) {
-        FILE *f = fopen(mem->path, "wb");
-        if (!f) return -1;
-        if (fclose(f) != 0) return -1;
+    int fd = open(mem->path, O_WRONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd >= 0) {
+        struct stat st;
+        int ok = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                  ftruncate(fd, 0) == 0 && fsync(fd) == 0);
+        if (close(fd) != 0) ok = 0;
+        if (!ok) return -1;
     } else if (errno != ENOENT) {
         return -1;
     }

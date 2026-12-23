@@ -549,6 +549,7 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
     else if (parse_string_field(root, "workspace", cfg->workspace, sizeof(cfg->workspace), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "sessions_dir", cfg->sessions_dir, sizeof(cfg->sessions_dir), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "system_prompt_path", cfg->system_prompt_path, sizeof(cfg->system_prompt_path), err, errlen) != 0) rc = -1;
+    else if (parse_string_field(root, "tls_ca_file", cfg->tls_ca_file, sizeof(cfg->tls_ca_file), err, errlen) != 0) rc = -1;
     else if (parse_string_field(root, "session", cfg->tui.session, sizeof(cfg->tui.session), err, errlen) != 0) rc = -1;
     else if (parse_bool_field(root, "tui_enabled", &cfg->tui.enabled, err, errlen) != 0) rc = -1;
     else if (parse_int_field(root, "max_tool_iterations", &cfg->max_tool_iterations, err, errlen) != 0) rc = -1;

@@ -3,6 +3,7 @@
 #include "tests/test_util.h"
 #include "utils/fs_util.h"
 
+#include <errno.h>
 #include <sys/stat.h>
 #include <time.h>
 
@@ -1088,6 +1089,101 @@ static void test_cron_loader_fifo_oversized_and_long_list(void) {
     test_remove_tree(ws);
 }
 
+static void test_protected_symlink_no_mkdir(void) {
+    char ws[400], skills_dir[512], link_path[512], injected[560];
+    test_make_tmpdir(ws, sizeof(ws));
+    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", ws);
+    snprintf(link_path, sizeof(link_path), "%s/link_skills", ws);
+    snprintf(injected, sizeof(injected), "%s/skills/injected_dir", ws);
+    TEST_ASSERT(fs_mkdir_p(skills_dir) == 0);
+    TEST_ASSERT(symlink(skills_dir, link_path) == 0);
+
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    cfg.shell.enabled = 0;
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+    int err = 0;
+    char *r = tools_execute_blocking(reg, "write_file",
+        "{\"path\":\"link_skills/injected_dir/a.txt\",\"content\":\"x\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1);
+    free(r);
+    struct stat st;
+    TEST_ASSERT(lstat(injected, &st) != 0 && errno == ENOENT);
+    tools_destroy(reg);
+    test_remove_tree(ws);
+}
+
+#if CLAW_ENABLE_LUA
+static void test_lua_sandbox_hardening(void) {
+    char ws[400], tools_dir[512], script_path[640];
+    test_make_tmpdir(ws, sizeof(ws));
+    snprintf(tools_dir, sizeof(tools_dir), "%s/tools", ws);
+    TEST_ASSERT(fs_mkdir_p(tools_dir) == 0);
+
+    snprintf(script_path, sizeof(script_path), "%s/hardening.lua", tools_dir);
+    test_write_file(script_path,
+        "return {\n"
+        "  name = 'hardening',\n"
+        "  description = 'sandbox tests',\n"
+        "  parameters = { type = 'object', properties = {} },\n"
+        "  handler = function(args)\n"
+        "    if args.mode == 'newproxy' then return type(newproxy) end\n"
+        "    if args.mode == 'backtrack' then\n"
+        "      return tostring(string.find(string.rep('a', 28) .. 'b', 'a*a*a*a*a*a*a*a*c'))\n"
+        "    end\n"
+        "    if args.mode == 'amplify' then\n"
+        "      local s = string.rep('A', 65536)\n"
+        "      local t = {}\n"
+        "      for i = 1, 30 do t[i] = s end\n"
+        "      return t\n"
+        "    end\n"
+        "    return 'ok'\n"
+        "  end\n"
+        "}\n");
+
+    struct claw_config cfg;
+    setup_cfg(&cfg, ws);
+    cfg.shell.enabled = 0;
+    struct tool_registry *reg = tools_load(&cfg);
+    TEST_ASSERT(reg != NULL);
+
+    int err = 0;
+    char *r = tools_execute_blocking(reg, "hardening", "{\"mode\":\"newproxy\"}", &err);
+    TEST_ASSERT(r != NULL && err == 0 && strcmp(r, "nil") == 0);
+    free(r);
+
+    r = tools_execute_blocking(reg, "hardening", "{\"mode\":\"backtrack\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1 && strstr(r, "too complex") != NULL);
+    free(r);
+
+    r = tools_execute_blocking(reg, "hardening", "{\"mode\":\"amplify\"}", &err);
+    TEST_ASSERT(r != NULL && err == 1 && strstr(r, "failed to convert") != NULL);
+    free(r);
+
+    tools_destroy(reg);
+    test_remove_tree(ws);
+}
+#endif
+
+static void test_cron_stepped_wildcard_and_dst(void) {
+    /* Verify stepped DOM (every 2 days) is NOT treated as unrestricted wildcard:
+     * "0 0 * /2 * 1" should match either odd days (1,3,5,...) OR Mondays (OR semantics). */
+    setenv("TZ", "UTC", 1);
+    tzset();
+    /* 2026-06-01 00:00:00 UTC is Monday (day 1). After 2026-06-01 00:00:00,
+     * next match should be 2026-06-03 00:00:00 (Wed, day 3), NOT 2026-06-08 (next Mon). */
+    struct tm base = {0};
+    base.tm_year = 2026 - 1900;
+    base.tm_mon = 5; /* June */
+    base.tm_mday = 1;
+    base.tm_hour = 0;
+    base.tm_min = 0;
+    time_t t0 = mktime(&base);
+    time_t next = cron_expr_next("0 0 */2 * 1", t0);
+    TEST_ASSERT(next == t0 + 2 * 86400);
+}
+
 int main(void) {
     test_list_text();
     test_registry_and_schema();
@@ -1098,6 +1194,7 @@ int main(void) {
     test_shell_blocking();
 #if CLAW_ENABLE_LUA
     test_hostile_lua_limits();
+    test_lua_sandbox_hardening();
 #endif
     test_custom_c_tool_registration();
 #if CLAW_ENABLE_LUA
@@ -1106,11 +1203,13 @@ int main(void) {
     test_fs_tools_and_sandbox();
     test_fs_tools_configured_protection_and_fifo();
     test_fs_tools_config_path_and_missing_root();
+    test_protected_symlink_no_mkdir();
     test_tools_update_security_refreshes_shell();
     test_tools_update_paths_protects_new_prompt();
     test_cron_store_and_tool();
     test_cron_clear_channel_removes_all_peers();
     test_cron_loader_fifo_oversized_and_long_list();
+    test_cron_stepped_wildcard_and_dst();
     printf("test_tools: OK\n");
     return 0;
 }

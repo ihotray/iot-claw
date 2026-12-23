@@ -121,6 +121,14 @@ static int mqtt_valid_reply_topic(const struct mqtt_channel *m, const char *topi
     if (m && m->cfg.req_topic[0] && config_mqtt_topic_matches(m->cfg.req_topic, topic)) {
         return 0;
     }
+    if (m && m->cfg.resp_topic[0]) {
+        size_t rlen = strlen(m->cfg.resp_topic);
+        while (rlen > 0 && m->cfg.resp_topic[rlen - 1] == '/') rlen--;
+        if (rlen == 0 || strncmp(topic, m->cfg.resp_topic, rlen) != 0 ||
+            (topic[rlen] != '\0' && topic[rlen] != '/')) {
+            return 0;
+        }
+    }
     return 1;
 }
 

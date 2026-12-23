@@ -833,23 +833,66 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
 
-    def test_https_tls_without_ca_verification(self):
+    def test_https_tls_ca_verification(self):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         cert = os.path.join(repo_root, "tests", "tls_cert.pem")
         key = os.path.join(repo_root, "tests", "tls_key.pem")
         https = MockOpenAIServer(tls=True, certfile=cert, keyfile=key).start()
         self.addCleanup(https.stop)
-        https.script([text_response("tls-pong")])
-        cw = self.start_session(
-            session="tlsok",
+        https.script([text_response("tls-default"), text_response("tls-cfg"), text_response("tls-env")])
+
+        # Without configured CA (config or env), system CA is not loaded by default.
+        cw_def = self.start_session(
+            session="tlsdef",
             api_base=https.api_base,
+        )
+        cw_def.send("hi")
+        out_def = cw_def.read_prompt(timeout=6)
+        self.assertIn("assistant> tls-default", out_def)
+        self.assertEqual(https.request_count(), 1)
+        cw_def.send("/exit")
+        code, _ = cw_def.wait_and_read()
+        self.assertEqual(code, 0)
+
+        # Invalid configured CA file must fail closed.
+        cw_bad = self.start_session(
+            session="tlsbad",
+            api_base=https.api_base,
+            overrides={"tls_ca_file": os.path.join(self.workspace, "nonexistent-ca.pem")},
+        )
+        cw_bad.send("hi")
+        out_bad = cw_bad.read_prompt(timeout=6)
+        self.assertNotIn("assistant> tls-cfg", out_bad)
+        self.assertEqual(https.request_count(), 1)
+        cw_bad.send("/exit")
+        cw_bad.wait_and_read()
+
+        # Explicit tls_ca_file in config verifies and succeeds.
+        cw_cfg = self.start_session(
+            session="tlscfg",
+            api_base=https.api_base,
+            overrides={"tls_ca_file": cert},
+        )
+        cw_cfg.send("hi")
+        out_cfg = cw_cfg.read_prompt(timeout=6)
+        self.assertIn("assistant> tls-cfg", out_cfg)
+        self.assertEqual(https.request_count(), 2)
+        cw_cfg.send("/exit")
+        code, _ = cw_cfg.wait_and_read()
+        self.assertEqual(code, 0)
+
+        # Explicit IOT_CLAW_TLS_CA_FILE env var verifies and succeeds.
+        cw = self.start_session(
+            session="tlsenv",
+            api_base=https.api_base,
+            env={"IOT_CLAW_TLS_CA_FILE": cert},
         )
         cw.send("hi")
         out = cw.read_prompt(timeout=6)
-        self.assertIn("assistant> tls-pong", out)
+        self.assertIn("assistant> tls-env", out)
         self.assertNotIn("unsupported OID", out)
         self.assertNotIn("failed to parse certificate", out)
-        self.assertEqual(https.request_count(), 1)
+        self.assertEqual(https.request_count(), 3)
         cw.send("/exit")
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
@@ -976,7 +1019,7 @@ class IntegrationTests(unittest.TestCase):
                                 conn.sendall(
                                     build_publish(
                                         "iot-claw/request",
-                                        json.dumps({"prompt": "json prompt", "reply_topic": "custom/reply"}),
+                                        json.dumps({"prompt": "json prompt", "reply_topic": "iot-claw/response/custom"}),
                                     )
                                 )
                             elif len(received) == 2:
@@ -1032,7 +1075,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(ping_count[0], 1)
         self.assertTrue(connect_client_id[0].startswith("iot-claw-"))
         self.assertGreater(len(connect_client_id[0]), len("iot-claw-"))
-        self.assertEqual(received[:2], [("iot-claw/response", "mqtt-reply-1"), ("custom/reply", "mqtt-reply-2")])
+        self.assertEqual(received[:2], [("iot-claw/response", "mqtt-reply-1"), ("iot-claw/response/custom", "mqtt-reply-2")])
         self.assertEqual(received[2][0], "iot-claw/response")
         self.assertIn("/help", received[2][1])
         self.assertIn("/stop", received[2][1])
@@ -1832,11 +1875,11 @@ class IntegrationTests(unittest.TestCase):
                     conn.sendall(bytes([0x90, 0x04]) + pid + bytes([0x00, 0x00]))
                     conn.sendall(build_publish(
                         "iot-claw/request",
-                        json.dumps({"prompt": "secret-A", "reply_topic": "topic/A"}),
+                        json.dumps({"prompt": "secret-A", "reply_topic": "iot-claw/response/A"}),
                     ))
                     conn.sendall(build_publish(
                         "iot-claw/request",
-                        json.dumps({"prompt": "secret-B", "reply_topic": "topic/B"}),
+                        json.dumps({"prompt": "secret-B", "reply_topic": "iot-claw/response/B"}),
                     ))
                     while True:
                         hdr, payload = read_packet(conn)
@@ -1894,10 +1937,10 @@ class IntegrationTests(unittest.TestCase):
 
         self.assertEqual(len(received), 2)
         by_topic = {topic: msg for topic, msg in received}
-        self.assertEqual(by_topic.get("topic/B"), "busy: current task is still running")
-        self.assertEqual(by_topic.get("topic/A"), "answer-A")
+        self.assertEqual(by_topic.get("iot-claw/response/B"), "busy: current task is still running")
+        self.assertEqual(by_topic.get("iot-claw/response/A"), "answer-A")
         sessions_dir = os.path.join(self.workspace, "sessions")
-        hist = read_jsonl(os.path.join(sessions_dir, peer_file(classic_scope(port), "mqtt-peers", "topic/A")))
+        hist = read_jsonl(os.path.join(sessions_dir, peer_file(classic_scope(port), "mqtt-peers", "iot-claw/response/A")))
         text = json.dumps(hist)
         self.assertIn("secret-A", text)
         self.assertIn("answer-A", text)
@@ -2115,7 +2158,7 @@ class IntegrationTests(unittest.TestCase):
                 "name": "mqtt_cron",
                 "prompt": "cron mqtt prompt",
                 "channel": classic_scope(port),
-                "peer": "topic/cron-target",
+                "peer": "iot-claw/response/cron-target",
                 "every_sec": 0,
                 "next_run": 1,
             }], f)
@@ -2148,7 +2191,7 @@ class IntegrationTests(unittest.TestCase):
         t.join(timeout=2)
         self.assertEqual(broker_err, [])
         self.assertGreaterEqual(len(received), 1)
-        self.assertEqual(received[0][0], "topic/cron-target")
+        self.assertEqual(received[0][0], "iot-claw/response/cron-target")
         self.assertEqual(received[0][1], "cron-mqtt-answer")
         reqs = self.server.get_requests()
         self.assertGreaterEqual(len(reqs), 1)

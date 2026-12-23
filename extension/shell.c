@@ -94,13 +94,40 @@ static int contains_substr_ci(const char *s, const char *needle) {
     return 0;
 }
 
+static int contains_substr_norm_ci(const char *s, const char *needle) {
+    if (contains_substr_ci(s, needle)) return 1;
+    size_t slen = strlen(s);
+    char *norm = (char *)malloc(slen + 1);
+    if (!norm) return 0;
+    size_t out = 0;
+    int prev_ws = 0;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (isspace(ch)) {
+            if (!prev_ws && out > 0) norm[out++] = ' ';
+            prev_ws = 1;
+        } else {
+            norm[out++] = (char)ch;
+            prev_ws = 0;
+        }
+    }
+    while (out > 0 && norm[out - 1] == ' ') out--;
+    norm[out] = '\0';
+    int matched = contains_substr_ci(norm, needle);
+    free(norm);
+    return matched;
+}
+
 static int shell_cmd_allowed(const char *command, const char *const *allow_patterns, size_t count) {
     if (!allow_patterns || count == 0) return 1;
-    /* When allowlist is active, forbid shell chaining/subshell/redirection metacharacters. */
+    /* When allowlist is active, forbid shell metacharacters, quoting, escapes and globs
+     * so /bin/sh -c cannot split or obfuscate tokens past deny_patterns. */
     for (const char *p = command; *p; p++) {
         unsigned char ch = (unsigned char)*p;
         if (ch == ';' || ch == '|' || ch == '&' || ch == '`' || ch == '>' || ch == '<' ||
-            ch == '\n' || ch == '\r' || (ch == '$' && p[1] == '(')) {
+            ch == '\'' || ch == '"' || ch == '\\' || ch == '*' || ch == '?' ||
+            ch == '[' || ch == ']' || ch == '\n' || ch == '\r' ||
+            (ch == '$' && (p[1] == '(' || p[1] == '{'))) {
             return 0;
         }
     }
@@ -165,7 +192,7 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
     if (opts && opts->deny_patterns && opts->deny_pattern_count > 0) {
         for (size_t i = 0; i < opts->deny_pattern_count; i++) {
             const char *pat = opts->deny_patterns[i];
-            if (pat && pat[0] && contains_substr_ci(command, pat)) {
+            if (pat && pat[0] && contains_substr_norm_ci(command, pat)) {
                 res->exit_code = -1;
                 set_error(res, "command blocked by safety policy");
                 return -1;
@@ -232,18 +259,28 @@ int shell_exec(const char *command, const struct shell_options *opts, struct she
     if (pid == 0) {
         (void)setsid();
         if (chdir(cwd) != 0) _exit(127);
+        int out_w = out_pipe[1];
+        int err_w = err_pipe[1];
+        if (out_w <= STDERR_FILENO) {
+            out_w = fcntl(out_w, F_DUPFD, STDERR_FILENO + 1);
+            if (out_w < 0) _exit(127);
+        }
+        if (err_w <= STDERR_FILENO) {
+            err_w = fcntl(err_w, F_DUPFD, STDERR_FILENO + 1);
+            if (err_w < 0) _exit(127);
+        }
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull < 0) _exit(127);
+        if (devnull <= STDERR_FILENO) {
+            int moved = fcntl(devnull, F_DUPFD, STDERR_FILENO + 1);
+            if (moved < 0) _exit(127);
+            devnull = moved;
+        }
         if (dup2(devnull, STDIN_FILENO) < 0 ||
-            dup2(out_pipe[1], STDOUT_FILENO) < 0 ||
-            dup2(err_pipe[1], STDERR_FILENO) < 0) {
+            dup2(out_w, STDOUT_FILENO) < 0 ||
+            dup2(err_w, STDERR_FILENO) < 0) {
             _exit(127);
         }
-        close(devnull);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        close(err_pipe[0]);
-        close(err_pipe[1]);
         long maxfd = sysconf(_SC_OPEN_MAX);
         if (maxfd < 0 || maxfd > 4096) maxfd = 4096;
         for (int fd = 3; fd < maxfd; fd++) close(fd);

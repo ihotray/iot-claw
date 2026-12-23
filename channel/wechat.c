@@ -1051,12 +1051,72 @@ static int url_encode(const char *src, char *dst, size_t dstlen) {
     return 0;
 }
 
-static int valid_redirect_host(const char *host) {
-    if (!host || !host[0] || strlen(host) >= 200) return 0;
-    for (const unsigned char *p = (const unsigned char *)host; *p; p++) {
-        if (!(isalnum(*p) || *p == '.' || *p == '-' || *p == ':')) return 0;
+static int host_eq_ci(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) return 0;
+    for (size_t i = 0; i < alen; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0;
     }
     return 1;
+}
+
+static int is_weixin_domain(const char *host, size_t len) {
+    static const char suffix[] = ".weixin.qq.com";
+    size_t slen = sizeof(suffix) - 1;
+    if (host_eq_ci(host, len, "weixin.qq.com", 13)) return 1;
+    if (len > slen && host_eq_ci(host + (len - slen), slen, suffix, slen)) return 1;
+    return 0;
+}
+
+static int valid_redirect_host_for_origin(const char *orig_base, const char *host_port) {
+    if (!orig_base || !host_port || !host_port[0] || strlen(host_port) >= 200) return 0;
+    const char *colon = NULL;
+    for (const unsigned char *p = (const unsigned char *)host_port; *p; p++) {
+        if (*p == ':') {
+            if (colon) return 0;
+            colon = (const char *)p;
+            continue;
+        }
+        if (!(isalnum(*p) || *p == '.' || *p == '-')) return 0;
+    }
+    size_t hlen = colon ? (size_t)(colon - host_port) : strlen(host_port);
+    if (hlen == 0) return 0;
+    if (colon) {
+        const char *port = colon + 1;
+        if (!port[0] || strlen(port) > 5) return 0;
+        unsigned long pv = 0;
+        for (const char *p = port; *p; p++) {
+            if (!isdigit((unsigned char)*p)) return 0;
+            pv = pv * 10 + (unsigned long)(*p - '0');
+        }
+        if (pv == 0 || pv > 65535) return 0;
+    }
+    struct mg_str orig_host = mg_url_host(orig_base);
+    if (host_eq_ci(host_port, hlen, orig_host.buf, orig_host.len)) return 1;
+    if (is_weixin_domain(host_port, hlen)) return 1;
+    return 0;
+}
+
+static int valid_wechat_baseurl_for_origin(const char *orig_base, const char *cand) {
+    if (!orig_base || !cand || !cand[0] || strlen(cand) >= 256) return 0;
+    for (const unsigned char *p = (const unsigned char *)cand; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7F) return 0;
+    }
+    int orig_is_https = (strncmp(orig_base, "https://", 8) == 0);
+    const char *rest = NULL;
+    if (strncmp(cand, "https://", 8) == 0) rest = cand + 8;
+    else if (!orig_is_https && strncmp(cand, "http://", 7) == 0) rest = cand + 7;
+    else return 0;
+    const char *end = rest;
+    while (*end && *end != '/' && *end != '?' && *end != '#') {
+        if (*end == '@') return 0;
+        end++;
+    }
+    size_t alen = (size_t)(end - rest);
+    if (alen == 0 || alen >= 200) return 0;
+    char auth[200];
+    memcpy(auth, rest, alen);
+    auth[alen] = '\0';
+    return valid_redirect_host_for_origin(orig_base, auth);
 }
 
 static int fetch_login_qrcode(struct mg_mgr *mgr, const char *base_url,
@@ -1218,10 +1278,7 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
                 cJSON_Delete(root);
                 break;
             }
-            int orig_is_https = (strncmp(orig_base, "https://", 8) == 0);
-            int valid_bu = cJSON_IsString(bu) && valid_wechat_field(bu->valuestring, 256) &&
-                           (strncmp(bu->valuestring, "https://", 8) == 0 ||
-                            (!orig_is_https && strncmp(bu->valuestring, "http://", 7) == 0));
+            int valid_bu = cJSON_IsString(bu) && valid_wechat_baseurl_for_origin(orig_base, bu->valuestring);
             const char *res_base = valid_bu ? bu->valuestring : orig_base;
             char account_id[sizeof(((struct wechat_login_result *)0)->account_id)];
             account_id[0] = '\0';
@@ -1259,7 +1316,7 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
             break;
         } else if (strcmp(status, "scaned_but_redirect") == 0) {
             cJSON *rh = cJSON_GetObjectItemCaseSensitive(root, "redirect_host");
-            if (cJSON_IsString(rh) && valid_redirect_host(rh->valuestring)) {
+            if (cJSON_IsString(rh) && valid_redirect_host_for_origin(orig_base, rh->valuestring)) {
                 snprintf(poll_base, sizeof(poll_base), "%s%s", scheme, rh->valuestring);
             }
         } else if (strstr(status, "need_verifycode") != NULL) {
@@ -1384,10 +1441,8 @@ static void on_async_qr_poll_done(void *userdata, const struct http_response *re
             if (cb) cb(ud, NULL);
             return;
         }
-        int orig_is_https = (strncmp(sess->orig_base, "https://", 8) == 0);
-        int valid_bu = cJSON_IsString(bu) && valid_wechat_field(bu->valuestring, 256) &&
-                       (strncmp(bu->valuestring, "https://", 8) == 0 ||
-                        (!orig_is_https && strncmp(bu->valuestring, "http://", 7) == 0));
+        int valid_bu = cJSON_IsString(bu) &&
+                       valid_wechat_baseurl_for_origin(sess->orig_base, bu->valuestring);
         struct wechat_login_result res;
         memset(&res, 0, sizeof(res));
         if (cJSON_IsString(bid) && valid_wechat_field(bid->valuestring, sizeof(res.account_id))) {
@@ -1426,7 +1481,7 @@ static void on_async_qr_poll_done(void *userdata, const struct http_response *re
         next_delay = 2000;
     } else if (strcmp(status, "scaned_but_redirect") == 0) {
         cJSON *rh = cJSON_GetObjectItemCaseSensitive(root, "redirect_host");
-        if (cJSON_IsString(rh) && valid_redirect_host(rh->valuestring)) {
+        if (cJSON_IsString(rh) && valid_redirect_host_for_origin(sess->orig_base, rh->valuestring)) {
             snprintf(sess->poll_base, sizeof(sess->poll_base), "%s%s", sess->scheme, rh->valuestring);
         }
     }

@@ -41,6 +41,9 @@ void http_client_abort(struct mg_connection *c);
 /* Reset the streaming idle deadline only after real parsed output activity. */
 void http_client_extend_timeout(struct mg_connection *c, int timeout_sec);
 
+/* Set optional PEM CA bundle path from config (overridden by IOT_CLAW_TLS_CA_FILE). */
+void http_client_set_ca_file(const char *path);
+
 /* Initialize client TLS on a connected socket, setting SNI only for DNS hostnames (RFC 6066). */
 void http_client_tls_init(struct mg_connection *c, const char *url);
 

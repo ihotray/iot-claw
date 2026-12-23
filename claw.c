@@ -343,6 +343,7 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
     tools_finish_paths(paths, 1);
     p->cfg = *next_cfg;
     free(next_cfg);
+    http_client_set_ca_file(p->cfg.tls_ca_file);
     tools_update_security(p->tools, &p->cfg.shell, &p->cfg.security);
     agent_commit_prompt(p->agent_core, prompt);
     skills_destroy(p->skills);
@@ -902,6 +903,7 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
 
     mg_mgr_init(&p->mgr);
     p->mgr_inited = 1;
+    http_client_set_ca_file(p->cfg.tls_ca_file);
     http_client_init_dns(&p->mgr, &p->dns);
 #if MG_TLS == MG_TLS_BUILTIN
     http_client_init_tls_time();

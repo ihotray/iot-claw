@@ -106,6 +106,7 @@ struct claw_config {
     char workspace[512];
     char sessions_dir[512];
     char system_prompt_path[512];
+    char tls_ca_file[512];
     int max_tool_iterations;
     int max_history_messages;
     size_t max_history_bytes;
