@@ -141,7 +141,11 @@ static int parse_log_level(const char *s, int *out_level) {
         *out_level = MG_LL_ERROR;
         return 0;
     }
-    if (strcmp(s, "warn") == 0 || strcmp(s, "info") == 0) {
+    if (strcmp(s, "warn") == 0) {
+        *out_level = MG_LL_WARN;
+        return 0;
+    }
+    if (strcmp(s, "info") == 0) {
         *out_level = MG_LL_INFO;
         return 0;
     }

@@ -3504,6 +3504,15 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(resp["checks"]["model"])
         self.assertEqual(resp["checks"]["channels"], {})
 
+        # Warning verbosity must suppress informational messages, unlike info.
+        for level in ("warn", "info"):
+            status, resp = http_req("POST", "/api/hermit/command", {
+                "action": "log_level_switch",
+                "payload": {"level": level, "reason": "probe-" + level},
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(resp, {"status": "switched", "to": level})
+
         # log_level_switch valid & invalid
         status, resp = http_req("POST", "/api/hermit/command", {
             "action": "log_level_switch",
@@ -3724,6 +3733,10 @@ class IntegrationTests(unittest.TestCase):
         cw.proc.terminate()
         code, _ = cw.wait_and_read(timeout=5)
         self.assertEqual(code, 0)
+        log.seek(0)
+        output = log.read()
+        self.assertNotIn(b"reason=probe-warn", output)
+        self.assertIn(b"reason=probe-info", output)
 
     def test_gateway_weixin_qrcode_status_and_unbind(self):
         import hashlib

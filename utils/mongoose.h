@@ -1750,7 +1750,7 @@ void mg_pfn_stdout(char c, void *param);           // param: ignored, writes to 
 
 
 // Log levels
-enum { MG_LL_NONE, MG_LL_ERROR, MG_LL_INFO, MG_LL_DEBUG, MG_LL_VERBOSE };
+enum { MG_LL_NONE, MG_LL_ERROR, MG_LL_WARN, MG_LL_INFO, MG_LL_DEBUG, MG_LL_VERBOSE };
 
 // Set Mongoose logging level. Example: `mg_log_set(MG_LL_INFO);`
 extern int mg_log_level;  // Current log level, one of MG_LL_*
@@ -1800,6 +1800,7 @@ void mg_log_set_fn(mg_pfn_t fn, void *param);
 // MG_INFO(("Conn %lu, recv buf: %.*s", c->id, c->recv.len, c->recv.buf));
 // ```
 #define MG_ERROR(args) MG_LOG(MG_LL_ERROR, args)
+#define MG_WARN(args) MG_LOG(MG_LL_WARN, args)
 #define MG_INFO(args) MG_LOG(MG_LL_INFO, args)
 #define MG_DEBUG(args) MG_LOG(MG_LL_DEBUG, args)
 #define MG_VERBOSE(args) MG_LOG(MG_LL_VERBOSE, args)
