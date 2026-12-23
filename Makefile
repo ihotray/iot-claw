@@ -7,7 +7,7 @@ PROG ?= iot-claw
 DEBUG ?= 0
 LTO ?= 0
 TLS ?= wolfssl
-ENABLE_LUA ?= 1
+ENABLE_LUA ?= 0
 
 IS_CROSS := $(if $(or $(CROSS_COMPILE),$(PKG_CONFIG_SYSROOT_DIR),$(STAGING_DIR)),1,0)
 USE_PKG_CONFIG := $(if $(filter 0,$(IS_CROSS)),1,$(if $(or $(PKG_CONFIG_LIBDIR),$(PKG_CONFIG_SYSROOT_DIR),$(PKG_CONFIG_PATH),$(filter-out pkg-config,$(PKG_CONFIG))),1,0))
@@ -131,7 +131,7 @@ test-unit: $(TEST_BINS)
 
 ifneq ($(wildcard tests/test_integration.py),)
 test-integration: $(PROG)
-	python3 tests/test_integration.py ./$(PROG)
+	ENABLE_LUA=$(ENABLE_LUA) python3 tests/test_integration.py ./$(PROG)
 test: test-unit test-integration
 else
 test: test-unit

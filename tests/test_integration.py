@@ -514,6 +514,17 @@ class IntegrationTests(unittest.TestCase):
         code, _ = cw.wait_and_read()
         self.assertEqual(code, 0)
 
+    def _binary_has_lua(self):
+        env_val = os.environ.get("ENABLE_LUA")
+        if env_val in ("0", "1"):
+            return env_val == "1"
+        try:
+            with open(CLAW_BIN, "rb") as f:
+                data = f.read()
+            return b"lua_newstate" in data or b"liblua" in data
+        except OSError:
+            return False
+
     def test_skills_and_tools_commands(self):
         copy_repo_path("workspace/skills/weather/SKILL.md", self.workspace)
         copy_repo_path("workspace/tools/text_stats.lua", self.workspace)
@@ -525,12 +536,16 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("Get current weather and forecasts", out)
         cw.send("/tools")
         out = cw.read_prompt()
-        self.assertIn("Tools (5):", out)
+        has_lua = self._binary_has_lua()
+        self.assertIn(f"Tools ({5 if has_lua else 4}):", out)
         self.assertIn("- shell:", out)
         self.assertIn("- read_file:", out)
         self.assertIn("- write_file:", out)
         self.assertIn("- cron:", out)
-        self.assertIn("- text_stats: Count words and characters", out)
+        if has_lua:
+            self.assertIn("- text_stats: Count words and characters", out)
+        else:
+            self.assertNotIn("- text_stats:", out)
         self.assertEqual(self.server.request_count(), 0)
         cw.send("/exit")
         code, _ = cw.wait_and_read()
@@ -714,6 +729,8 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0)
 
     def test_lua_tool_text_stats(self):
+        if not self._binary_has_lua():
+            self.skipTest("built with ENABLE_LUA=0")
         copy_repo_path("workspace/tools/text_stats.lua", self.workspace)
         self.server.script([
             tool_call_response("text_stats", {"text": "hello world"}, call_id="call_l1"),
