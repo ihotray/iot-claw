@@ -285,7 +285,8 @@ def deep_merge(base, extra):
 
 
 class ClawSession:
-    def __init__(self, workspace, api_base, overrides=None, env=None, session="test", tui_mode=True):
+    def __init__(self, workspace, api_base, overrides=None, env=None, session="test", tui_mode=True,
+                 stderr=subprocess.STDOUT):
         self.workspace = workspace
         self.session = session
         self._tmpdir = tempfile.mkdtemp(prefix="iot-claw-cfg-")
@@ -321,7 +322,7 @@ class ClawSession:
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=stderr,
             env=child_env,
             bufsize=0,
         )
@@ -3422,10 +3423,14 @@ class IntegrationTests(unittest.TestCase):
             {"status": 401, "body": {"error": {"message": "bad key"}}},
         ])
 
+        # Debug output can fill an unread pipe before the keep-alive shutdown check.
+        log = tempfile.TemporaryFile()
+        self.addCleanup(log.close)
         cw = ClawSession(
             self.workspace,
             self.server.api_base,
             session="gwtest",
+            stderr=log,
             tui_mode=False,
             overrides={
                 "gateway": {
