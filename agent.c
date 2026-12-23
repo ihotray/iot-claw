@@ -585,6 +585,10 @@ static void on_llm_result(void *ud, struct provider_result result) {
 static int refresh_system_prompt(struct agent_core *core);
 
 static int start_request(struct agent_session *s) {
+    if (!config_has_enabled_model(s->core->cfg)) {
+        session_fail(s, "no usable model enabled");
+        return -1;
+    }
     s->state = AGENT_WAIT_LLM;
     cJSON *messages = cJSON_CreateArray();
     if (!messages) {
@@ -743,6 +747,7 @@ static void on_compact_result(void *ud, struct provider_result result) {
 }
 
 static int start_compaction(struct agent_session *s, int split_idx) {
+    if (!config_has_enabled_model(s->core->cfg)) return -1;
     char *transcript = memory_format_prefix(s->mem, split_idx, AGENT_COMPACT_INPUT_MAX_BYTES);
     if (!transcript || !transcript[0]) {
         free(transcript);
@@ -875,7 +880,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
     } else if (strcmp(msg, "/cron") == 0 || strcmp(msg, "/cron list") == 0) {
         const char *peer = s->ch ? s->ch->inbound_peer : NULL;
         char *text = cron_store_format_list(s->core->cron, s->ch->scope, peer);
-        channel_send(ch, text ? text : "failed to list cron jobs", text ? 0 : 1);
+        channel_send(ch, text ? text : "failed to list cron jobs: check cron/jobs.json", text ? 0 : 1);
         free(text);
         channel_prompt(ch);
     } else if (strcmp(msg, "/cron clear") == 0) {
@@ -883,7 +888,7 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
         if (s->core->cron && cron_store_clear(s->core->cron, s->ch->scope, peer) == 0) {
             channel_send(ch, "cron jobs cleared", 0);
         } else {
-            channel_send(ch, "failed to clear cron jobs", 1);
+            channel_send(ch, "failed to clear cron jobs: check cron/jobs.json", 1);
         }
         channel_prompt(ch);
     } else if (strcmp(msg, "/stop") == 0) {
@@ -1455,6 +1460,7 @@ int agent_session_trigger_cron(struct agent_session *s, const struct cron_due_jo
     if (!s || !prompt || !prompt[0] || s->state != AGENT_IDLE) return AGENT_TRIGGER_BUSY;
     if (!config_tool_allowed(&s->core->cfg->security, session_ch_name(s), "cron"))
         return AGENT_TRIGGER_BLOCKED;
+    if (!config_has_enabled_model(s->core->cfg)) return AGENT_TRIGGER_BUSY;
     if (prompt_guard_blocked(s->core->cfg, prompt)) {
         MG_INFO(("agent: blocked cron prompt by prompt_guard ch=%s", session_ch_name(s)));
         return AGENT_TRIGGER_BLOCKED;

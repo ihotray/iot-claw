@@ -87,15 +87,8 @@ static void on_request_exit(void *ud) {
 }
 
 /* Length prefixes keep arbitrary broker URLs, account IDs and topics unambiguous. */
-static int channel_identity(struct channel *ch, const struct claw_config *cfg,
-                            const struct mqtt_hermit_opts *remote, const char *session,
-                            char key[160]) {
-    const char *name = ch->ops->name;
-    if (strcmp(name, "tui") == 0) {
-        strcpy(ch->scope, "tui");
-        snprintf(key, 160, "%s%s", strncmp(session, "net-", 4) == 0 ? "net-tui-" : "", session);
-        return 0;
-    }
+static int channel_digest(const char *name, const struct claw_config *cfg,
+                          const struct mqtt_hermit_opts *remote, char digest[65]) {
     const char *parts[7] = {0};
     if (remote) {
         parts[0] = "hermit";
@@ -117,14 +110,27 @@ static int channel_identity(struct channel *ch, const struct claw_config *cfg,
         parts[1] = cfg->wecom.bot_id;
     } else return -1;
 
-    char identity[1536], digest[65];
+    char identity[1536];
     size_t used = 0;
     for (size_t i = 0; parts[i]; i++) {
         int n = snprintf(identity + used, sizeof(identity) - used, "%zu:%s", strlen(parts[i]), parts[i]);
         if (n < 0 || (size_t)n >= sizeof(identity) - used) return -1;
         used += (size_t)n;
     }
-    if (fs_sha256_hex(identity, digest, sizeof(digest)) != 0) return -1;
+    return fs_sha256_hex(identity, digest, 65);
+}
+
+static int channel_identity(struct channel *ch, const struct claw_config *cfg,
+                            const struct mqtt_hermit_opts *remote, const char *session,
+                            char key[160]) {
+    const char *name = ch->ops->name;
+    if (strcmp(name, "tui") == 0) {
+        strcpy(ch->scope, "tui");
+        snprintf(key, 160, "%s%s", strncmp(session, "net-", 4) == 0 ? "net-tui-" : "", session);
+        return 0;
+    }
+    char identity[1536], digest[65];
+    if (channel_digest(name, cfg, remote, digest) != 0) return -1;
     int n = snprintf(ch->scope, sizeof(ch->scope), "%s:%s", name, digest);
     if (n < 0 || (size_t)n >= sizeof(ch->scope)) return -1;
     n = snprintf(identity, sizeof(identity), "%s:%s", ch->scope, session);
@@ -292,7 +298,7 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
     }
     if (p->env_api_key[0] != '\0') {
         if (next_cfg->model_count > 0) {
-            size_t active = config_active_model_index(next_cfg);
+            size_t active = config_model_target_index(next_cfg);
             snprintf(next_cfg->models[active].api_key, sizeof(next_cfg->models[active].api_key),
                      "%s", p->env_api_key);
         }
@@ -609,14 +615,14 @@ static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
     if (wx->pending_cleanup[0]) return finish_wechat_cleanup(p, err, errlen);
 
     char pending[193] = {0};
-    for (size_t i = 0; i < p->channel_count; i++) {
-        struct channel *ch = p->channels[i].channel;
-        if (strcmp(ch->ops->name, "wechat") != 0) continue;
-        if (cleanup_workspace_id(p, pending) || strlen(ch->scope) != 71 ||
-            fs_sha256_hex(wx->account_id[0] ? wx->account_id : wx->token, pending + 128, 65) != 0)
-            return -1;
-        memcpy(pending + 64, ch->scope + 7, 64);
-        break;
+    /* Disabled accounts still own jobs and cursors without a live channel. */
+    const char *identity = wx->account_id[0] ? wx->account_id : wx->token;
+    if (identity[0] &&
+        (cleanup_workspace_id(p, pending) ||
+         channel_digest("wechat", &p->cfg, NULL, pending + 64) != 0 ||
+         fs_sha256_hex(identity, pending + 128, 65) != 0)) {
+        snprintf(err, errlen, "failed to identify WeChat cleanup scope");
+        return -1;
     }
     int rc = config_save_wechat_binding(p->config_path, 0, "", NULL, "", pending, err, errlen);
     if (!config_save_committed(rc, &p->config_sync_pending)) return -1;
@@ -811,6 +817,11 @@ static int claw_init(struct claw_private **priv, const struct claw_option *opts)
     if (!p) return -1;
     p->workspace_fd = -1;
     config_defaults(&p->cfg);
+    if (strlen(config_path) >= sizeof(p->config_path)) {
+        fprintf(stderr, "iot-claw: error: config path is too long\n");
+        free(p);
+        return -1;
+    }
     snprintf(p->config_path, sizeof(p->config_path), "%s", config_path);
     p->init_log_level = o->debug_level;
 

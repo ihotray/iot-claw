@@ -465,6 +465,14 @@ size_t config_active_model_index(const struct claw_config *cfg) {
     for (size_t i = 0; i < cfg->model_count; i++) {
         if (model_is_usable(&cfg->models[i])) return i;
     }
+    return cfg->model_count;
+}
+
+/* Before resolving environment keys we may only have a placeholder. */
+size_t config_model_target_index(const struct claw_config *cfg) {
+    if (!cfg) return 0;
+    size_t active = config_active_model_index(cfg);
+    if (active < cfg->model_count) return active;
     for (size_t i = 0; i < cfg->model_count; i++) {
         if (cfg->models[i].enabled) return i;
     }
@@ -485,7 +493,7 @@ void config_sync_active_model(struct claw_config *cfg) {
         cfg->model_count = 1;
         return;
     }
-    const struct model_config *active = &cfg->models[config_active_model_index(cfg)];
+    const struct model_config *active = &cfg->models[config_model_target_index(cfg)];
     if (active->model[0]) {
         memcpy(cfg->model, active->model, sizeof(cfg->model));
         cfg->model[sizeof(cfg->model) - 1] = '\0';
@@ -503,10 +511,7 @@ int config_has_enabled_model(const struct claw_config *cfg) {
     if (cfg->model_count == 0) {
         return cfg->model[0] != '\0' && cfg->api_base[0] != '\0' && cfg->api_key[0] != '\0';
     }
-    for (size_t i = 0; i < cfg->model_count; i++) {
-        if (model_is_usable(&cfg->models[i])) return 1;
-    }
-    return 0;
+    return config_active_model_index(cfg) < cfg->model_count;
 }
 
 int config_load_file(struct claw_config *cfg, const char *path, char *err, size_t errlen) {
@@ -856,6 +861,14 @@ static int save_json_atomic(const char *path, cJSON *root, char *err, size_t err
         return -1;
     }
 
+    /* The loader limit includes the newline appended to the JSON. */
+    size_t len = strlen(printed);
+    if (len >= CONFIG_MAX_FILE_BYTES) {
+        free(printed);
+        set_err(err, errlen, "config file is too large");
+        return -1;
+    }
+
     char tmp_path[1024];
     int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", path);
     if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
@@ -871,7 +884,7 @@ static int save_json_atomic(const char *path, cJSON *root, char *err, size_t err
         return -1;
     }
     int write_err = (fchmod(fd, 0600) != 0 ||
-                     write_all_fd(fd, printed, strlen(printed)) != 0 ||
+                     write_all_fd(fd, printed, len) != 0 ||
                      write_all_fd(fd, "\n", 1) != 0 ||
                      fsync(fd) != 0);
     int close_err = (close(fd) != 0);

@@ -50,7 +50,7 @@ int secret_resolve_all(struct claw_config *cfg, char *err, size_t errlen) {
     }
     if (has_env_api_key && cfg->api_key[0] != '\0' && cfg->model_count > 0) {
         /* Environment key always overrides the active model, including after config_sync. */
-        size_t active = config_active_model_index(cfg);
+        size_t active = config_model_target_index(cfg);
         snprintf(cfg->models[active].api_key, sizeof(cfg->models[active].api_key), "%s", cfg->api_key);
     }
     if (cfg->gateway.enabled &&

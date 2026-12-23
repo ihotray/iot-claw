@@ -444,9 +444,8 @@ static void handle_model_list(struct gateway *gw, struct mg_connection *c, const
         cJSON_AddItemToArray(arr, obj);
     }
     cJSON_AddNumberToObject(res, "count", (double)cfg->model_count);
-    if (cfg->model_count > 0) {
-        cJSON_AddStringToObject(res, "active_model", cfg->models[active].model_name);
-    }
+    cJSON_AddStringToObject(res, "active_model",
+                            active < cfg->model_count ? cfg->models[active].model_name : "");
     reply_json(c, 200, res);
     cJSON_Delete(res);
 }
@@ -558,6 +557,10 @@ static void handle_model_ping(struct gateway *gw, struct mg_connection *c,
         reply_error(c, 500, "missing config");
         return;
     }
+    if (cfg->model_count && !cfg->models[config_model_target_index(cfg)].enabled) {
+        reply_error(c, 503, "no enabled model");
+        return;
+    }
     if (gw->ping_count >= GW_MAX_INFLIGHT_PINGS) {
         reply_error(c, 429, "too many concurrent model_ping requests");
         return;
@@ -598,6 +601,18 @@ static void handle_model_ping(struct gateway *gw, struct mg_connection *c,
         if (p_model && p_model[0]) model = p_model;
     }
 
+    /* Overrides can select a configured model other than the active one. */
+    int disabled = 0;
+    for (size_t i = 0; i < cfg->model_count; i++) {
+        const struct model_config *m = &cfg->models[i];
+        if (strcmp(m->model, model) || strcmp(m->api_base, api_base)) continue;
+        disabled = !m->enabled;
+        if (!disabled) break;
+    }
+    if (disabled) {
+        reply_error(c, 503, "model disabled");
+        return;
+    }
     if (!has_valid_http_url(api_base)) {
         reply_error(c, 400, "api_base must be a valid http:// or https:// URL");
         return;

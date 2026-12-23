@@ -135,6 +135,9 @@ int config_save_wechat_binding(const char *path, int enabled, const char *token,
 int config_save_models(const char *path, const struct claw_config *cfg,
                        const char *env_api_key, char *err, size_t errlen);
 int config_save_security(const char *path, const struct security_config *sec, char *err, size_t errlen);
+/* The configuration target may still need credentials or be disabled. */
+size_t config_model_target_index(const struct claw_config *cfg);
+/* Returns model_count if no model is usable for requests. */
 size_t config_active_model_index(const struct claw_config *cfg);
 void config_sync_active_model(struct claw_config *cfg);
 int config_has_enabled_model(const struct claw_config *cfg);

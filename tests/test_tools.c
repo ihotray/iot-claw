@@ -972,8 +972,7 @@ static void test_cron_loader_fifo_oversized_and_long_list(void) {
     struct cron_store *store = cron_store_create(ws);
     TEST_ASSERT(store != NULL);
     char *fmt = cron_store_format_list(store, NULL, NULL);
-    TEST_ASSERT(fmt != NULL && strcmp(fmt, "Cron jobs (0): none") == 0);
-    free(fmt);
+    TEST_ASSERT(fmt == NULL);
     cron_store_destroy(store);
     TEST_ASSERT(unlink(jobs_path) == 0);
 
@@ -982,7 +981,13 @@ static void test_cron_loader_fifo_oversized_and_long_list(void) {
     store = cron_store_create(ws);
     struct tool_registry *broken = tools_registry_create();
     TEST_ASSERT(store && broken && cron_register_tool(broken, store) == 0);
+    TEST_ASSERT(cron_store_format_list(store, "tui", NULL) == NULL);
+    TEST_ASSERT(cron_store_clear(store, "tui", NULL) != 0);
     int failed = 0;
+    char *list = tools_execute_blocking(broken, "cron", "{\"action\":\"list\"}", &failed);
+    TEST_ASSERT(list && failed && strstr(list, "cron store unavailable"));
+    free(list);
+    failed = 0;
     char *result = tools_execute_blocking(broken, "cron",
         "{\"action\":\"add\",\"channel\":\"tui\",\"prompt\":\"x\",\"at_sec\":1}", &failed);
     TEST_ASSERT(result && failed);

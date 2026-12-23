@@ -489,7 +489,7 @@ static int cron_job_matches_scope(const struct cron_job *j, const char *channel,
 }
 
 char *cron_store_format_list(struct cron_store *store, const char *channel, const char *peer) {
-    if (!store) return strdup("Cron jobs (0): none");
+    if (!store || store->load_failed) return NULL;
     pthread_mutex_lock(&store->mu);
     size_t matched = 0;
     size_t cap = 64;
@@ -531,7 +531,7 @@ char *cron_store_format_list(struct cron_store *store, const char *channel, cons
 }
 
 int cron_store_clear(struct cron_store *store, const char *channel, const char *peer) {
-    if (!store) return -1;
+    if (!store || store->load_failed) return -1;
     pthread_mutex_lock(&store->mu);
     struct cron_job *backup = store->count ? (struct cron_job *)malloc(store->count * sizeof(*backup)) : NULL;
     if (store->count && !backup) {
@@ -650,6 +650,11 @@ static cJSON *build_cron_parameters(void) {
 static char *execute_cron_tool(void *ctx, const char *args_json, int *is_error,
                                const _Atomic int *cancel) {
     struct cron_store *s = (struct cron_store *)ctx;
+    /* load_failed is immutable after initialization. */
+    if (!s || s->load_failed) {
+        if (is_error) *is_error = 1;
+        return tools_make_error_json("cron store unavailable: check cron/jobs.json");
+    }
     cJSON *args = (args_json && args_json[0]) ? cJSON_Parse(args_json) : cJSON_CreateObject();
     if (!args) {
         if (is_error) *is_error = 1;

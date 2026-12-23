@@ -239,6 +239,35 @@ static void test_async_http_roundtrip(void) {
     mg_mgr_free(&mgr);
 }
 
+static void test_disable_before_retry(void) {
+    struct mock_server srv;
+    mock_start(&srv, 503, "Unavailable", "{}", 0);
+    struct claw_config cfg;
+    config_defaults(&cfg);
+    snprintf(cfg.api_base, sizeof(cfg.api_base), "http://127.0.0.1:%d/v1", srv.port);
+    snprintf(cfg.api_key, sizeof(cfg.api_key), "test-key");
+    config_sync_active_model(&cfg);
+
+    struct mg_mgr mgr;
+    mg_mgr_init(&mgr);
+    struct provider *p = provider_create_openai(&mgr, &cfg);
+    TEST_ASSERT(p != NULL);
+    cJSON *messages = make_messages();
+    struct done_state st = {0};
+    TEST_ASSERT(provider_chat_async(p, messages, NULL, on_done, &st) == 0);
+    /* Only the already queued request should reach the single-shot server. */
+    cfg.models[0].enabled = 0;
+    TEST_ASSERT(provider_openai_update(p, &cfg) == 0);
+    TEST_ASSERT(wait_done(&mgr, &st, 3000));
+    TEST_ASSERT(st.result.error && strstr(st.result.error, "failed to start HTTP retry"));
+    free(st.result.error);
+    cJSON_Delete(messages);
+    mock_finish(&srv);
+    TEST_ASSERT(srv.request_len > 0);
+    provider_destroy(p);
+    mg_mgr_free(&mgr);
+}
+
 static void test_async_http_500_and_timeout(void) {
     struct mock_server srv;
     mock_start(&srv, 500, "Internal Server Error", "{\"error\":\"server exploded\"}", 0);
@@ -853,6 +882,7 @@ int main(void) {
     test_parse_response();
     test_async_http_roundtrip();
     test_async_http_500_and_timeout();
+    test_disable_before_retry();
     test_tls_time_init();
     test_ipv6_tls_init_scope();
     test_max_recv_cap_and_truncation();

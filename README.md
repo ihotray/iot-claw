@@ -221,6 +221,7 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 }
 ```
 
+- daemon 和 TUI 的配置文件路径最长为 511 字节。配置文件读写上限为 1 MiB，包含 JSON 格式化产生的空白和末尾换行。保存超限时保留原文件。
 - API Key 推荐通过环境变量 `IOT_CLAW_API_KEY` 提供，环境变量优先于配置文件中的 `api_key`；不要把真实 Key 提交到仓库。
 - `api_base` 指向 OpenAI 兼容服务（默认 `https://api.openai.com/v1`，请求自动拼接 `/chat/completions`）；TUI 与企业微信通道默认开启 SSE 流式输出（若服务端返回普通 JSON 则自动兼容），MQTT/微信通道使用整段回复。对 `429 / 502 / 503 / 504` 瞬态错误在未开始流式输出前自动退避重试最多 2 次。
 - HTTPS 默认使用 mongoose 的 wolfSSL 后端（`MG_TLS_WOLFSSL`，也可通过 `make TLS=mbedtls|openssl|builtin` 切换）加密连接，通过 `opts.name` 发送 SNI 主机名并跳过 CA 证书校验（不依赖系统 CA 文件）。
@@ -230,7 +231,7 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 - `max_history_messages`（默认 128）与 `max_history_bytes`（默认 65536，范围 4096..1048576）共同作为会话历史高水位阈值：任意一项达到高水位时，下一轮请求前自动调用一次模型将前半段旧轮次摘要压缩为一条摘要对话并落盘，同时保留约 50% 的最新完整轮次作为低水位窗口，使后续多轮保持纯尾部追加以提升大模型 Prompt Cache 命中率；若摘要调用失败则自动回退为按完整轮次滑动裁剪。单条进入上下文的 `tool_result` 上限为 16 KB（UTF-8 安全截断），若仍遇到模型返回上下文超限错误，会自动按完整轮次应急丢弃前半段旧历史并重试一次。系统提示词每次固定位于 `messages[0]`，不受压缩影响。磁盘 JSONL 超过阈值（`max_history_messages * 4` 行或 4 MiB）或完成摘要压缩时原子重写，启动时读取尾部 8 MiB（跨边界行向前对齐到行首）；`/clear` 清空当前通道会话文件。
 - MQTT 的回复主题或 Hermit 客户端 ID、微信的用户 ID、企业微信的聊天或用户 ID 分别作为 peer。网络会话文件名由通道身份、配置的会话名和独立的 peer 摘要组成，格式为 `net-会话摘要-peer摘要.jsonl`。无 peer 时省略最后一段。TUI 沿用原会话名，以 `net-` 开头的 TUI 名称会加上 `net-tui-` 前缀。
 - 微信按 `account_id` 隔离历史、同步游标和定时任务。没有账号 ID，或环境变量替换了配置中已绑定的 token 时，采用 token 派生的标识，此时更换 token 会开启新会话。企业微信按服务地址和 bot ID 隔离。经典 MQTT 按 broker、客户端 ID、用户名和收发主题隔离。Hermit MQTT 按 broker、agent ID 和主题前缀隔离。
-- **升级注意**　旧网络会话文件保留在原目录，不自动导入。旧版只记录通道名称的网络任务无法确认账号归属，保留在 `cron/jobs.json` 中且暂停派发，需要在对应账号下重新创建。切换账号后，其他账号的任务暂停，切回原身份后可继续执行。显式解绑微信会清除当前账号的任务。暂停的记录仍占用 32 个任务名额。
+- **升级注意**　旧网络会话文件保留在原目录，不自动导入。旧版只记录通道名称的网络任务无法确认账号归属，保留在 `cron/jobs.json` 中且暂停派发，需要在对应账号下重新创建。切换账号后，其他账号的任务暂停，切回原身份后可继续执行。显式解绑微信会清除当前账号的任务和同步游标，即使通道已经停用。旧版绑定没有账号 ID 时沿用 token 对应的身份。暂停的记录仍占用 32 个任务名额。
 - MQTT 未收到连接确认、通道离线或运行模式未启用目标通道时，任务保留到该通道恢复。daemon 不会消费 TUI 的任务。日历任务（`cron_expr`）重启或离线恢复后若已逾期，会合并补发一次，并在成功启动后按当前时间计算下一次执行时间，避免长时间离线后集中补发。实际任务的模型请求成功启动后才推进调度。若先压缩历史，摘要请求不会消耗任务。启动失败时任务保留，等待下次调度。如果此后连接断开，系统不保证回复送达。任务文件原子替换后会同步目录，目录同步失败时保留当前任务状态并重试同步。
 - 定时任务的 `next_run` 使用整数 Unix 秒，`every_sec` 为 0 或 5 到 31536000 之间的整数。加载时跳过无效条目，缺少通道的任务不会自动交给其他通道。整个文件无法解析或有效任务超过容量时，拒绝覆盖原文件。修复文件后重启服务。
 - `shell.cwd` 留空时默认使用 `workspace` 目录；`shell.deny_patterns` 支持自定义禁止执行的命令子串列表（不配置时加载默认高危规则，配置为 `[]` 时关闭拦截，详见 `config.example.json`）。
@@ -272,6 +273,8 @@ In role mode, users have read_file and shell by default; shell still requires an
 
 `mqtt_connect` accepts inline PEM data or file paths for `tls_ca`, `tls_cert` and `tls_key`. For IP literals the client omits SNI and verifies the IP SAN.
 
+如果没有可用模型，`model_list` 返回空字符串作为 `active_model`，所有条目的 `active` 均为 `false`。此时聊天和历史摘要不会发起模型请求，到期任务保留到模型可用时再调度。全部模型禁用时，`model_ping` 返回 HTTP 503，仍可通过 `model_config` 重新启用模型。
+
 An unnamed `model_config` update writes to `model_list[0]`, even if a different model is active. Unnamed status queries read the same slot. Use model_list.active_model to identify the active model. The gateway distinguishes `warn` from `info`; the CLI retains the original numeric verbosity levels.
 
 配置热重载会预先构建提示词并准备文件工具保护路径。若准备失败，服务保留原模型和配置。对话开始时提示词刷新失败会中止该轮请求。历史压缩先同步临时文件，再原子替换并同步父目录。目录同步失败时保留已替换的历史，在后续追加或关闭会话时重试同步。
@@ -297,7 +300,7 @@ An unnamed `model_config` update writes to `model_list[0]`, even if a different 
 - `/help`：查看命令帮助
 - `/skills`：列出当前加载的技能名称与描述（不调用模型）
 - `/tools`：列出当前注册的工具名称与描述（不调用模型）
-- `/cron` / `/cron clear`：查看或清空当前通道身份与 peer 的定时任务（不调用模型；用户发送任意消息或命令时会自动抢占正在执行的定时任务，不会返回 `busy`）
+- `/cron` / `/cron clear`：查看或清空当前通道身份与 peer 的定时任务（不调用模型；用户发送任意消息或命令时会自动抢占正在执行的定时任务，不会返回 `busy`）。若启动时无法加载 `cron/jobs.json`，查询和清空会报错并保留原文件。修复文件后需重启。
 - `/stop`：立即终止当前对话轮次（取消在途模型请求/工具任务，丢弃本轮暂存与回调，不退出进程）
 - `/compact`：立即调用模型将当前通道（或当前 peer）的对话历史压缩为摘要并落盘
 - `/clear`：清空当前通道会话历史（内存与 JSONL）

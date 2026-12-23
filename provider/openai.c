@@ -21,6 +21,7 @@ struct openai_provider {
     char *api_key;
     char *model;
     int timeout_sec;
+    int available;
     struct provider_call *calls;
 };
 
@@ -43,6 +44,7 @@ struct provider_call {
     char *req_headers;
     char *chat_url;
     char *api_key;
+    char model[sizeof(((struct claw_config *)0)->model)];
     int retries;
     int cancelled;
     provider_delta_fn on_delta;
@@ -415,6 +417,9 @@ static void on_http_done(void *userdata, const struct http_response *resp);
 
 static int start_call_http(struct provider_call *pc) {
     struct openai_provider *p = pc->p;
+    /* A retry must still match the live model and credentials. */
+    if (!p->available || strcmp(pc->chat_url, p->chat_url) ||
+        strcmp(pc->api_key, p->api_key) || strcmp(pc->model, p->model)) return -1;
     struct http_request hreq;
     memset(&hreq, 0, sizeof(hreq));
     hreq.method = "POST";
@@ -546,6 +551,7 @@ static int openai_send_request(struct openai_provider *p, const cJSON *messages,
              on_delta ? "Accept: text/event-stream\r\n" : "",
              key_copy);
     pc->p = p;
+    snprintf(pc->model, sizeof(pc->model), "%s", p->model);
     pc->req_body = body;
     pc->req_body_len = strlen(body);
     pc->req_headers = headers;
@@ -645,6 +651,7 @@ struct provider *provider_create_openai(struct mg_mgr *mgr, const struct claw_co
     p->chat_url = openai_chat_url(cfg->api_base);
     p->api_key = strdup(cfg->api_key);
     p->model = strdup(cfg->model);
+    p->available = config_has_enabled_model(cfg);
     p->timeout_sec = cfg->request_timeout_sec > 0 ? cfg->request_timeout_sec : 60;
     if (!p->chat_url || !p->api_key || !p->model) {
         openai_destroy_op(&p->base);
@@ -671,6 +678,7 @@ int provider_openai_update(struct provider *base, const struct claw_config *cfg)
     p->chat_url = chat_url;
     p->api_key = api_key;
     p->model = model;
+    p->available = config_has_enabled_model(cfg);
     p->timeout_sec = cfg->request_timeout_sec > 0 ? cfg->request_timeout_sec : 60;
     return 0;
 }

@@ -504,6 +504,12 @@ static void test_model_list_sync_consistency(void) {
     TEST_ASSERT(strcmp(cfg.model, "deepseek-chat") == 0);
     TEST_ASSERT(strcmp(cfg.api_base, "https://api.deepseek.com/v1") == 0);
     TEST_ASSERT(strcmp(cfg.api_key, "sk-valid-key-123456") == 0);
+    TEST_ASSERT(config_active_model_index(&cfg) == 1);
+    cfg.models[1].enabled = 0;
+    TEST_ASSERT(config_active_model_index(&cfg) == cfg.model_count);
+    TEST_ASSERT(config_model_target_index(&cfg) == 0);
+    cfg.models[0].enabled = 0;
+    TEST_ASSERT(!config_has_enabled_model(&cfg));
 }
 
 int main(void) {

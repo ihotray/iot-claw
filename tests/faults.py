@@ -62,6 +62,131 @@ class FaultTests(unittest.TestCase):
                                          peer="" if channel == "tui" else "sample", next_run=due)]))
         return path
 
+    def test_disabled_model_requests_and_cron(self):
+        path = self.jobs("tui")
+        history = self.ws / "sessions" / "test.jsonl"
+        history.parent.mkdir()
+        history.write_text("".join(json.dumps(dict(role=role, content="old")) + "\n"
+                                   for _ in range(3) for role in ("user", "assistant")))
+        model = dict(model="off", api_base=self.server.api_base, api_key="local", enabled=False)
+        for key in ("", "override"):
+            cw = self.start("IOT_CLAW_API_KEY", fault_value=key, model_list=[model],
+                            max_history_messages=6)
+            cw.send("hello")
+            self.assertIn("no usable model enabled", cw.read_prompt())
+            cw.send("/compact")
+            self.assertIn("failed to compact", cw.read_prompt())
+            time.sleep(1.2)
+            self.assertEqual(cw.terminate()[0], 0)
+            self.assertEqual(self.server.request_count(), 0)
+            self.assertEqual(json.loads(path.read_text())[0]["id"], "job_1")
+
+    def test_model_disable_reload_and_reenable(self):
+        self.start(gateway=True)
+        self.assertEqual(self.request("model_config", enabled=False)[0], 200)
+        for step in ("disable", "reload"):
+            if step == "reload":
+                self.assertEqual(self.request("reload")[0], 200)
+            status, body = self.request("model_list")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["active_model"], "")
+            self.assertFalse(body["models"][0]["active"])
+            self.assertEqual(self.request("model_ping")[0], 503)
+        self.assertEqual(self.server.request_count(), 0)
+        self.assertEqual(self.request("model_config", enabled=True)[0], 200)
+        self.server.script([it.text_response("ok")])
+        self.assertEqual(self.request("model_ping")[0], 200)
+        self.assertEqual(self.server.request_count(), 1)
+
+    def test_ping_disabled_override(self):
+        self.start(gateway=True, model_list=[
+            dict(model=name, api_base=self.server.api_base, api_key="key", enabled=enabled)
+            for name, enabled in (("off", False), ("live", True))])
+        self.assertEqual(self.request("model_status")[1]["model"], "off")
+        self.assertEqual(self.request("model_list")[1]["active_model"], "live")
+        self.assertEqual(self.request("model_ping", model="off")[0], 503)
+        self.assertEqual(self.server.request_count(), 0)
+
+    def test_config_output_too_large(self):
+        cw = self.start(gateway=True, wechat=dict(enabled=True, account_id="review",
+                        token="local", base_url="http://127.0.0.1:1"))
+        path = Path(cw._cfg_path)
+        doc = json.loads(path.read_text())
+        doc["metadata"] = "x" * (1024 * 1024 - len(json.dumps(doc)) - 100)
+        path.write_text(json.dumps(doc))
+        before = path.read_bytes()
+        self.assertEqual(self.request("reload")[0], 200)
+        for action, payload in [("model_config", dict(model="changed")), ("weixin_unbind", {})]:
+            status, body = self.request(action, **payload)
+            self.assertEqual(status, 500)
+            self.assertIn("too large", body["error"])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertTrue(self.request("weixin_status")[1]["bound"])
+            self.assertEqual(self.request("model_status")[1]["model"], "mock-model")
+            self.assertEqual(self.request("reload")[0], 200)
+
+    def test_config_exact_size_limit(self):
+        cw = self.start(gateway=True)
+        path = Path(cw._cfg_path)
+        doc = json.loads(path.read_text())
+        doc["padding"] = ""
+        path.write_text(json.dumps(doc))
+        self.assertEqual(self.request("model_config", model="same")[0], 200)
+        doc = json.loads(path.read_text())
+        doc["padding"] = "x" * (1024 * 1024 - path.stat().st_size)
+        path.write_text(json.dumps(doc, separators=(",", ":")))
+        self.assertEqual(self.request("model_config", model="same")[0], 200)
+        self.assertEqual(path.stat().st_size, 1024 * 1024)
+        self.assertEqual(self.request("reload")[0], 200)
+        self.assertEqual(self.request("model_config", model="longer")[0], 500)
+        self.assertEqual(self.request("model_status")[1]["model"], "same")
+
+    def test_config_path_too_long(self):
+        directory = self.ws / ("a" * 180) / ("b" * 180)
+        directory.mkdir(parents=True)
+        prefix = directory / ("c" * (510 - len(os.fsencode(directory))))
+        path = Path(str(prefix) + ".json")
+        path.write_text("{}")
+        result = subprocess.run([it.CLAW_BIN, "-c", str(path), "tui"], input="",
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("config path is too long", result.stderr)
+        self.assertFalse(prefix.exists())
+
+    def test_unbind_disabled_account(self):
+        path = self.jobs(it.network_scope("wechat", "account", "review"), 2000000000)
+        jobs = json.loads(path.read_text())
+        jobs.append(dict(jobs[0], id="job_2", name="job_2", every_sec=0,
+                         channel=it.network_scope("wechat", "account", "other")))
+        path.write_text(json.dumps(jobs))
+        cursor = self.ws / "sessions" / ("wechat_sync_buf_" + hashlib.sha256(b"review").hexdigest() + ".txt")
+        cursor.parent.mkdir()
+        cursor.write_text("old")
+        cw = self.start(gateway=True, wechat=dict(enabled=False, account_id="review", token="local"))
+        self.assertEqual(self.request("weixin_unbind")[0], 200)
+        self.assertEqual(json.loads(path.read_text()), jobs[1:])
+        self.assertFalse(cursor.exists())
+        saved = json.loads(Path(cw._cfg_path).read_text())["wechat"]
+        self.assertEqual(saved["token"], "")
+        self.assertNotIn("pending_cleanup", saved)
+        self.assertEqual(self.request("weixin_unbind")[0], 200)
+
+    def test_unbind_disabled_legacy_token(self):
+        path = self.jobs(it.network_scope("wechat", "token", "legacy"), 2000000000)
+        self.start(gateway=True, wechat=dict(enabled=False, token="legacy"))
+        self.assertEqual(self.request("weixin_unbind")[0], 200)
+        self.assertEqual(json.loads(path.read_text()), [])
+
+    def test_corrupt_cron_commands(self):
+        path = self.jobs("tui")
+        broken = path.read_bytes()[:-1]
+        path.write_bytes(broken)
+        cw = self.start()
+        for command in ("/cron", "/cron clear"):
+            cw.send(command)
+            self.assertIn("check cron/jobs.json", cw.read_prompt())
+            self.assertEqual(path.read_bytes(), broken)
+
     def test_cron_retry(self):
         path = self.jobs("tui")
         self.server.script([it.text_response("delivered")])
