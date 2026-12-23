@@ -60,8 +60,20 @@ int secret_resolve_all(struct claw_config *cfg, char *err, size_t errlen) {
     }
     const char *wx_env = getenv("IOT_CLAW_WECHAT_TOKEN");
     /* A stored binding belongs to its stored token, not an injected replacement. */
-    if (cfg->wechat.enabled && wx_env && *wx_env && cfg->wechat.token[0] &&
-        strcmp(wx_env, cfg->wechat.token) != 0) cfg->wechat.account_id[0] = 0;
+    if (cfg->wechat.enabled && wx_env && *wx_env && strcmp(wx_env, cfg->wechat.token) != 0) {
+        cfg->wechat.account_id[0] = 0;
+        cfg->wechat.token_overridden = 1;
+    }
+    if (cfg->wechat.enabled && !config_valid_wechat_token(wx_env && *wx_env ? wx_env : cfg->wechat.token)) {
+        /* Keep the gateway available for re-binding without using a malformed credential. */
+        if (!cfg->gateway.enabled) {
+            set_err(err, errlen, "missing or invalid WeChat token");
+            return -1;
+        }
+        cfg->wechat.enabled = 0;
+        cfg->wechat.token[0] = 0;
+        cfg->wechat.account_id[0] = 0;
+    }
     if (cfg->wechat.enabled &&
         resolve_env_field("IOT_CLAW_WECHAT_TOKEN", cfg->wechat.token, sizeof(cfg->wechat.token), 1,
                           "missing WeChat token: set IOT_CLAW_WECHAT_TOKEN or config wechat.token",

@@ -1145,14 +1145,18 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(hdrs.get("authorization"), "Bearer wx-secret-token")
         self.assertEqual(hdrs.get("ilink-app-id"), "bot")
         self.assertTrue(hdrs.get("x-wechat-uin"))
-        acct_hash = hashlib.sha256(b"wx-acct-roundtrip").hexdigest()
+        # A runtime-only token must not inherit an unverified stored identity.
+        acct_hash = hashlib.sha256(b"wx-secret-token").hexdigest()
+        stale = hashlib.sha256(b"wx-acct-roundtrip").hexdigest()
+        self.assertFalse(os.path.exists(os.path.join(self.workspace, "sessions",
+                                                     f"wechat_sync_buf_{stale}.txt")))
         sync_file = os.path.join(self.workspace, "sessions",
                                  f"wechat_sync_buf_{acct_hash}.txt")
         self.assertTrue(os.path.exists(sync_file))
         with open(sync_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "cursor-v2")
         hist_file = os.path.join(self.workspace, "sessions",
-                                 peer_file(network_scope("wechat", "account", "wx-acct-roundtrip"), "wechat-test", "wx-user-1"))
+                                 peer_file(network_scope("wechat", "token", "wx-secret-token"), "wechat-test", "wx-user-1"))
         self.assertTrue(os.path.exists(hist_file))
         self.assertEqual(len(read_jsonl(hist_file)), 2)
 
@@ -3768,6 +3772,46 @@ class IntegrationTests(unittest.TestCase):
         output = log.read()
         self.assertNotIn(b"reason=probe-warn", output)
         self.assertIn(b"reason=probe-info", output)
+
+    def test_gateway_weixin_status_legacy_token(self):
+        import urllib.request
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cw = self.start_session(tui_mode=False, env={"IOT_CLAW_WECHAT_TOKEN": ""}, overrides={
+            "gateway": {"enabled": True, "listen": f"127.0.0.1:{port}"},
+            "wechat": {"enabled": True, "token": "legacy-token", "base_url": self.server.api_base},
+        })
+        cw.read_until(b"channels=1")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/hermit/command",
+                                    data=b'{"action":"weixin_status"}', timeout=3) as resp:
+            self.assertEqual(json.load(resp), {"bound": True, "account_id": ""})
+
+    def test_gateway_weixin_binding_identity(self):
+        import urllib.request
+
+        for stored, env, channels, bound in (
+            ("stored", "override", 1, False), ("", "override", 1, False),
+            ("stored", "stored", 1, True), ("   ", "", 0, False),
+            ("stored", "   ", 0, False),
+        ):
+            with self.subTest(stored=stored, env=env):
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    port = probe.getsockname()[1]
+                cw = self.start_session(tui_mode=False, env={"IOT_CLAW_WECHAT_TOKEN": env}, overrides={
+                    "gateway": {"enabled": True, "listen": f"127.0.0.1:{port}"},
+                    "wechat": {"enabled": True, "token": stored, "account_id": "old-id",
+                               "base_url": self.server.api_base},
+                })
+                try:
+                    cw.read_until(f"channels={channels}")
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/hermit/command",
+                                                data=b'{"action":"weixin_status"}', timeout=3) as resp:
+                        self.assertEqual(json.load(resp), {"bound": bound, "account_id": "old-id" if bound else ""})
+                finally:
+                    cw.close()
 
     def test_gateway_weixin_qrcode_status_and_unbind(self):
         import hashlib

@@ -926,7 +926,7 @@ static const struct channel_ops s_wechat_ops = {
 };
 
 struct channel *channel_create_wechat(struct mg_mgr *mgr, const struct claw_config *cfg) {
-    if (!mgr || !cfg || !cfg->wechat.base_url[0] || !cfg->wechat.token[0]) return NULL;
+    if (!mgr || !cfg || !cfg->wechat.base_url[0] || !config_valid_wechat_token(cfg->wechat.token)) return NULL;
     struct wechat_channel *w = (struct wechat_channel *)calloc(1, sizeof(*w));
     if (!w) return NULL;
     w->mgr = mgr;
@@ -1213,7 +1213,7 @@ int wechat_qr_login(const char *base_url, volatile sig_atomic_t *stop_flag,
             cJSON *bu = cJSON_GetObjectItemCaseSensitive(root, "baseurl");
             cJSON *bid = cJSON_GetObjectItemCaseSensitive(root, "ilink_bot_id");
             cJSON *uid = cJSON_GetObjectItemCaseSensitive(root, "ilink_user_id");
-            if (!cJSON_IsString(tok) || !valid_wechat_field(tok->valuestring, 512)) {
+            if (!cJSON_IsString(tok) || !config_valid_wechat_token(tok->valuestring)) {
                 fprintf(stderr, "iot-claw: wechat login: confirmed with missing/invalid bot_token\n");
                 cJSON_Delete(root);
                 break;
@@ -1376,7 +1376,7 @@ static void on_async_qr_poll_done(void *userdata, const struct http_response *re
         cJSON *bu = cJSON_GetObjectItemCaseSensitive(root, "baseurl");
         cJSON *bid = cJSON_GetObjectItemCaseSensitive(root, "ilink_bot_id");
         cJSON *uid = cJSON_GetObjectItemCaseSensitive(root, "ilink_user_id");
-        if (!cJSON_IsString(tok) || !valid_wechat_field(tok->valuestring, 512)) {
+        if (!cJSON_IsString(tok) || !config_valid_wechat_token(tok->valuestring)) {
             MG_ERROR(("wechat: async QR confirmed with invalid bot_token"));
             cJSON_Delete(root);
             wechat_qr_confirmed_fn cb = sess->on_confirmed;

@@ -925,14 +925,22 @@ static cJSON *load_or_create_config_json(const char *path, char *err, size_t err
     return root;
 }
 
+int config_valid_wechat_token(const char *token) {
+    if (!token || !*token || strlen(token) >= sizeof(((struct wechat_config *)0)->token)) return 0;
+    for (const unsigned char *p = (const unsigned char *)token; *p; p++) {
+        if (*p <= 0x20 || *p == 0x7f) return 0;
+    }
+    return 1;
+}
+
 int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
                                    const char *account_id, char *err, size_t errlen) {
     if (!path || !path[0]) {
         set_err(err, errlen, "config path is empty");
         return -1;
     }
-    if (!token || !token[0] || strlen(token) >= sizeof(((struct wechat_config *)0)->token)) {
-        set_err(err, errlen, "wechat token is empty or too long");
+    if (!config_valid_wechat_token(token)) {
+        set_err(err, errlen, "invalid wechat token");
         return -1;
     }
     if (account_id && strlen(account_id) >= sizeof(((struct wechat_config *)0)->account_id)) {
@@ -1006,8 +1014,8 @@ int config_save_wechat_binding(const char *path, int enabled, const char *token,
         set_err(err, errlen, "config path is empty");
         return -1;
     }
-    if (token && strlen(token) >= sizeof(((struct wechat_config *)0)->token)) {
-        set_err(err, errlen, "wechat token is too long");
+    if ((enabled || (token && *token)) && !config_valid_wechat_token(token)) {
+        set_err(err, errlen, "invalid wechat token");
         return -1;
     }
     if (account_id && strlen(account_id) >= sizeof(((struct wechat_config *)0)->account_id)) {
