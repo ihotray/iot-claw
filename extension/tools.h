@@ -45,6 +45,9 @@ char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char 
                                     const char *args_json, int *is_error,
                                     const _Atomic int *cancel);
 
+char *tools_execute_channel(const struct tool_registry *reg, const char *channel, const char *name,
+                            const char *args_json, int *is_error, const _Atomic int *cancel);
+
 int tools_valid_name(const char *name);
 char *tools_make_error_json(const char *fmt, ...);
 

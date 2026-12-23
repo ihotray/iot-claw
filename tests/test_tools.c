@@ -652,6 +652,34 @@ static void test_tools_update_security_refreshes_shell(void) {
     TEST_ASSERT(r != NULL && err == 1);
     free(r);
 
+    strcpy(sec.channels_role[0], "weixin=user");
+    strcpy(sec.channels_role[1], "mqtt=admin");
+    sec.channels_role_count = 2;
+    strcpy(sec.commands_allow[0], "pwd");
+    sec.commands_allow_count = 1;
+    strcpy(sec.commands_user_allow[0], "echo");
+    strcpy(sec.commands_user_allow[1], "printf");
+    sec.commands_user_allow_count = 2;
+    tools_update_security(reg, NULL, &sec);
+    const char *spoof = "{\"command\":\"pwd\",\"channel\":\"mqtt\",\"role\":\"admin\"}";
+    r = tools_execute_channel(reg, "wechat", "shell", spoof, &err, NULL);
+    TEST_ASSERT(r && err);
+    free(r);
+    r = tools_execute_channel(reg, "mqtt", "shell", spoof, &err, NULL);
+    TEST_ASSERT(r && !err);
+    free(r);
+    r = tools_execute_channel(reg, "wechat", "shell", "{\"command\":\"echo hi\"}", &err, NULL);
+    TEST_ASSERT(r && !err);
+    free(r);
+    r = tools_execute_channel(reg, "wechat", "shell", "{\"command\":\"printf hi\"}", &err, NULL);
+    TEST_ASSERT(r && err);
+    free(r);
+    sec.commands_user_allow_count = 0;
+    tools_update_security(reg, NULL, &sec);
+    r = tools_execute_channel(reg, "unknown", "shell", spoof, &err, NULL);
+    TEST_ASSERT(r && err);
+    free(r);
+
     /* Runtime disable must hide the tool and reject direct execution. */
     sh.enabled = 0;
     tools_update_security(reg, &sh, &sec);

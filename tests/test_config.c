@@ -152,6 +152,13 @@ static void test_validate(void) {
     cfg.security.commands_user_allow_count = 0;
     cfg.security.channels_role_count = 1;
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    strcpy(cfg.security.channels_role[0], "weixin=user");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+    strcpy(cfg.security.channels_role[1], "wechat=admin");
+    cfg.security.channels_role_count = 2;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    strcpy(cfg.security.channels_role[1], "mqtt=invalid");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
     cfg.security.channels_role_count = 0;
 
     config_defaults(&cfg);

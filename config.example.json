@@ -68,6 +68,8 @@
   },
   "security": {
     "commands_allow": [],
+    "commands_user_allow": [],
+    "channels_role": [],
     "commands_deny": [],
     "prompt_guard": []
   }

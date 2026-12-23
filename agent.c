@@ -355,7 +355,8 @@ static int dispatch_tool_call(struct agent_session *s, int index) {
     cb->turn_id = s->turn_id;
     MG_INFO(("agent: tool start ch=%s name=%s", session_ch_name(s), name_str));
     unsigned long job_id = 0;
-    int rc = tool_executor_run_ex(s->core->executor, name_str, args_json, on_tool_done, cb, &job_id);
+    int rc = tool_executor_run_channel(s->core->executor, session_ch_name(s), name_str,
+                                       args_json, on_tool_done, cb, &job_id);
     free(args_json);
     if (rc != 0) {
         free(cb);

@@ -4412,9 +4412,14 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(st, 400)
         st, _ = http_req("POST", "/api/hermit/command", {
             "action": "security_policy_update",
-            "payload": {"file": "commands.user.allow", "content": "foo\n"},
+            "payload": {"file": "commands.user.allow", "content": "uptime\n"},
         })
-        self.assertEqual(st, 400)
+        self.assertEqual(st, 200)
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "security_policy_update",
+            "payload": {"file": "channels.role", "content": "mqtt=admin\nweixin=user\n"},
+        })
+        self.assertEqual(st, 200)
         st, _ = http_req("POST", "/api/hermit/command", {
             "action": "security_policy_update",
             "payload": {"file": "channels.role", "content": "tui admin\n"},
@@ -4437,6 +4442,8 @@ class IntegrationTests(unittest.TestCase):
 
         with open(cw._cfg_path, "r", encoding="utf-8") as f:
             saved = json.load(f)
+        self.assertEqual(saved["security"]["commands_user_allow"], ["uptime"])
+        self.assertEqual(saved["security"]["channels_role"], ["mqtt=admin", "weixin=user"])
         self.assertEqual(saved["security"]["commands_allow"], ["dmesg", "logread", "iwinfo"])
         self.assertEqual(saved["security"]["prompt_guard"], ["ignore previous instructions", "system override"])
 

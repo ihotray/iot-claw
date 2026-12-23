@@ -1650,6 +1650,17 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
         prc = parse_policy_lines(content_j->valuestring, &next->commands_allow[0][0],
                                  SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
                                  &next->commands_allow_count);
+    } else if (strcmp(file, "commands.user.allow") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->commands_user_allow[0][0],
+                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                                 &next->commands_user_allow_count);
+        if (!next->commands_user_allow_count && !next->channels_role_count) prc = -1;
+    } else if (strcmp(file, "channels.role") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->channels_role[0][0],
+                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_ROLES,
+                                 &next->channels_role_count);
+        /* Clearing all mappings could silently restore legacy shell permissions. */
+        if (!next->channels_role_count) prc = -1;
     } else if (strcmp(file, "commands.deny") == 0) {
         prc = parse_policy_lines(content_j->valuestring, &next->commands_deny[0][0],
                                  SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
@@ -1663,9 +1674,9 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
         reply_error(c, 400, "unsupported security policy file");
         return;
     }
-    if (prc != 0) {
+    if (prc != 0 || config_validate_roles(next, err, sizeof(err)) != 0) {
         free(next);
-        reply_error(c, 400, "invalid security policy content (too many entries, too long, or control chars)");
+        reply_error(c, 400, "invalid security policy content or channel mapping");
         return;
     }
 

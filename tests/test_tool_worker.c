@@ -128,6 +128,25 @@ static void test_text_stats_and_shell(void) {
     cJSON_Delete(parsed);
     free_state(&st);
 
+    struct security_config *sec = &cfg.security;
+    strcpy(sec->channels_role[0], "mqtt=admin");
+    sec->channels_role_count = 1;
+    strcpy(sec->commands_allow[0], "printf");
+    sec->commands_allow_count = 1;
+    strcpy(sec->commands_user_allow[0], "echo status");
+    sec->commands_user_allow_count = 1;
+    tools_update_security(reg, NULL, sec);
+    struct cb_state admin, user;
+    init_state(&admin);
+    init_state(&user);
+    const char *args = "{\"command\":\"printf ok\",\"channel\":\"mqtt\"}";
+    TEST_ASSERT(tool_executor_run_channel(ex, "mqtt", "shell", args, on_done, &admin, NULL) == 0);
+    TEST_ASSERT(tool_executor_run_channel(ex, "wechat", "shell", args, on_done, &user, NULL) == 0);
+    TEST_ASSERT(run_until(&mgr, &admin, 1, 3000) && !admin.is_error);
+    TEST_ASSERT(run_until(&mgr, &user, 1, 3000) && user.is_error);
+    free_state(&admin);
+    free_state(&user);
+
     tool_executor_destroy(ex);
     tools_destroy(reg);
     mg_mgr_free(&mgr);

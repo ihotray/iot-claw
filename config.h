@@ -79,6 +79,9 @@ struct security_config {
     size_t channels_role_count;
 };
 
+int config_validate_roles(const struct security_config *sec, char *err, size_t errlen);
+int config_shell_is_admin(const struct security_config *sec, const char *channel);
+
 struct gateway_config {
     int enabled;
     char listen[128];
