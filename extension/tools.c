@@ -155,7 +155,7 @@ static cJSON *build_shell_parameters(void) {
     return params;
 }
 
-static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
+static char *execute_shell_for_channel(void *ctx, const char *channel, const char *args_json, int *is_error,
                                 const _Atomic int *cancel) {
     struct shell_tool_ctx *sctx = (struct shell_tool_ctx *)ctx;
     cJSON *args = NULL;
@@ -189,15 +189,25 @@ static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
     }
     pthread_mutex_lock(&sctx->mu);
     snap->cfg = sctx->cfg;
-    snap->commands_allow_count = sctx->sec.commands_allow_count;
+    /* Resolve the trusted transport and copy its current policy under the same lock. */
+    const struct security_config *sec = &sctx->sec;
+    int admin = config_shell_is_admin(sec, channel);
+    snap->commands_allow_count = admin ? sec->commands_allow_count : sec->commands_user_allow_count;
+    int allowed = config_tool_allowed(sec, channel, "shell");
     if (snap->commands_allow_count > SECURITY_MAX_RULES) snap->commands_allow_count = SECURITY_MAX_RULES;
-    memcpy(snap->commands_allow, sctx->sec.commands_allow,
+    memcpy(snap->commands_allow, admin ? sec->commands_allow : sec->commands_user_allow,
            snap->commands_allow_count * sizeof(snap->commands_allow[0]));
     snap->commands_deny_count = sctx->sec.commands_deny_count;
     if (snap->commands_deny_count > SECURITY_MAX_RULES) snap->commands_deny_count = SECURITY_MAX_RULES;
     memcpy(snap->commands_deny, sctx->sec.commands_deny,
            snap->commands_deny_count * sizeof(snap->commands_deny[0]));
     pthread_mutex_unlock(&sctx->mu);
+    if (!allowed) {
+        free(snap);
+        cJSON_Delete(args);
+        set_error_flag(is_error, 1);
+        return tools_make_error_json("shell denied for channel role");
+    }
     if (!snap->cfg.enabled) {
         free(snap);
         cJSON_Delete(args);
@@ -253,6 +263,11 @@ static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
     shell_result_free(&sr);
     set_error_flag(is_error, 0);
     return out ? out : tools_make_error_json("out of memory");
+}
+
+static char *execute_shell_tool(void *ctx, const char *args_json, int *is_error,
+                                const _Atomic int *cancel) {
+    return execute_shell_for_channel(ctx, NULL, args_json, is_error, cancel);
 }
 
 static int register_builtin_shell(struct tool_registry *reg, const struct claw_config *cfg) {
@@ -930,11 +945,17 @@ void tools_destroy(struct tool_registry *reg) {
 }
 
 cJSON *tools_openai_schema(const struct tool_registry *reg) {
+    return tools_openai_schema_for_channel(reg, NULL, NULL);
+}
+
+cJSON *tools_openai_schema_for_channel(const struct tool_registry *reg,
+                                  const struct security_config *sec, const char *channel) {
     if (!reg) return NULL;
     cJSON *arr = cJSON_CreateArray();
     if (!arr) return NULL;
     for (size_t i = 0; i < reg->count; i++) {
-        if (!entry_enabled(&reg->entries[i])) continue;
+        if (!entry_enabled(&reg->entries[i]) ||
+            (sec && !config_tool_allowed(sec, channel, reg->entries[i].name))) continue;
         cJSON *item = cJSON_CreateObject();
         if (!item) continue;
         cJSON_AddStringToObject(item, "type", "function");
@@ -967,11 +988,17 @@ size_t tools_count(const struct tool_registry *reg) {
 }
 
 char *tools_format_list(const struct tool_registry *reg) {
+    return tools_format_list_for_channel(reg, NULL, NULL);
+}
+
+char *tools_format_list_for_channel(const struct tool_registry *reg,
+                                  const struct security_config *sec, const char *channel) {
     size_t count = 0;
     size_t cap = 64;
     if (reg) {
         for (size_t i = 0; i < reg->count; i++) {
-            if (!entry_enabled(&reg->entries[i])) continue;
+            if (!entry_enabled(&reg->entries[i]) ||
+                (sec && !config_tool_allowed(sec, channel, reg->entries[i].name))) continue;
             count++;
             cap += strlen(reg->entries[i].name) + strlen(reg->entries[i].description) + 8;
         }
@@ -984,7 +1011,8 @@ char *tools_format_list(const struct tool_registry *reg) {
         return out;
     }
     for (size_t i = 0; i < reg->count; i++) {
-        if (!entry_enabled(&reg->entries[i])) continue;
+        if (!entry_enabled(&reg->entries[i]) ||
+            (sec && !config_tool_allowed(sec, channel, reg->entries[i].name))) continue;
         len += (size_t)snprintf(out + len, cap - len, "\n- %s: %s",
                                 reg->entries[i].name, reg->entries[i].description);
     }
@@ -1017,6 +1045,11 @@ static void sanitize_tool_utf8(char *text) {
 char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char *name,
                                     const char *args_json, int *is_error,
                                     const _Atomic int *cancel) {
+    return tools_execute_channel(reg, NULL, name, args_json, is_error, cancel);
+}
+
+char *tools_execute_channel(const struct tool_registry *reg, const char *channel, const char *name,
+                            const char *args_json, int *is_error, const _Atomic int *cancel) {
     set_error_flag(is_error, 0);
     if (!reg || !name) {
         set_error_flag(is_error, 1);
@@ -1031,7 +1064,23 @@ char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char 
         set_error_flag(is_error, 1);
         return tools_make_error_json("tool disabled: %s", name);
     }
-    char *result = e->execute(e->ctx, args_json, is_error, cancel);
+    /* Shell checks its role and command lists together under the policy lock. */
+    if (e->execute != execute_shell_tool) {
+        const struct tool_entry *shell = find_entry(reg, "shell");
+        if (shell && shell->execute == execute_shell_tool) {
+            struct shell_tool_ctx *ctx = shell->ctx;
+            pthread_mutex_lock(&ctx->mu);
+            int allowed = config_tool_allowed(&ctx->sec, channel, name);
+            pthread_mutex_unlock(&ctx->mu);
+            if (!allowed) {
+                set_error_flag(is_error, 1);
+                return tools_make_error_json("tool denied for channel role");
+            }
+        }
+    }
+    char *result = e->execute == execute_shell_tool
+        ? execute_shell_for_channel(e->ctx, channel, args_json, is_error, cancel)
+        : e->execute(e->ctx, args_json, is_error, cancel);
     sanitize_tool_utf8(result);
     return result;
 }

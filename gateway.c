@@ -141,7 +141,11 @@ static int parse_log_level(const char *s, int *out_level) {
         *out_level = MG_LL_ERROR;
         return 0;
     }
-    if (strcmp(s, "warn") == 0 || strcmp(s, "info") == 0) {
+    if (strcmp(s, "warn") == 0) {
+        *out_level = MG_LL_WARN;
+        return 0;
+    }
+    if (strcmp(s, "info") == 0) {
         *out_level = MG_LL_INFO;
         return 0;
     }
@@ -250,7 +254,7 @@ static void handle_log_level_switch(struct gateway *gw, struct mg_connection *c,
 static struct model_config *find_model_entry(struct claw_config *cfg, const char *name) {
     if (!cfg || cfg->model_count == 0) return NULL;
     if (!name || !name[0]) {
-        return &cfg->models[config_active_model_index(cfg)];
+        return &cfg->models[0];
     }
     for (size_t i = 0; i < cfg->model_count; i++) {
         if (strcmp(cfg->models[i].model_name, name) == 0 ||
@@ -330,8 +334,8 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
 
     struct model_config *target = NULL;
     if (!model_name || !model_name[0]) {
-        target = find_model_entry(cfg, NULL);
-        if (!target) target = &cfg->models[0];
+        /* Unnamed writes target slot zero, not the current failover model. */
+        target = &cfg->models[0];
     } else {
         target = find_model_entry(cfg, model_name);
         if (!target) {
@@ -1650,6 +1654,17 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
         prc = parse_policy_lines(content_j->valuestring, &next->commands_allow[0][0],
                                  SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
                                  &next->commands_allow_count);
+    } else if (strcmp(file, "commands.user.allow") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->commands_user_allow[0][0],
+                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                                 &next->commands_user_allow_count);
+        if (!next->commands_user_allow_count && !next->channels_role_count) prc = -1;
+    } else if (strcmp(file, "channels.role") == 0) {
+        prc = parse_policy_lines(content_j->valuestring, &next->channels_role[0][0],
+                                 SHELL_DENY_PATTERN_MAX, SECURITY_MAX_ROLES,
+                                 &next->channels_role_count);
+        /* Clearing all mappings could silently restore legacy shell permissions. */
+        if (!next->channels_role_count) prc = -1;
     } else if (strcmp(file, "commands.deny") == 0) {
         prc = parse_policy_lines(content_j->valuestring, &next->commands_deny[0][0],
                                  SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
@@ -1663,9 +1678,10 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
         reply_error(c, 400, "unsupported security policy file");
         return;
     }
-    if (prc != 0) {
+    next->roles_enabled = config_roles_enabled(next);
+    if (prc != 0 || config_validate_roles(next, err, sizeof(err)) != 0) {
         free(next);
-        reply_error(c, 400, "invalid security policy content (too many entries, too long, or control chars)");
+        reply_error(c, 400, "invalid security policy content or channel mapping");
         return;
     }
 

@@ -56,7 +56,9 @@ static void parse_args(int argc, char *argv[], struct claw_option *opts) {
             if (!argv[i][0] || (endp && *endp != '\0') || lvl < 0 || lvl > 4) {
                 usage(argv[0], opts);
             }
-            opts->debug_level = (int)lvl;
+            /* Keep the public -v 0..4 mapping stable when adding gateway levels. */
+            static const int levels[] = {MG_LL_NONE, MG_LL_ERROR, MG_LL_INFO, MG_LL_DEBUG, MG_LL_VERBOSE};
+            opts->debug_level = levels[lvl];
         } else {
             usage(argv[0], opts);
         }

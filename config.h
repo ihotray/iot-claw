@@ -67,6 +67,10 @@ struct model_config {
 #define SECURITY_MAX_ROLES 16
 
 struct security_config {
+    int roles_enabled;
+    int user_tools_configured;
+    char tools_user_allow[SECURITY_MAX_RULES][SHELL_DENY_PATTERN_MAX];
+    size_t tools_user_allow_count;
     char commands_allow[SECURITY_MAX_RULES][SHELL_DENY_PATTERN_MAX];
     size_t commands_allow_count;
     char commands_user_allow[SECURITY_MAX_RULES][SHELL_DENY_PATTERN_MAX];
@@ -78,6 +82,11 @@ struct security_config {
     char channels_role[SECURITY_MAX_ROLES][SHELL_DENY_PATTERN_MAX];
     size_t channels_role_count;
 };
+
+int config_validate_roles(const struct security_config *sec, char *err, size_t errlen);
+int config_roles_enabled(const struct security_config *sec);
+int config_tool_allowed(const struct security_config *sec, const char *channel, const char *name);
+int config_shell_is_admin(const struct security_config *sec, const char *channel);
 
 struct gateway_config {
     int enabled;

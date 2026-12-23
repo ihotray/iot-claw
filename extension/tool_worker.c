@@ -9,6 +9,7 @@
 
 struct job {
     unsigned long id;
+    char channel[SHELL_DENY_PATTERN_MAX];
     char *name;
     char *args_json;
     tool_done_fn done;
@@ -122,7 +123,7 @@ static void *worker_main(void *arg) {
             result = strdup("{\"error\":\"tool cancelled\"}");
             is_error = 1;
         } else {
-            result = tools_execute_blocking_cancel(ex->reg, job->name, job->args_json,
+            result = tools_execute_channel(ex->reg, job->channel, job->name, job->args_json,
                                                    &is_error, &job->cancel_requested);
         }
         if (!result) {
@@ -273,10 +274,18 @@ void tool_executor_destroy(struct tool_executor *ex) {
 
 int tool_executor_run_ex(struct tool_executor *ex, const char *name, const char *args_json,
                          tool_done_fn done, void *userdata, unsigned long *out_id) {
+    return tool_executor_run_channel(ex, NULL, name, args_json, done, userdata, out_id);
+}
+
+int tool_executor_run_channel(struct tool_executor *ex, const char *channel, const char *name,
+                              const char *args_json, tool_done_fn done, void *userdata,
+                              unsigned long *out_id) {
     if (out_id) *out_id = 0;
+    if (channel && strlen(channel) >= SHELL_DENY_PATTERN_MAX) return -1;
     if (!ex || !name || !tools_has(ex->reg, name)) return -1;
     struct job *job = (struct job *)calloc(1, sizeof(*job));
     if (!job) return -1;
+    if (channel) strcpy(job->channel, channel);
     job->name = strdup(name);
     job->args_json = strdup(args_json ? args_json : "");
     job->done = done;

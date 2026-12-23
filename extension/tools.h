@@ -36,14 +36,21 @@ int tools_update_paths(struct tool_registry *reg, const struct claw_config *cfg,
                        const char *config_path);
 void tools_destroy(struct tool_registry *reg);
 cJSON *tools_openai_schema(const struct tool_registry *reg);
+cJSON *tools_openai_schema_for_channel(const struct tool_registry *reg,
+                                  const struct security_config *sec, const char *channel);
 size_t tools_count(const struct tool_registry *reg);
 char *tools_format_list(const struct tool_registry *reg);
+char *tools_format_list_for_channel(const struct tool_registry *reg,
+                                  const struct security_config *sec, const char *channel);
 int tools_has(const struct tool_registry *reg, const char *name);
 char *tools_execute_blocking(const struct tool_registry *reg, const char *name,
                              const char *args_json, int *is_error);
 char *tools_execute_blocking_cancel(const struct tool_registry *reg, const char *name,
                                     const char *args_json, int *is_error,
                                     const _Atomic int *cancel);
+
+char *tools_execute_channel(const struct tool_registry *reg, const char *channel, const char *name,
+                            const char *args_json, int *is_error, const _Atomic int *cancel);
 
 int tools_valid_name(const char *name);
 char *tools_make_error_json(const char *fmt, ...);

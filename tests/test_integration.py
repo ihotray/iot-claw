@@ -285,7 +285,8 @@ def deep_merge(base, extra):
 
 
 class ClawSession:
-    def __init__(self, workspace, api_base, overrides=None, env=None, session="test", tui_mode=True):
+    def __init__(self, workspace, api_base, overrides=None, env=None, session="test", tui_mode=True,
+                 stderr=subprocess.STDOUT):
         self.workspace = workspace
         self.session = session
         self._tmpdir = tempfile.mkdtemp(prefix="iot-claw-cfg-")
@@ -321,7 +322,7 @@ class ClawSession:
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=stderr,
             env=child_env,
             bufsize=0,
         )
@@ -3408,6 +3409,36 @@ class IntegrationTests(unittest.TestCase):
             self.assertIn(flag, res.stdout + res.stderr)
         self.assertNotIn("-s ", res.stdout + res.stderr)
 
+    def test_gateway_unnamed_model_config_targets_first_slot(self):
+        import urllib.request
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cw = self.start_session(tui_mode=False, env={"IOT_CLAW_API_KEY": ""}, overrides={
+            "gateway": {"enabled": True, "listen": f"127.0.0.1:{port}"},
+            "model_list": [
+                {"model_name": "first", "model": "old", "enabled": False,
+                 "api_base": self.server.api_base, "api_key": "test-first"},
+                {"model_name": "second", "model": "live", "enabled": True,
+                 "api_base": self.server.api_base, "api_key": "test-second"},
+            ],
+        })
+        cw.read_until(b"channels=0")
+        url = f"http://127.0.0.1:{port}/api/hermit/command"
+        with urllib.request.urlopen(url, data=b'{"action":"model_config","payload":{"model":"new"}}',
+                                    timeout=3) as resp:
+            self.assertEqual(json.load(resp), {"status": "updated"})
+        with urllib.request.urlopen(url, data=b'{"action":"model_list"}', timeout=3) as resp:
+            result = json.load(resp)
+        with urllib.request.urlopen(url, data=b'{"action":"model_status"}', timeout=3) as resp:
+            status = json.load(resp)
+        self.assertEqual((status["model_name"], status["model"]), ("first", "new"))
+        self.assertEqual(result["active_model"], "second")
+        self.assertEqual([m["model"] for m in result["models"]], ["new", "live"])
+        with open(cw._cfg_path, encoding="utf-8") as f:
+            self.assertEqual([m["model"] for m in json.load(f)["model_list"]], ["new", "live"])
+
     def test_gateway_health_ready_reload_and_commands(self):
         import urllib.error
         import urllib.request
@@ -3422,10 +3453,14 @@ class IntegrationTests(unittest.TestCase):
             {"status": 401, "body": {"error": {"message": "bad key"}}},
         ])
 
+        # Debug output can fill an unread pipe before the keep-alive shutdown check.
+        log = tempfile.TemporaryFile()
+        self.addCleanup(log.close)
         cw = ClawSession(
             self.workspace,
             self.server.api_base,
             session="gwtest",
+            stderr=log,
             tui_mode=False,
             overrides={
                 "gateway": {
@@ -3471,6 +3506,15 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(resp["status"], "not ready")
         self.assertTrue(resp["checks"]["model"])
         self.assertEqual(resp["checks"]["channels"], {})
+
+        # Warning verbosity must suppress informational messages, unlike info.
+        for level in ("warn", "info"):
+            status, resp = http_req("POST", "/api/hermit/command", {
+                "action": "log_level_switch",
+                "payload": {"level": level, "reason": "probe-" + level},
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(resp, {"status": "switched", "to": level})
 
         # log_level_switch valid & invalid
         status, resp = http_req("POST", "/api/hermit/command", {
@@ -3675,6 +3719,34 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(resp, {"status": "reloaded"})
 
+        with open(cw._cfg_path, encoding="utf-8") as f:
+            initial = json.load(f)
+        initial["security"] = {"tools_user_allow": ["read_file", "shell"]}
+        with open(cw._cfg_path, "w", encoding="utf-8") as f:
+            json.dump(initial, f)
+        status, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer gw-secret-token"})
+        self.assertEqual(status, 200)
+        for mapping, expected in (("mqttt=admin", 400), ("mqtt=admin", 200), ("", 400)):
+            code, _ = http_req("POST", "/api/hermit/command", {
+                "action": "security_policy_update",
+                "payload": {"file": "channels.role", "content": mapping},
+            })
+            self.assertEqual(code, expected)
+        with open(cw._cfg_path, encoding="utf-8") as f:
+            current = json.load(f)
+        self.assertTrue(current["security"]["roles_enabled"])
+        self.assertEqual(current["security"]["tools_user_allow"], ["read_file", "shell"])
+        for policy in (dict(current["security"], channels_role=[], commands_user_allow=[]),
+                       {"channels_role": ["mqtt=admin"]}, {}):
+            with open(cw._cfg_path, "w", encoding="utf-8") as f:
+                json.dump(dict(current, security=policy), f)
+            status, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer gw-secret-token"})
+            self.assertNotEqual(status, 200)
+        with open(cw._cfg_path, "w", encoding="utf-8") as f:
+            json.dump(current, f)
+        status, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer gw-secret-token"})
+        self.assertEqual(status, 200)
+
         # Verify model still has api_key after /reload
         status, resp = http_req("POST", "/api/hermit/command", {
             "action": "model_status",
@@ -3692,6 +3764,10 @@ class IntegrationTests(unittest.TestCase):
         cw.proc.terminate()
         code, _ = cw.wait_and_read(timeout=5)
         self.assertEqual(code, 0)
+        log.seek(0)
+        output = log.read()
+        self.assertNotIn(b"reason=probe-warn", output)
+        self.assertIn(b"reason=probe-info", output)
 
     def test_gateway_weixin_qrcode_status_and_unbind(self):
         import hashlib
@@ -4412,9 +4488,14 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(st, 400)
         st, _ = http_req("POST", "/api/hermit/command", {
             "action": "security_policy_update",
-            "payload": {"file": "commands.user.allow", "content": "foo\n"},
+            "payload": {"file": "commands.user.allow", "content": "uptime\n"},
         })
-        self.assertEqual(st, 400)
+        self.assertEqual(st, 200)
+        st, _ = http_req("POST", "/api/hermit/command", {
+            "action": "security_policy_update",
+            "payload": {"file": "channels.role", "content": "mqtt=admin\nweixin=user\n"},
+        })
+        self.assertEqual(st, 200)
         st, _ = http_req("POST", "/api/hermit/command", {
             "action": "security_policy_update",
             "payload": {"file": "channels.role", "content": "tui admin\n"},
@@ -4437,6 +4518,8 @@ class IntegrationTests(unittest.TestCase):
 
         with open(cw._cfg_path, "r", encoding="utf-8") as f:
             saved = json.load(f)
+        self.assertEqual(saved["security"]["commands_user_allow"], ["uptime"])
+        self.assertEqual(saved["security"]["channels_role"], ["mqtt=admin", "weixin=user"])
         self.assertEqual(saved["security"]["commands_allow"], ["dmesg", "logread", "iwinfo"])
         self.assertEqual(saved["security"]["prompt_guard"], ["ignore previous instructions", "system override"])
 

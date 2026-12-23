@@ -105,7 +105,7 @@ static void reasm_sweep_expired(struct mqtt_channel *m, uint64_t now) {
         struct mqtt_reasm_slot *s = &m->reasm[i];
         if (s->in_use && now > s->created_ms &&
             now - s->created_ms > MQTT_HERMIT_REASM_TIMEOUT_MS) {
-            MG_INFO(("mqtt: dropping expired chunk session %s", s->session_id));
+            MG_WARN(("mqtt: dropping expired chunk session %s", s->session_id));
             reasm_slot_free(s);
         }
     }
@@ -193,7 +193,7 @@ static void mqtt_ev_poll_cb(struct mg_connection *c, struct mqtt_channel *m) {
         if (m->connect_started && now > m->connect_started &&
             now - m->connect_started > timeout_ms) {
             snprintf(m->last_error, sizeof(m->last_error), "%s", "mqtt connect/CONNACK timeout");
-            MG_INFO(("mqtt connect/CONNACK timeout"));
+            MG_WARN(("mqtt connect/CONNACK timeout"));
             c->is_closing = 1;
         }
         return;
@@ -201,7 +201,7 @@ static void mqtt_ev_poll_cb(struct mg_connection *c, struct mqtt_channel *m) {
     if (m->active_keepalive <= 0) return;
     uint64_t limit_ms = (uint64_t)(m->active_keepalive + 3) * 1000ULL;
     if (m->pong_active && now > m->pong_active && now - m->pong_active > limit_ms) {
-        MG_INFO(("mqtt client connection timeout"));
+        MG_WARN(("mqtt client connection timeout"));
         c->is_closing = 1;
     }
 }

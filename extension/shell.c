@@ -111,10 +111,11 @@ static int shell_cmd_allowed(const char *command, const char *const *allow_patte
     size_t tlen = (size_t)(e - s);
     if (tlen == 0) return 0;
 
-    /* 1) Exact match against allowlist (covers bare commands and explicit full paths). */
+    /* Match complete words so a rule like "uci get" never grants all of "uci". */
     for (size_t i = 0; i < count; i++) {
         const char *pat = allow_patterns[i];
-        if (pat && strlen(pat) == tlen && memcmp(s, pat, tlen) == 0) {
+        size_t n = pat ? strlen(pat) : 0;
+        if (n >= tlen && !strncmp(s, pat, n) && (!s[n] || isspace((unsigned char)s[n]))) {
             return 1;
         }
     }

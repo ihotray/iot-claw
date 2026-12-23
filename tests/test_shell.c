@@ -211,6 +211,15 @@ static void test_allow_patterns(void) {
     TEST_ASSERT(res.error != NULL && strstr(res.error, "allowlist") != NULL);
     shell_result_free(&res);
 
+    allow[1] = "echo status";
+    TEST_ASSERT(shell_exec("echo status ok", &opts, &res) == 0);
+    shell_result_free(&res);
+    TEST_ASSERT(shell_exec("echo statusX", &opts, &res) == -1);
+    shell_result_free(&res);
+    TEST_ASSERT(shell_exec("echo unrelated", &opts, &res) == -1);
+    shell_result_free(&res);
+    allow[1] = "echo";
+
     /* Reject arbitrary path basename spoofing and traversal under system dirs. */
     TEST_ASSERT(shell_exec("/tmp/echo hi", &opts, &res) == -1);
     TEST_ASSERT(res.error != NULL && strstr(res.error, "allowlist") != NULL);

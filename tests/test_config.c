@@ -68,6 +68,24 @@ static void test_missing_file_and_errors(void) {
     char path[600];
     snprintf(path, sizeof(path), "%s/bad.json", dir);
 
+    test_write_file(path, "{\"security\":{\"commands_allow\":[null,\"\",\"echo\",42],"
+                          "\"prompt_guard\":[\" \",\"guard\"]}}");
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(!config_roles_enabled(&cfg.security));
+    TEST_ASSERT(cfg.security.commands_allow_count == 1 && cfg.security.prompt_guard_count == 1);
+    TEST_ASSERT(config_save_security(path, &cfg.security, err, sizeof(err)) == 0);
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(!config_roles_enabled(&cfg.security));
+
+    test_write_file(path, "{\"security\":{\"channels_role\":[],\"commands_user_allow\":[]}}");
+    config_defaults(&cfg);
+    TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == 0);
+    TEST_ASSERT(config_roles_enabled(&cfg.security));
+    TEST_ASSERT(!config_shell_is_admin(&cfg.security, "wechat"));
+    TEST_ASSERT(!config_tool_allowed(&cfg.security, "mqtt", "shell"));
+
     test_write_file(path, "{ not valid json");
     config_defaults(&cfg);
     TEST_ASSERT(config_load_file(&cfg, path, err, sizeof(err)) == -1);
@@ -151,6 +169,16 @@ static void test_validate(void) {
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
     cfg.security.commands_user_allow_count = 0;
     cfg.security.channels_role_count = 1;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    strcpy(cfg.security.channels_role[0], "weixin=user");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == 0);
+    strcpy(cfg.security.channels_role[1], "wechat=admin");
+    cfg.security.channels_role_count = 2;
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    strcpy(cfg.security.channels_role[1], "mqttt=admin");
+    TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
+    TEST_ASSERT(strstr(err, "channels_role[1]") != NULL);
+    strcpy(cfg.security.channels_role[1], "mqtt=invalid");
     TEST_ASSERT(config_validate(&cfg, err, sizeof(err)) == -1);
     cfg.security.channels_role_count = 0;
 
