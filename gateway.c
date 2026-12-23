@@ -786,7 +786,8 @@ static void handle_weixin_status(struct gateway *gw, struct mg_connection *c) {
         return;
     }
     /* Older login clients saved the token without an account ID. */
-    int bound = cfg->wechat.enabled && cfg->wechat.token[0] != '\0';
+    int bound = cfg->wechat.enabled && !cfg->wechat.token_overridden &&
+                config_valid_wechat_token(cfg->wechat.token);
     cJSON *res = cJSON_CreateObject();
     if (!res) {
         reply_error(c, 500, "out of memory");

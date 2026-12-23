@@ -266,7 +266,7 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 
 配置热重载会预先构建提示词并准备文件工具保护路径。若准备失败，服务保留原模型和配置。对话开始时提示词刷新失败会中止该轮请求。历史压缩先同步临时文件，再原子替换并同步父目录。目录同步失败时保留已替换的历史，在后续追加或关闭会话时重试同步。
 
-`weixin_status` reports `bound: true` when the WeChat channel is enabled and a token is configured. This does not indicate whether the channel is online. For legacy configurations without an account ID, it returns `{"bound":true,"account_id":""}`. The response never includes the token. New QR login confirmations still require a valid account ID.
+`weixin_status` reports `bound: true` when the enabled WeChat channel uses a valid, locally stored token. A different environment token may run the channel but does not inherit the stored identity or count as a local binding. Tokens containing whitespace or control characters are rejected. This does not indicate whether the channel is online. For legacy configurations without an account ID, it returns `{"bound":true,"account_id":""}`. The response never includes the token. New QR login confirmations still require a valid account ID.
 
 微信解绑先把停用状态和 `wechat.pending_cleanup` 一起写入配置，并以工作区规范化绝对路径及目录身份（设备号与 inode）绑定来源工作区。写入失败会保留原通道和任务。若后续清理失败，微信保持停用，可在原工作区重试 `weixin_unbind` 或重启 daemon 继续清理；在其他工作区启动同一配置不会误删该工作区任务。清理完成后自动移除该字段。重新扫码绑定或 `mqtt_connect` 切换连接失败时保留原已运行通道。
 

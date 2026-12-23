@@ -418,6 +418,7 @@ static int gw_on_wechat_confirmed(void *ud, const struct wechat_login_result *re
     if (!next_cfg) return -1;
     *next_cfg = p->cfg;
     next_cfg->wechat.enabled = 1;
+    next_cfg->wechat.token_overridden = 0;
     snprintf(next_cfg->wechat.token, sizeof(next_cfg->wechat.token), "%s", res->token);
     if (res->base_url[0]) {
         snprintf(next_cfg->wechat.base_url, sizeof(next_cfg->wechat.base_url), "%s", res->base_url);
@@ -613,6 +614,7 @@ static int gw_on_wechat_unbind(void *ud, char *err, size_t errlen) {
     if (!config_save_committed(rc, &p->config_sync_pending)) return -1;
     claw_detach_channel(p, "wechat");
     wx->enabled = 0;
+    wx->token_overridden = 0;
     wx->token[0] = '\0';
     wx->account_id[0] = '\0';
     memcpy(wx->pending_cleanup, pending, sizeof(pending));

@@ -38,6 +38,7 @@ struct wechat_config {
     char base_url[256];
     char token[512];
     char account_id[128];
+    int token_overridden; /* Runtime only: no matching persisted binding. */
     char pending_cleanup[193]; /* workspace, channel and cursor SHA-256 hex */
     int poll_timeout_sec;
     char session[128];
@@ -115,6 +116,7 @@ int config_load_file(struct claw_config *cfg, const char *path, char *err, size_
  * durable success, or CONFIG_SYNC_PENDING after a visible rename. */
 enum { CONFIG_SYNC_PENDING = 1 };
 int config_save_committed(int result, int *sync_pending);
+int config_valid_wechat_token(const char *token);
 int config_save_wechat_credentials(const char *path, const char *token, const char *base_url,
                                    const char *account_id, char *err, size_t errlen);
 int config_finish_wechat_cleanup(const char *path, const char *pending, char *err, size_t errlen);
