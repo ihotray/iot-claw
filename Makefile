@@ -5,7 +5,7 @@ endif
 PKG_CONFIG ?= pkg-config
 PROG ?= iot-claw
 DEBUG ?= 0
-LTO ?= 0
+LTO ?= 1
 TLS ?= wolfssl
 ENABLE_LUA ?= 0
 
@@ -68,7 +68,7 @@ else
 $(error Unsupported ENABLE_LUA=$(ENABLE_LUA) (expected: 0 or 1))
 endif
 
-SIZE_CFLAGS := -Os -ffunction-sections -fdata-sections -fvisibility=hidden
+SIZE_CFLAGS := -Os -ffunction-sections -fdata-sections -fvisibility=hidden -fno-asynchronous-unwind-tables -fno-unwind-tables
 SIZE_LDFLAGS := -Wl,--gc-sections
 ifeq ($(DEBUG),1)
 OPT_CFLAGS ?= -O2 -g
@@ -76,10 +76,10 @@ STRIP_LDFLAGS :=
 else
 OPT_CFLAGS ?= $(SIZE_CFLAGS)
 STRIP_LDFLAGS := -s
-endif
 ifeq ($(LTO),1)
 OPT_CFLAGS += -flto
 SIZE_LDFLAGS += -flto
+endif
 endif
 
 CFLAGS ?= $(OPT_CFLAGS) -Wall -Wextra -Werror
