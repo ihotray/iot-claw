@@ -3431,6 +3431,9 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(json.load(resp), {"status": "updated"})
         with urllib.request.urlopen(url, data=b'{"action":"model_list"}', timeout=3) as resp:
             result = json.load(resp)
+        with urllib.request.urlopen(url, data=b'{"action":"model_status"}', timeout=3) as resp:
+            status = json.load(resp)
+        self.assertEqual((status["model_name"], status["model"]), ("first", "new"))
         self.assertEqual(result["active_model"], "second")
         self.assertEqual([m["model"] for m in result["models"]], ["new", "live"])
         with open(cw._cfg_path, encoding="utf-8") as f:
@@ -3715,6 +3718,34 @@ class IntegrationTests(unittest.TestCase):
         status, resp = http_req("POST", "/reload", headers={"Authorization": "Bearer gw-secret-token"})
         self.assertEqual(status, 200)
         self.assertEqual(resp, {"status": "reloaded"})
+
+        with open(cw._cfg_path, encoding="utf-8") as f:
+            initial = json.load(f)
+        initial["security"] = {"tools_user_allow": ["read_file", "shell"]}
+        with open(cw._cfg_path, "w", encoding="utf-8") as f:
+            json.dump(initial, f)
+        status, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer gw-secret-token"})
+        self.assertEqual(status, 200)
+        for mapping, expected in (("mqttt=admin", 400), ("mqtt=admin", 200), ("", 400)):
+            code, _ = http_req("POST", "/api/hermit/command", {
+                "action": "security_policy_update",
+                "payload": {"file": "channels.role", "content": mapping},
+            })
+            self.assertEqual(code, expected)
+        with open(cw._cfg_path, encoding="utf-8") as f:
+            current = json.load(f)
+        self.assertTrue(current["security"]["roles_enabled"])
+        self.assertEqual(current["security"]["tools_user_allow"], ["read_file", "shell"])
+        for policy in (dict(current["security"], channels_role=[], commands_user_allow=[]),
+                       {"channels_role": ["mqtt=admin"]}, {}):
+            with open(cw._cfg_path, "w", encoding="utf-8") as f:
+                json.dump(dict(current, security=policy), f)
+            status, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer gw-secret-token"})
+            self.assertNotEqual(status, 200)
+        with open(cw._cfg_path, "w", encoding="utf-8") as f:
+            json.dump(current, f)
+        status, _ = http_req("POST", "/reload", headers={"Authorization": "Bearer gw-secret-token"})
+        self.assertEqual(status, 200)
 
         # Verify model still has api_key after /reload
         status, resp = http_req("POST", "/api/hermit/command", {

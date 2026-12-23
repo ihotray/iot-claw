@@ -651,7 +651,8 @@ static int start_request(struct agent_session *s) {
     cb->turn_id = s->turn_id;
     s->pending_llm_ctx = cb;
     s->streamed_output = 0;
-    cJSON *tools_schema = tools_openai_schema(s->core->tools);
+    cJSON *tools_schema = tools_openai_schema_for_channel(s->core->tools,
+                                           &s->core->cfg->security, session_ch_name(s));
     const cJSON *tools_arg = (tools_schema && cJSON_GetArraySize(tools_schema) > 0) ? tools_schema : NULL;
     int rc;
     if (channel_supports_stream(s->ch)) {
@@ -862,9 +863,14 @@ static void handle_command(struct agent_session *s, struct channel *ch, char *ms
         free(text);
         channel_prompt(ch);
     } else if (strcmp(msg, "/tools") == 0) {
-        char *text = tools_format_list(s->core->tools);
+        char *text = tools_format_list_for_channel(s->core->tools,
+                                           &s->core->cfg->security, session_ch_name(s));
         channel_send(ch, text ? text : "failed to list tools", text ? 0 : 1);
         free(text);
+        channel_prompt(ch);
+    } else if ((!strcmp(msg, "/cron") || !strcmp(msg, "/cron list") || !strcmp(msg, "/cron clear")) &&
+               !config_tool_allowed(&s->core->cfg->security, session_ch_name(s), "cron")) {
+        channel_send(ch, "cron denied for channel role", 1);
         channel_prompt(ch);
     } else if (strcmp(msg, "/cron") == 0 || strcmp(msg, "/cron list") == 0) {
         const char *peer = s->ch ? s->ch->inbound_peer : NULL;
@@ -1447,6 +1453,8 @@ int agent_session_trigger_cron(struct agent_session *s, const struct cron_due_jo
     const char *peer = job->peer[0] ? job->peer : NULL;
     const char *prompt = job->prompt;
     if (!s || !prompt || !prompt[0] || s->state != AGENT_IDLE) return AGENT_TRIGGER_BUSY;
+    if (!config_tool_allowed(&s->core->cfg->security, session_ch_name(s), "cron"))
+        return AGENT_TRIGGER_BLOCKED;
     if (prompt_guard_blocked(s->core->cfg, prompt)) {
         MG_INFO(("agent: blocked cron prompt by prompt_guard ch=%s", session_ch_name(s)));
         return AGENT_TRIGGER_BLOCKED;

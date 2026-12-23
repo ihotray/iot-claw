@@ -303,6 +303,14 @@ static int gw_on_reload(void *ud, char *err, size_t errlen) {
                  p->env_gw_token);
     }
     config_sync_active_model(next_cfg);
+    if (config_roles_enabled(&p->cfg.security) &&
+        (!config_roles_enabled(&next_cfg->security) ||
+         (p->cfg.security.user_tools_configured && !next_cfg->security.user_tools_configured) ||
+         (p->cfg.security.channels_role_count && !next_cfg->security.channels_role_count))) {
+        snprintf(err, errlen, "reload would remove channel role policy");
+        free(next_cfg);
+        return -1;
+    }
     if (config_validate(next_cfg, err, errlen) != 0) {
         free(next_cfg);
         return -1;

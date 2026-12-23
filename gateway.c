@@ -254,7 +254,7 @@ static void handle_log_level_switch(struct gateway *gw, struct mg_connection *c,
 static struct model_config *find_model_entry(struct claw_config *cfg, const char *name) {
     if (!cfg || cfg->model_count == 0) return NULL;
     if (!name || !name[0]) {
-        return &cfg->models[config_active_model_index(cfg)];
+        return &cfg->models[0];
     }
     for (size_t i = 0; i < cfg->model_count; i++) {
         if (strcmp(cfg->models[i].model_name, name) == 0 ||
@@ -1678,6 +1678,7 @@ static void handle_security_policy_update(struct gateway *gw, struct mg_connecti
         reply_error(c, 400, "unsupported security policy file");
         return;
     }
+    next->roles_enabled = config_roles_enabled(next);
     if (prc != 0 || config_validate_roles(next, err, sizeof(err)) != 0) {
         free(next);
         reply_error(c, 400, "invalid security policy content or channel mapping");

@@ -360,9 +360,17 @@ static int parse_str_array(cJSON *obj, const char *key, char *dst, size_t stride
     }
     *out_count = 0;
     const cJSON *item = NULL;
+    size_t index = 0;
     cJSON_ArrayForEach(item, arr) {
-        if (!cJSON_IsString(item) || !item->valuestring || !item->valuestring[0]) {
-            set_err(err, errlen, "security rules must be non-empty strings");
+        index++;
+        const char *s = cJSON_IsString(item) ? item->valuestring : NULL;
+        if (!s || !s[strspn(s, " \t\r\n")]) {
+            /* Older releases ignored placeholders in the original three lists. */
+            if (!strcmp(key, "commands_allow") || !strcmp(key, "commands_deny") ||
+                !strcmp(key, "prompt_guard")) continue;
+            char msg[128];
+            snprintf(msg, sizeof(msg), "security.%s[%zu] must be a non-empty string", key, index - 1);
+            set_err(err, errlen, msg);
             return -1;
         }
         if (strlen(item->valuestring) >= stride || *out_count >= max_items) {
@@ -384,6 +392,13 @@ static int parse_security(cJSON *root, struct security_config *sec, char *err, s
         set_err(err, errlen, "config field 'security' must be an object");
         return -1;
     }
+    if (parse_bool_field(obj, "roles_enabled", &sec->roles_enabled, err, errlen) != 0) return -1;
+    sec->user_tools_configured = cJSON_GetObjectItemCaseSensitive(obj, "tools_user_allow") != NULL;
+    if (sec->user_tools_configured || cJSON_GetObjectItemCaseSensitive(obj, "commands_user_allow") ||
+        cJSON_GetObjectItemCaseSensitive(obj, "channels_role")) sec->roles_enabled = 1;
+    if (parse_str_array(obj, "tools_user_allow", &sec->tools_user_allow[0][0],
+                        SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
+                        &sec->tools_user_allow_count, err, errlen) != 0) return -1;
     if (parse_str_array(obj, "commands_allow", &sec->commands_allow[0][0],
                         SHELL_DENY_PATTERN_MAX, SECURITY_MAX_RULES,
                         &sec->commands_allow_count, err, errlen) != 0) return -1;
@@ -571,7 +586,8 @@ static int parse_role(const char *entry, char *channel) {
 
 int config_validate_roles(const struct security_config *sec, char *err, size_t errlen) {
     char names[SECURITY_MAX_ROLES][SHELL_DENY_PATTERN_MAX];
-    if (sec->channels_role_count > SECURITY_MAX_ROLES ||
+    if (sec->tools_user_allow_count > SECURITY_MAX_RULES ||
+        sec->channels_role_count > SECURITY_MAX_ROLES ||
         sec->commands_user_allow_count > SECURITY_MAX_RULES) {
         set_err(err, errlen, "too many channel roles or user rules");
         return -1;
@@ -587,6 +603,15 @@ int config_validate_roles(const struct security_config *sec, char *err, size_t e
             set_err(err, errlen, "expected channel=admin or channel=user");
             return -1;
         }
+        const char *ch = canonical_channel(names[i]);
+        /* pico is a reserved legacy transport, not an alias for the local TUI. */
+        if (strcmp(ch, "wechat") && strcmp(ch, "wecom") && strcmp(ch, "mqtt") &&
+            strcmp(ch, "tui") && strcmp(ch, "pico")) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "unknown channel in security.channels_role[%zu]", i);
+            set_err(err, errlen, msg);
+            return -1;
+        }
         for (size_t j = 0; j < i; j++) {
             if (!strcmp(canonical_channel(names[i]), canonical_channel(names[j]))) {
                 set_err(err, errlen, "duplicate channel role");
@@ -597,9 +622,27 @@ int config_validate_roles(const struct security_config *sec, char *err, size_t e
     return 0;
 }
 
+int config_roles_enabled(const struct security_config *sec) {
+    return sec->roles_enabled || sec->channels_role_count || sec->commands_user_allow_count ||
+           sec->user_tools_configured;
+}
+
+int config_tool_allowed(const struct security_config *sec, const char *channel, const char *name) {
+    if (!config_roles_enabled(sec)) return 1;
+    int admin = config_shell_is_admin(sec, channel);
+    if (!strcmp(name, "shell") && !(admin ? sec->commands_allow_count : sec->commands_user_allow_count))
+        return 0;
+    if (admin) return 1;
+    if (!sec->user_tools_configured) return !strcmp(name, "shell") || !strcmp(name, "read_file");
+    for (size_t i = 0; i < sec->tools_user_allow_count; ++i) {
+        if (!strcmp(name, sec->tools_user_allow[i])) return 1;
+    }
+    return 0;
+}
+
 int config_shell_is_admin(const struct security_config *sec, const char *channel) {
     /* Preserve single-list behavior only for configurations without role policies. */
-    if (!sec->channels_role_count && !sec->commands_user_allow_count) return 1;
+    if (!config_roles_enabled(sec)) return 1;
     for (size_t i = 0; i < sec->channels_role_count; i++) {
         char name[SHELL_DENY_PATTERN_MAX];
         int role = parse_role(sec->channels_role[i], name);
@@ -1157,10 +1200,15 @@ int config_save_security(const char *path, const struct security_config *sec, ch
     }
     if (add_str_array_to_json(obj, "commands_allow", &sec->commands_allow[0][0],
                               SHELL_DENY_PATTERN_MAX, sec->commands_allow_count) != 0 ||
-        add_str_array_to_json(obj, "commands_user_allow", &sec->commands_user_allow[0][0],
-                              SHELL_DENY_PATTERN_MAX, sec->commands_user_allow_count) != 0 ||
-        add_str_array_to_json(obj, "channels_role", &sec->channels_role[0][0],
-                              SHELL_DENY_PATTERN_MAX, sec->channels_role_count) != 0 ||
+        (config_roles_enabled(sec) &&
+         (set_json_bool(obj, "roles_enabled", 1) != 0 ||
+          add_str_array_to_json(obj, "commands_user_allow", &sec->commands_user_allow[0][0],
+                                SHELL_DENY_PATTERN_MAX, sec->commands_user_allow_count) != 0 ||
+          add_str_array_to_json(obj, "channels_role", &sec->channels_role[0][0],
+                                SHELL_DENY_PATTERN_MAX, sec->channels_role_count) != 0)) ||
+        (sec->user_tools_configured &&
+         add_str_array_to_json(obj, "tools_user_allow", &sec->tools_user_allow[0][0],
+                               SHELL_DENY_PATTERN_MAX, sec->tools_user_allow_count) != 0) ||
         add_str_array_to_json(obj, "commands_deny", &sec->commands_deny[0][0],
                               SHELL_DENY_PATTERN_MAX, sec->commands_deny_count) != 0 ||
         add_str_array_to_json(obj, "prompt_guard", &sec->prompt_guard[0][0],
