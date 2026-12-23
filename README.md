@@ -262,13 +262,15 @@ make CROSS_COMPILE=/path/to/toolchain/bin/aarch64-openwrt-linux-musl- TLS=wolfss
 <kind>\n<operation>\n<target>\n<version>\n<sha256_hex(decoded_content)>\n
 ```
 
-其中 `kind` 为 `skill` 或 `prompt`，`target` 对 skill 为 `skill_id`、对 prompt 为空字符串，delete 操作的 `decoded_content` 按空字节串计算 SHA-256，最终以 HMAC-SHA256（hex）作为 `signature`。
+Use `skill` or `prompt` for `kind`. The target is the skill ID for a skill and an empty string for a prompt. Hash the empty byte string for delete operations. Encode the HMAC-SHA256 signature as hex.
 
 Security policy updates support `commands.allow`, `commands.user.allow`, `commands.deny`, `channels.role` and `prompt_guard.txt`.
 
 Use one mapping per line (e.g. `mqtt=admin` and `weixin=user`). The corresponding configuration arrays are `security.channels_role` and `security.commands_user_allow`. The built-in shell uses the actual transport, never a role supplied by a message or tool arguments. With role policies enabled, unmapped channels use the user list; an empty selected list denies execution. Both roles share the deny rules. Without either role policy, the original single-list behavior is preserved. This controls command selection only, not OS permissions. Leave the shell disabled unless needed.
 
-`mqtt_connect` 的 `tls_ca`/`tls_cert`/`tls_key` 支持 PEM 字符串或文件路径；IP 字面量 broker 会省略 SNI 并依据证书 IP SAN 校验身份。
+`mqtt_connect` accepts inline PEM data or file paths for `tls_ca`, `tls_cert` and `tls_key`. For IP literals the client omits SNI and verifies the IP SAN.
+
+An unnamed `model_config` update writes to `model_list[0]`, even if a different model is active. Unnamed status queries still report the active model. The gateway distinguishes `warn` from `info`; the CLI retains the original numeric verbosity levels.
 
 配置热重载会预先构建提示词并准备文件工具保护路径。若准备失败，服务保留原模型和配置。对话开始时提示词刷新失败会中止该轮请求。历史压缩先同步临时文件，再原子替换并同步父目录。目录同步失败时保留已替换的历史，在后续追加或关闭会话时重试同步。
 
