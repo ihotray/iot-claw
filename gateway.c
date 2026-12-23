@@ -330,8 +330,8 @@ static void handle_model_config(struct gateway *gw, struct mg_connection *c, con
 
     struct model_config *target = NULL;
     if (!model_name || !model_name[0]) {
-        target = find_model_entry(cfg, NULL);
-        if (!target) target = &cfg->models[0];
+        /* Unnamed writes target slot zero, not the current failover model. */
+        target = &cfg->models[0];
     } else {
         target = find_model_entry(cfg, model_name);
         if (!target) {

@@ -3409,6 +3409,33 @@ class IntegrationTests(unittest.TestCase):
             self.assertIn(flag, res.stdout + res.stderr)
         self.assertNotIn("-s ", res.stdout + res.stderr)
 
+    def test_gateway_unnamed_model_config_targets_first_slot(self):
+        import urllib.request
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cw = self.start_session(tui_mode=False, env={"IOT_CLAW_API_KEY": ""}, overrides={
+            "gateway": {"enabled": True, "listen": f"127.0.0.1:{port}"},
+            "model_list": [
+                {"model_name": "first", "model": "old", "enabled": False,
+                 "api_base": self.server.api_base, "api_key": "test-first"},
+                {"model_name": "second", "model": "live", "enabled": True,
+                 "api_base": self.server.api_base, "api_key": "test-second"},
+            ],
+        })
+        cw.read_until(b"channels=0")
+        url = f"http://127.0.0.1:{port}/api/hermit/command"
+        with urllib.request.urlopen(url, data=b'{"action":"model_config","payload":{"model":"new"}}',
+                                    timeout=3) as resp:
+            self.assertEqual(json.load(resp), {"status": "updated"})
+        with urllib.request.urlopen(url, data=b'{"action":"model_list"}', timeout=3) as resp:
+            result = json.load(resp)
+        self.assertEqual(result["active_model"], "second")
+        self.assertEqual([m["model"] for m in result["models"]], ["new", "live"])
+        with open(cw._cfg_path, encoding="utf-8") as f:
+            self.assertEqual([m["model"] for m in json.load(f)["model_list"]], ["new", "live"])
+
     def test_gateway_health_ready_reload_and_commands(self):
         import urllib.error
         import urllib.request
