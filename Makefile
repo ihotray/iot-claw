@@ -77,8 +77,8 @@ else
 OPT_CFLAGS ?= $(SIZE_CFLAGS)
 STRIP_LDFLAGS := -s
 ifeq ($(LTO),1)
-OPT_CFLAGS += -flto
-SIZE_LDFLAGS += -flto
+OPT_CFLAGS += -flto=auto
+SIZE_LDFLAGS += -flto=auto
 endif
 endif
 
